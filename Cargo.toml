@@ -1,0 +1,19 @@
+[package]
+name = "touhou_bgm_player"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rodio = "0.17"
+walkdir = "2"
+clap = { version = "4", features = ["derive"] }
+eframe = "0.27"
+egui = "0.27"
+parking_lot = "0.12"
+thpatch = "0.2"
+byteorder = "1.5"
+encoding_rs = "0.8"
+hound = "3.5"
+
+[build-dependencies]
+pkg-config = "0.3"
