@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use crate::media_controls::MediaControls;
 use crate::player::{PlayOptions, Player, PlaylistEntry, Timeline};
 use eframe::egui;
 use parking_lot::Mutex;
@@ -5,7 +7,9 @@ use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::num::NonZeroU32;
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const OUTPUT_DRAIN_TIME: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlaybackMode {
@@ -188,38 +192,26 @@ impl Transport {
         settings: PlaybackSettings,
         #[cfg(windows)] window: Option<windows::Win32::Foundation::HWND>,
     ) -> io::Result<Self> {
-        let (requests, receiver) = mpsc::channel();
+        let (requests, receiver) = mpsc::channel::<Request>();
         let snapshot = Arc::new(Mutex::new(PlaybackSnapshot::default()));
         let output = Arc::clone(&snapshot);
         #[cfg(windows)]
-        let media_requests = requests.clone();
+        let mut media_window = window.map(|window| (window, requests.clone()));
         std::thread::Builder::new()
             .name("playback".to_owned())
             .spawn(move || {
                 let mut playback = Playback {
                     player: None,
                     queue: None,
+                    finished_timeline: None,
+                    release_audio_at: None,
                     volume,
                     mode,
                     settings,
                     notice: None,
                 };
                 #[cfg(windows)]
-                let mut media = window.and_then(|window| {
-                    match crate::media_controls::MediaControls::new(window, move |command| {
-                        let _ = media_requests.send(Request {
-                            command,
-                            reply: None,
-                        });
-                    }) {
-                        Ok(media) => Some(media),
-                        Err(error) => {
-                            playback.notice =
-                                Some(format!("Windows media controls are unavailable: {error}"));
-                            None
-                        }
-                    }
-                });
+                let mut media: Option<MediaControls> = None;
                 let mut pending_reply: Option<(Reply, Result<(), String>)> = None;
                 loop {
                     let mut state = playback.snapshot();
@@ -243,30 +235,67 @@ impl Transport {
                     // A minimized window may receive no repaint events. Check for the
                     // end of the track on the playback thread while audio is running.
                     loop {
-                        let request =
+                        let timeout =
                             if playback.queue.as_ref().is_some_and(|queue| !queue.finished)
                                 && !playback.paused()
                             {
-                                match receiver.recv_timeout(Duration::from_millis(50)) {
-                                    Ok(request) => request,
-                                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                                        if playback.advance_if_finished() {
-                                            break;
-                                        }
-                                        continue;
-                                    }
+                                Some(Duration::from_millis(50))
+                            } else if let Some(deadline) = playback.release_audio_at {
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                if remaining.is_zero() {
+                                    playback.player = None;
+                                    playback.release_audio_at = None;
+                                    None
+                                } else {
+                                    Some(remaining)
                                 }
                             } else {
-                                match receiver.recv() {
-                                    Ok(request) => request,
-                                    Err(_) => return,
-                                }
+                                None
                             };
+                        let request = if let Some(timeout) = timeout {
+                            match receiver.recv_timeout(timeout) {
+                                Ok(request) => request,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    if playback.advance_if_finished() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else {
+                            match receiver.recv() {
+                                Ok(request) => request,
+                                Err(_) => return,
+                            }
+                        };
                         if matches!(request.command, Command::Shutdown) {
                             return;
                         }
+                        // Bind media controls before the audio backend initializes COM.
+                        #[cfg(windows)]
+                        let media_error = media_window
+                            .take_if(|_| matches!(&request.command, Command::Start(..)))
+                            .and_then(|(window, media_requests)| {
+                                match MediaControls::new(window, move |command| {
+                                    let _ = media_requests.send(Request {
+                                        command,
+                                        reply: None,
+                                    });
+                                }) {
+                                    Ok(controls) => {
+                                        media = Some(controls);
+                                        None
+                                    }
+                                    Err(error) => Some(error),
+                                }
+                            });
                         let result = playback.run(request.command);
+                        #[cfg(windows)]
+                        if let Some(error) = media_error {
+                            playback.notice =
+                                Some(format!("Windows media controls are unavailable: {error}"));
+                        }
                         if let Some(reply) = request.reply {
                             pending_reply = Some((reply, result));
                         } else if let Err(error) = result {
@@ -308,6 +337,8 @@ impl Drop for Transport {
 struct Playback {
     player: Option<Player>,
     queue: Option<PlayingPlaylist>,
+    finished_timeline: Option<Timeline>,
+    release_audio_at: Option<Instant>,
     volume: u8,
     mode: PlaybackMode,
     settings: PlaybackSettings,
@@ -324,7 +355,12 @@ impl Playback {
                 previous: queue.neighbor(queue.index, false).is_some(),
                 next: queue.neighbor(queue.index, true).is_some(),
             }),
-            timeline: self.player.as_ref().and_then(Player::timeline).cloned(),
+            timeline: self
+                .player
+                .as_ref()
+                .and_then(Player::timeline)
+                .or(self.finished_timeline.as_ref())
+                .cloned(),
             active: self.active(),
             paused: self.paused(),
             spirit_world: self.player.as_ref().and_then(Player::spirit_world),
@@ -341,16 +377,19 @@ impl Playback {
     }
 
     fn start_track(&mut self, entry: &PlaylistEntry) -> Result<(), String> {
-        if self.player.is_none() {
+        let options = self.settings.options(self.mode);
+        let play_error = |error| format!("Could not play {}: {error}", entry.name());
+        if let Some(player) = &mut self.player {
+            player.play(entry, options).map_err(play_error)?;
+        } else {
             let mut player = Player::new().map_err(|error| error.to_string())?;
             player.set_volume(f32::from(self.volume) / 100.0);
+            player.play(entry, options).map_err(play_error)?;
             self.player = Some(player);
         }
-        self.player
-            .as_mut()
-            .unwrap()
-            .play(entry, self.settings.options(self.mode))
-            .map_err(|error| format!("Could not play {}: {error}", entry.name()))
+        self.finished_timeline = None;
+        self.release_audio_at = None;
+        Ok(())
     }
 
     fn step(&mut self, forward: bool) -> Result<bool, String> {
@@ -399,6 +438,12 @@ impl Playback {
         if let Some(queue) = &mut self.queue {
             queue.finished = true;
         }
+        if let Some(player) = &self.player {
+            self.finished_timeline = player.timeline().cloned();
+            // The mixer may have handed the last samples to the device already.
+            // Leave the stream open briefly so the device can play them.
+            self.release_audio_at = Some(Instant::now() + OUTPUT_DRAIN_TIME);
+        }
         true
     }
 
@@ -428,10 +473,10 @@ impl Playback {
                 }
             }
             Command::Stop => {
-                if let Some(player) = &mut self.player {
-                    player.stop();
-                }
+                self.player = None;
                 self.queue = None;
+                self.finished_timeline = None;
+                self.release_audio_at = None;
             }
             Command::Step(forward) => {
                 self.step(forward)?;
@@ -608,7 +653,14 @@ mod tests {
             .send(Command::Start(Arc::clone(&entries), 0))
             .unwrap();
         transport.send(Command::Seek(duration)).unwrap();
-        wait_until(0, false);
+        assert!(wait_until(0, false).timeline.is_some());
+        std::thread::sleep(OUTPUT_DRAIN_TIME + Duration::from_millis(50));
+        transport.send(Command::Resume).unwrap();
+        wait_until(0, true);
+        transport.send(Command::Stop).unwrap();
+        let stopped = transport.snapshot();
+        assert!(!stopped.active);
+        assert!(stopped.timeline.is_none());
         transport
             .send(Command::Mode(PlaybackMode::Sequential))
             .unwrap();

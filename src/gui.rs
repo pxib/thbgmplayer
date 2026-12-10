@@ -21,9 +21,12 @@ struct TouhouPlayerApp {
     volume_percent: u8,
     library_input: String,
     library_status: String,
+    settings_open: bool,
+    settings_library_input: String,
     games: Vec<PathBuf>,
     search_query: String,
     search_index: SearchIndex,
+    search_results: SearchResults,
     collections: Collections,
     collection_view: Option<CollectionView>,
     collection_entries: Vec<Option<PlaylistEntry>>,
@@ -37,6 +40,7 @@ struct TouhouPlayerApp {
     export_dialog: ExportDialog,
     loaded_game: Option<PathBuf>,
     loaded_input: Option<GameSelection>,
+    open_game_dialog: bool,
     input_path: String,
     index_path: String,
     playlist: Arc<[PlaylistEntry]>,
@@ -71,6 +75,12 @@ enum SearchIndex {
     Loading(mpsc::Receiver<TrackIndex>),
     Ready(TrackIndex),
     Failed(String),
+}
+
+#[derive(Default)]
+struct SearchResults {
+    query: String,
+    rows: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,6 +241,7 @@ impl TouhouPlayerApp {
     fn load_input(&mut self) {
         match self.load() {
             Ok(()) => {
+                self.open_game_dialog = false;
                 self.collection_view = None;
                 self.search_query.clear();
                 self.save_settings();
@@ -447,7 +458,8 @@ impl TouhouPlayerApp {
                     settings.loops = LoopCount::Finite(NonZeroU32::new(value).unwrap());
                 }
             });
-            ui.separator();
+        });
+        ui.horizontal_wrapped(|ui| {
             ui.label("Fade-out");
             let fade = match settings.fade {
                 FadeOut::Disabled => "Disabled".to_owned(),
@@ -492,12 +504,6 @@ impl TouhouPlayerApp {
                 )
                 .on_hover_text("Click to enter a duration in seconds");
                 settings.fade = FadeOut::Custom(seconds);
-            }
-            if let Some(mut enabled) = self.playback.spirit_world.filter(|_| self.playback.active) {
-                ui.separator();
-                if ui.checkbox(&mut enabled, "Spirit World").changed() {
-                    self.handle_playback(Command::SpiritWorld(enabled));
-                }
             }
         });
         if settings != self.playback_settings {
@@ -709,6 +715,7 @@ impl TouhouPlayerApp {
     fn scan_library(&mut self, remember: bool) {
         self.games.clear();
         self.search_index = SearchIndex::Idle;
+        self.search_results = SearchResults::default();
         let input = self.library_input.trim();
         if input.is_empty() {
             self.library_status = "Choose the folder containing your Touhou games.".to_owned();
@@ -743,41 +750,76 @@ impl TouhouPlayerApp {
         }
     }
 
-    fn library_panel(&mut self, ctx: &egui::Context, _frame: &eframe::Frame) {
-        egui::SidePanel::left("game_library")
-            .default_width(260.0)
-            .min_width(210.0)
+    fn settings_window(&mut self, ctx: &egui::Context, _frame: &eframe::Frame) {
+        let mut open = self.settings_open;
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .default_width(430.0)
+            .collapsible(false)
             .show(ctx, |ui| {
-                ui.heading("Game Library");
+                ui.heading("Library");
+                ui.label("Library folder");
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.settings_library_input)
+                        .hint_text("Folder containing your Touhou games")
+                        .desired_width(f32::INFINITY),
+                );
+                let mut apply = false;
                 ui.horizontal(|ui| {
                     #[cfg(windows)]
-                    if ui.button("Choose Library Folder").clicked() {
+                    if ui.button("Choose Library Folder…").clicked() {
                         match pick_folder(_frame) {
                             Ok(Some(path)) => {
-                                self.library_input = path.to_string_lossy().into_owned();
-                                self.refresh_library();
+                                self.settings_library_input = path.to_string_lossy().into_owned();
+                                apply = true;
                             }
                             Ok(None) => {}
                             Err(error) => self.library_status = error.to_string(),
                         }
                     }
-                    if ui
-                        .button("Refresh")
-                        .on_hover_text("Rescan the library and reload the open game (F5)")
+                    let edited = self.settings_library_input.trim();
+                    let can_apply = !edited.is_empty() && edited != self.library_input.trim();
+                    apply |= ui
+                        .add_enabled(can_apply, egui::Button::new("Apply"))
                         .clicked()
-                    {
-                        self.refresh_library();
-                    }
+                        || (can_apply
+                            && field.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter)));
                 });
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.library_input)
-                        .hint_text("Touhou collection folder")
-                        .desired_width(f32::INFINITY),
-                );
-                if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                if apply {
+                    self.library_input = self.settings_library_input.trim().to_owned();
                     self.refresh_library();
                 }
                 if !self.library_status.is_empty() {
+                    ui.label(&self.library_status);
+                }
+                ui.separator();
+                ui.heading("Playback");
+                self.playback_options(ui);
+            });
+        self.settings_open = open;
+    }
+
+    fn library_panel(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("game_library")
+            .default_width(260.0)
+            .min_width(210.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("Game Library");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button("Refresh")
+                            .on_hover_text("Rescan the library and reload the open game (F5)")
+                            .clicked()
+                        {
+                            self.refresh_library();
+                        }
+                    });
+                });
+                if self.library_input.trim().is_empty() {
+                    ui.label("Set a library folder in Settings.");
+                } else if !self.library_status.is_empty() {
                     ui.label(&self.library_status);
                 }
                 ui.separator();
@@ -1076,34 +1118,42 @@ impl TouhouPlayerApp {
     fn collection_panel(&mut self, ui: &mut egui::Ui, view: CollectionView) {
         let tracks = Self::collection_tracks(&self.collections, view);
         let mut remove_playlist = false;
-        ui.horizontal(|ui| {
-            match view {
-                CollectionView::Favourites => ui.heading("Favourites"),
-                CollectionView::Playlist(index) => {
-                    ui.heading(&self.collections.playlists[index].name)
-                }
-            };
-            if let CollectionView::Playlist(_) = view {
-                ui.menu_button("Manage", |ui| {
-                    if ui.button("Delete playlist").clicked() {
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.menu_button("…", |ui| {
+                    if ui
+                        .add_enabled(
+                            !self.collection_queue.is_empty() && !self.export_dialog.busy(),
+                            egui::Button::new("Export available tracks…"),
+                        )
+                        .clicked()
+                    {
+                        self.export_dialog.open(Arc::clone(&self.collection_queue));
+                        ui.close_menu();
+                    }
+                    if matches!(view, CollectionView::Playlist(_))
+                        && ui.button("Delete playlist").clicked()
+                    {
                         remove_playlist = true;
                         ui.close_menu();
                     }
+                })
+                .response
+                .on_hover_text("Playlist actions");
+                if self.loaded_input.is_some() && ui.button("Back to game").clicked() {
+                    self.collection_view = None;
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let name = match view {
+                        CollectionView::Favourites => "Favourites",
+                        CollectionView::Playlist(index) => &self.collections.playlists[index].name,
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(name).heading()).truncate(true));
                 });
-            }
-            if self.loaded_input.is_some() && ui.button("Back to game").clicked() {
-                self.collection_view = None;
-            }
-            if ui
-                .add_enabled(
-                    !self.collection_queue.is_empty() && !self.export_dialog.busy(),
-                    egui::Button::new("Export available tracks…"),
-                )
-                .clicked()
-            {
-                self.export_dialog.open(Arc::clone(&self.collection_queue));
-            }
-        });
+            },
+        );
         if tracks.is_empty() {
             ui.label("Right-click a track in a game or search result to add it here.");
         }
@@ -1216,43 +1266,71 @@ impl TouhouPlayerApp {
         if self.playlist.is_empty() {
             return;
         }
-        if ui
-            .add_enabled(
-                !self.export_dialog.busy(),
-                egui::Button::new("Export all tracks…"),
-            )
-            .clicked()
-        {
-            self.export_dialog.open(Arc::clone(&self.playlist));
-        }
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.menu_button("…", |ui| {
+                    if ui
+                        .add_enabled(
+                            !self.export_dialog.busy(),
+                            egui::Button::new("Export all tracks…"),
+                        )
+                        .clicked()
+                    {
+                        self.export_dialog.open(Arc::clone(&self.playlist));
+                        ui.close_menu();
+                    }
+                })
+                .response
+                .on_hover_text("Game actions");
+                if let Some(path) = self.loaded_game.as_deref().or_else(|| {
+                    self.loaded_input
+                        .as_ref()
+                        .map(|selection| selection.path.as_path())
+                }) {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(bgm::game_label(path)).heading())
+                                .truncate(true),
+                        );
+                    });
+                }
+            },
+        );
 
         let mut clicked_track = None;
         let mut edit = None;
         ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
             ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-            egui::ScrollArea::vertical()
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let padding = ui.spacing().button_padding;
+            let row_height = (ui.text_style_height(&egui::TextStyle::Button) + 2.0 * padding.y)
+                .max(ui.spacing().interact_size.y);
+            let (header, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), row_height),
+                egui::Sense::hover(),
+            );
+            let list = egui::ScrollArea::vertical()
                 .id_source("playlist_tracks")
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let font = egui::TextStyle::Button.resolve(ui.style());
-                    let padding = ui.spacing().button_padding;
-                    let (header, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter().text(
-                        header.right_center() - egui::vec2(padding.x, 0.0),
-                        egui::Align2::RIGHT_CENTER,
-                        "Duration",
-                        font.clone(),
-                        ui.visuals().weak_text_color(),
-                    );
-
-                    for (index, (entry, duration)) in
-                        self.playlist.iter().zip(&self.track_durations).enumerate()
-                    {
+                .show_rows(ui, row_height, self.playlist.len(), |ui, rows| {
+                    if self.reveal_selection {
+                        let first_row = ui.max_rect().left_top();
+                        let stride = row_height + ui.spacing().item_spacing.y;
+                        let offset = self.current_index as f32 - rows.start as f32;
+                        ui.scroll_to_rect(
+                            egui::Rect::from_min_size(
+                                first_row + egui::vec2(0.0, offset * stride),
+                                egui::vec2(0.0, row_height),
+                            ),
+                            None,
+                        );
+                    }
+                    for index in rows {
+                        let entry = &self.playlist[index];
                         let duration = ui.painter().layout_no_wrap(
-                            duration.clone(),
+                            self.track_durations[index].clone(),
                             font.clone(),
                             egui::Color32::PLACEHOLDER,
                         );
@@ -1296,9 +1374,6 @@ impl TouhouPlayerApp {
                             _ if title.elided => response = response.on_hover_text(title.text()),
                             _ => {}
                         }
-                        if self.reveal_selection && selected {
-                            response.scroll_to_me(None);
-                        }
                         if response.clicked() {
                             clicked_track = Some(index);
                         }
@@ -1307,6 +1382,13 @@ impl TouhouPlayerApp {
                         }
                     }
                 });
+            ui.painter().text(
+                egui::pos2(list.inner_rect.right() - padding.x, header.center().y),
+                egui::Align2::RIGHT_CENTER,
+                "Duration",
+                font,
+                ui.visuals().weak_text_color(),
+            );
         });
 
         self.reveal_selection = false;
@@ -1343,23 +1425,21 @@ impl TouhouPlayerApp {
     }
 
     fn search_panel(&mut self, ui: &mut egui::Ui) {
-        let changed = ui
-            .horizontal(|ui| {
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut self.search_query)
-                        .hint_text("Search all games by title or filename")
-                        .desired_width((ui.available_width() - 56.0).max(100.0)),
-                );
-                if ui
-                    .add_enabled(!self.search_query.is_empty(), egui::Button::new("Clear"))
-                    .clicked()
-                {
-                    self.search_query.clear();
-                }
-                field.changed()
-            })
-            .inner;
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search_query)
+                    .hint_text("Search all games by title or filename")
+                    .desired_width((ui.available_width() - 56.0).max(100.0)),
+            );
+            if ui
+                .add_enabled(!self.search_query.is_empty(), egui::Button::new("Clear"))
+                .clicked()
+            {
+                self.search_query.clear();
+            }
+        });
         if self.search_query.trim().is_empty() {
+            self.search_results = SearchResults::default();
             if let Some(view) = self.collection_view {
                 self.collection_panel(ui, view);
             } else {
@@ -1368,7 +1448,7 @@ impl TouhouPlayerApp {
             return;
         }
         if self.games.is_empty() {
-            ui.label("Choose a library folder to search its games.");
+            ui.label("Set a library folder in Settings to search its games.");
             return;
         }
         if matches!(self.search_index, SearchIndex::Idle) {
@@ -1398,7 +1478,13 @@ impl TouhouPlayerApp {
                 return;
             }
         };
-        let results = index.matches(&self.search_query);
+        let query = self.search_query.trim();
+        let changed = self.search_results.query != query;
+        if changed {
+            self.search_results.query = query.to_owned();
+            self.search_results.rows = index.matches(query);
+        }
+        let results = &self.search_results.rows;
         if results.is_empty() {
             ui.label("No matching tracks.");
         } else {
@@ -1425,20 +1511,36 @@ impl TouhouPlayerApp {
         if changed {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
-        scroll.show(ui, |ui| {
-            ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
-                for (game, track) in results {
+        ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let row_height = (2.0 * ui.text_style_height(&egui::TextStyle::Button)
+                + 2.0 * ui.spacing().button_padding.y)
+                .max(ui.spacing().interact_size.y);
+            scroll.show_rows(ui, row_height, results.len(), |ui, rows| {
+                for &(game_index, track) in &results[rows] {
+                    let game = index.game(game_index);
                     let entry = &game.entries[track];
-                    let subtitle = match entry.filename() {
+                    let text = match entry.filename() {
                         Some(filename) if filename != entry.name() => {
-                            format!("{} · {filename}", game.name)
+                            format!("{}\n{} · {filename}", entry.name(), game.name)
                         }
-                        _ => game.name.clone(),
+                        _ => format!("{}\n{}", entry.name(), game.name),
                     };
                     let selected = self.loaded_game.as_ref() == Some(&game.folder)
                         && track == self.current_index;
-                    let response =
-                        ui.selectable_label(selected, format!("{}\n{subtitle}", entry.name()));
+                    let mut label = egui::text::LayoutJob::simple(
+                        text,
+                        font.clone(),
+                        egui::Color32::PLACEHOLDER,
+                        (ui.available_width() - 2.0 * ui.spacing().button_padding.x).max(0.0),
+                    );
+                    label.wrap.max_rows = 2;
+                    label.wrap.break_anywhere = true;
+                    let label = ui.painter().layout_job(label);
+                    let mut response = ui.selectable_label(selected, Arc::clone(&label));
+                    if label.elided {
+                        response = response.on_hover_text(label.text());
+                    }
                     if response.clicked() {
                         clicked = Some((game.folder.clone(), Arc::clone(&game.entries), track));
                     }
@@ -1498,6 +1600,67 @@ impl TouhouPlayerApp {
             self.arrangement_track = None;
         }
     }
+
+    fn open_game_window(&mut self, ctx: &egui::Context, _frame: &eframe::Frame) {
+        let mut open = self.open_game_dialog;
+        let mut load = false;
+        egui::Window::new("Open Game Folder")
+            .open(&mut open)
+            .default_width(430.0)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.label("Game folder or file path");
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.input_path)
+                        .hint_text("Folder, executable, BGM archive, disk image, or audio file")
+                        .desired_width(f32::INFINITY),
+                );
+                let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                load |= field.lost_focus() && enter;
+
+                egui::CollapsingHeader::new("Advanced")
+                    .default_open(!self.index_path.is_empty())
+                    .show(ui, |ui| {
+                        ui.label("Track index override");
+                        let field = ui.add(
+                            egui::TextEdit::singleline(&mut self.index_path)
+                                .hint_text("Optional .fmt file path")
+                                .desired_width(f32::INFINITY),
+                        );
+                        load |= field.lost_focus() && enter;
+                    });
+
+                ui.horizontal(|ui| {
+                    #[cfg(windows)]
+                    if ui.button("Browse folders…").clicked() {
+                        match pick_folder(_frame) {
+                            Ok(Some(path)) => {
+                                let path = path.to_string_lossy();
+                                if path != self.input_path.trim() {
+                                    self.index_path.clear();
+                                }
+                                self.input_path = path.into_owned();
+                            }
+                            Ok(None) => {}
+                            Err(error) => self.status = error.to_string(),
+                        }
+                    }
+                    load |= ui
+                        .add_enabled(
+                            !self.input_path.trim().is_empty(),
+                            egui::Button::new("Load"),
+                        )
+                        .clicked();
+                });
+                if !self.status.is_empty() {
+                    ui.label(&self.status);
+                }
+            });
+        self.open_game_dialog = open;
+        if open && load {
+            self.load_input();
+        }
+    }
 }
 
 impl eframe::App for TouhouPlayerApp {
@@ -1529,43 +1692,18 @@ impl eframe::App for TouhouPlayerApp {
             self.load_input();
         }
 
-        self.library_panel(ctx, _frame);
+        self.library_panel(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Touhou BGM Player");
-            ui.add_space(8.0);
-
-            #[cfg(windows)]
-            if ui.button("Open Game Folder…").clicked() {
-                match pick_folder(_frame) {
-                    Ok(Some(path)) => {
-                        self.input_path = path.to_string_lossy().into_owned();
-                        self.index_path.clear();
-                        self.load_input();
-                    }
-                    Ok(None) => {}
-                    Err(error) => self.status = error.to_string(),
-                }
-            }
-
             ui.horizontal(|ui| {
-                ui.label("Path");
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut self.input_path)
-                        .hint_text("Drop a game folder, executable, BGM archive, or HDI image")
-                        .desired_width(390.0),
-                );
-                if ui.button("Load").clicked()
-                    || (field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
-                {
-                    self.load_input();
+                if ui.button("Open Game Folder…").clicked() {
+                    self.open_game_dialog = true;
                 }
-            });
-            egui::CollapsingHeader::new("Track index override").show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.index_path)
-                        .hint_text("Optional .fmt file path")
-                        .desired_width(350.0),
-                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Settings").clicked() && !self.settings_open {
+                        self.settings_library_input.clone_from(&self.library_input);
+                        self.settings_open = true;
+                    }
+                });
             });
 
             ui.separator();
@@ -1584,7 +1722,7 @@ impl eframe::App for TouhouPlayerApp {
             }
             self.seek_bar(ui);
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
                         self.neighbor_available(false),
@@ -1655,8 +1793,12 @@ impl eframe::App for TouhouPlayerApp {
                 if (volume.changed() && !volume.dragged()) || volume.drag_stopped() {
                     self.save_settings();
                 }
+                if let Some(mut enabled) = self.playback.spirit_world.filter(|_| active) {
+                    if ui.checkbox(&mut enabled, "Spirit World").changed() {
+                        self.handle_playback(Command::SpiritWorld(enabled));
+                    }
+                }
             });
-            self.playback_options(ui);
 
             if !self.status.is_empty() {
                 ui.label(&self.status);
@@ -1667,6 +1809,8 @@ impl eframe::App for TouhouPlayerApp {
             ui.separator();
             self.search_panel(ui);
         });
+        self.settings_window(ctx, _frame);
+        self.open_game_window(ctx, _frame);
         self.commentary_window(ctx);
         self.arrangement_window(ctx);
         self.export_dialog.show(ctx, _frame);
@@ -1678,7 +1822,12 @@ impl eframe::App for TouhouPlayerApp {
                     .as_ref()
                     .is_some_and(|timeline| timeline.is_measuring()))
         {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            let viewport = ctx.input(|input| (input.viewport().minimized, input.focused));
+            match viewport {
+                (Some(true), _) => {}
+                (_, false) => ctx.request_repaint_after(Duration::from_millis(250)),
+                (_, true) => ctx.request_repaint_after(Duration::from_millis(50)),
+            }
         }
     }
 }
@@ -1921,13 +2070,17 @@ pub fn run_gui(path: Option<PathBuf>, library: Option<PathBuf>) -> Result<(), ef
 
 #[cfg(windows)]
 fn add_japanese_font(ctx: &egui::Context) {
-    let Some(directory) = std::env::var_os("WINDIR") else {
-        return;
-    };
-    let directory = PathBuf::from(directory).join("Fonts");
-    let Some(font) = ["meiryo.ttc", "YuGothM.ttc", "NotoSansJP-VF.ttf"]
-        .iter()
-        .find_map(|name| std::fs::read(directory.join(name)).ok())
+    // egui copies owned font data when it builds a font atlas.
+    static FONT: std::sync::OnceLock<Option<Box<[u8]>>> = std::sync::OnceLock::new();
+    let Some(font) = FONT
+        .get_or_init(|| {
+            let directory = PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
+            ["meiryo.ttc", "YuGothM.ttc", "NotoSansJP-VF.ttf"]
+                .iter()
+                .find_map(|name| std::fs::read(directory.join(name)).ok())
+                .map(Vec::into_boxed_slice)
+        })
+        .as_deref()
     else {
         return;
     };
@@ -1935,7 +2088,7 @@ fn add_japanese_font(ctx: &egui::Context) {
     let name = "Japanese".to_owned();
     fonts
         .font_data
-        .insert(name.clone(), egui::FontData::from_owned(font));
+        .insert(name.clone(), egui::FontData::from_static(font));
     if let Some(fallbacks) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
         fallbacks.push(name);
     }
@@ -2064,6 +2217,42 @@ mod tests {
             assert!((right_edge(find_text("Duration")) - duration_edge).abs() < 1.0);
             assert!(duration_edge > width - 20.0);
         }
+    }
+
+    #[test]
+    fn playlist_reveals_a_selection_outside_the_rendered_rows() {
+        let mut app = TouhouPlayerApp {
+            playlist: (1..=500)
+                .map(|track| PlaylistEntry::file(format!("Track {track}.wav").into()))
+                .collect(),
+            track_durations: vec!["--:--".to_owned(); 500],
+            current_index: 499,
+            reveal_selection: true,
+            ..TouhouPlayerApp::default()
+        };
+        let ctx = egui::Context::default();
+        for frame in 0..30 {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 200.0),
+                    )),
+                    time: Some(f64::from(frame) / 60.0),
+                    ..egui::RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.track_list(ui));
+                },
+            );
+            if output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.text() == "500. Track 500.wav")
+            }) {
+                return;
+            }
+        }
+        panic!("Track 500 did not scroll into view");
     }
 
     #[test]

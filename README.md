@@ -4,7 +4,7 @@ A Rust desktop and command-line player for Touhou ZWAV music archives. It stream
 
 ## Open a game
 
-Use **Choose Library Folder** in the sidebar and select the folder containing your games. Click a game to browse its tracks while the current song keeps playing. Use **Refresh** or press **F5** to rescan the library and reload the open game.
+Open **Settings → Library** and choose the folder containing your games, or paste the folder path and click **Apply**. Click a game in the sidebar to browse its tracks while the current song keeps playing. Use **Refresh** or press **F5** to rescan the library and reload the open game.
 
 Use the search box above the track list to find a track by title or filename across your library. Each result shows its game. Click a result to play it, or click **Clear** to return to the open game's track list.
 
@@ -16,7 +16,7 @@ Saved tracks stay visible if their source goes missing. After moving a game, poi
 
 The player remembers your library folder, volume, playback mode, loop count, fade-out duration, last opened game, and selected track.
 
-Run the desktop player, then click **Open Game Folder** or drop a Touhou game executable, game folder, or BGM archive onto the window. The player reads the track index from the game's data archive and shows Music Room titles when available. Click a track to play it.
+To open a source directly, click **Open Game Folder…**, browse to a folder or paste a path, then click **Load**. You can also drop a Touhou game executable, game folder, or BGM archive onto the window. The player reads the track index from the game's data archive and shows Music Room titles when available. Click a track to play it.
 
 ~~~powershell
 cargo run
@@ -24,7 +24,7 @@ cargo run
 
 Keep the game data archive (such as `th08.dat`) beside the BGM archive (such as `thbgm.dat`). The player reads the original files in place. Trial editions may use `thbgm_tr.dat`.
 
-For a standalone BGM archive, you can still use a same-named `.fmt` file next to it, drop both files together, or use **Track index override**.
+For a standalone BGM archive, place a same-named `.fmt` file next to it, drop both files together, or set **Track index override** under **Open Game Folder… → Advanced**.
 
 ## PC-98 music
 
@@ -45,7 +45,7 @@ Click a track or press **Play** to start. Previous and Next follow the game or s
 - **Sequential** plays from the selected track to the end of the queue.
 - **Shuffle** plays the selected track first, then plays the remaining tracks in random order once each. Previous follows that order in reverse.
 
-Set **Loop count** to **Infinite**, enter a positive count under **Custom**, or choose **By playback mode** to use each mode?s default. A count of 1 plays one pass. Tracks with native loop points play the intro once and repeat the loop section. Other tracks repeat from the beginning. **Play once** always plays a single pass.
+In **Settings → Playback**, set **Loop count** to **Infinite**, enter a positive count under **Custom**, or choose **By playback mode** to use each mode’s default. A count of 1 plays one pass. Tracks with native loop points play the intro once and repeat the loop section. Other tracks repeat from the beginning. **Play once** always plays a single pass.
 
 **Fade-out** can be disabled or set to 1, 3, 5, 10, or a custom number of seconds. The fade ends at the last frame of a finite playback run. A fade longer than the full run starts at the first frame.
 
@@ -62,7 +62,7 @@ On Windows, system media controls support play, pause, stop, previous, and next 
 
 ## Audio export
 
-Right-click any available track and choose **Export track…**. To export a whole game or audio folder, use **Export all tracks…**. Favourites and custom playlists have an **Export available tracks…** button.
+Right-click any available track and choose **Export track…**. To export a whole game or audio folder, open the **…** menu beside its title and choose **Export all tracks…**. In Favourites and custom playlists, choose **Export available tracks…** from the same menu.
 
 Choose WAV or FLAC, an existing output folder, a positive loop count, and a fade-out duration. WAV and FLAC exports use 16-bit PCM at the source sample rate. FLAC export requires FFmpeg on `PATH`. MP3 export is planned.
 

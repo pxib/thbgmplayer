@@ -3,7 +3,8 @@
 use encoding_rs::SHIFT_JIS;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -143,117 +144,173 @@ fn dword(data: &[u8], offset: usize) -> usize {
     u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) as usize
 }
 
-struct Volume<'a> {
-    data: &'a [u8],
-    fat: &'a [u8],
-    root: &'a [u8],
+struct Volume {
+    data: Range<u64>,
+    fat: Vec<u8>,
+    root: Vec<u8>,
     cluster_bytes: usize,
     fat12: bool,
 }
 
-impl<'a> Volume<'a> {
-    fn open(image: &'a [u8]) -> Option<Self> {
-        let header = image.get(..32)?;
-        let header_size = dword(header, 8);
-        let sector_size = dword(header, 16);
-        let sectors = dword(header, 20);
-        let heads = dword(header, 24);
-        if header_size < 32
+fn read_at(image: &mut fs::File, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+    image.seek(SeekFrom::Start(offset))?;
+    image.read_exact(bytes)
+}
+
+impl Volume {
+    fn open(image: &mut fs::File) -> io::Result<Self> {
+        let bad_image = || invalid("Expected an HDI image with a FAT12 or FAT16 partition");
+        let image_len = image.metadata()?.len();
+        if image_len < 32 {
+            return Err(bad_image());
+        }
+        let mut header = [0; 32];
+        read_at(image, 0, &mut header)?;
+        let disk_start = dword(&header, 8) as u64;
+        let disk_len = dword(&header, 12) as u64;
+        let sector_size = dword(&header, 16);
+        let sectors = dword(&header, 20) as u64;
+        let heads = dword(&header, 24) as u64;
+        if disk_start < 32
+            || disk_start + disk_len > image_len
             || !matches!(sector_size, 256 | 512 | 1024 | 2048 | 4096)
+            || disk_len < 2 * sector_size as u64
             || !(1..=255).contains(&sectors)
             || !(1..=255).contains(&heads)
         {
-            return None;
+            return Err(bad_image());
         }
-        let disk = image.get(header_size..)?.get(..dword(header, 12))?;
-        let partitions = disk.get(sector_size..sector_size * 2)?;
-        partitions.chunks_exact(32).take(16).find_map(|entry| {
+        let mut partitions = [0; 16 * 32];
+        let partitions = &mut partitions[..sector_size.min(16 * 32)];
+        read_at(image, disk_start + sector_size as u64, partitions)?;
+        for entry in partitions.chunks_exact(32) {
             if entry[0] == 0
                 || entry[1] == 0
-                || usize::from(entry[9]) >= heads
-                || usize::from(entry[8]) >= sectors
+                || u64::from(entry[9]) >= heads
+                || u64::from(entry[8]) >= sectors
             {
-                return None;
+                continue;
             }
-            let track = word(entry, 10) * heads + usize::from(entry[9]);
-            let sector = track * sectors + usize::from(entry[8]);
-            Self::from_partition(disk.get(sector.checked_mul(sector_size)?..)?)
-        })
+            let track = word(entry, 10) as u64 * heads + u64::from(entry[9]);
+            let sector = track * sectors + u64::from(entry[8]);
+            let offset = sector * sector_size as u64;
+            if let Some(length) = disk_len.checked_sub(offset) {
+                if let Some(volume) = Self::from_partition(image, disk_start + offset, length)? {
+                    return Ok(volume);
+                }
+            }
+        }
+        Err(bad_image())
     }
 
-    fn from_partition(partition: &'a [u8]) -> Option<Self> {
-        let bpb = partition.get(..36)?;
-        let sector_size = word(bpb, 11);
+    fn from_partition(image: &mut fs::File, start: u64, length: u64) -> io::Result<Option<Self>> {
+        let mut bpb = [0; 36];
+        if length < bpb.len() as u64 {
+            return Ok(None);
+        }
+        read_at(image, start, &mut bpb)?;
+        let sector_size = word(&bpb, 11);
         let sectors_per_cluster = usize::from(bpb[13]);
-        let reserved = word(bpb, 14);
+        let reserved = word(&bpb, 14);
         let fat_count = usize::from(bpb[16]);
-        let root_entries = word(bpb, 17);
-        let fat_sectors = word(bpb, 22);
-        let total_sectors = match word(bpb, 19) {
-            0 => dword(bpb, 32),
+        let root_entries = word(&bpb, 17);
+        let fat_sectors = word(&bpb, 22);
+        let total_sectors = match word(&bpb, 19) {
+            0 => dword(&bpb, 32),
             count => count,
         };
+        let volume_bytes = total_sectors as u64 * sector_size as u64;
         if !matches!(sector_size, 256 | 512 | 1024 | 2048 | 4096)
             || !sectors_per_cluster.is_power_of_two()
             || reserved == 0
             || !(1..=2).contains(&fat_count)
             || root_entries == 0
             || fat_sectors == 0
+            || volume_bytes > length
         {
-            return None;
+            return Ok(None);
         }
-        let volume = partition.get(..total_sectors.checked_mul(sector_size)?)?;
         let root_sector = reserved + fat_count * fat_sectors;
         let root_bytes = root_entries * 32;
         let data_sector = root_sector + root_bytes.div_ceil(sector_size);
-        let clusters = total_sectors.checked_sub(data_sector)? / sectors_per_cluster;
+        let Some(data_sectors) = total_sectors.checked_sub(data_sector) else {
+            return Ok(None);
+        };
+        let clusters = data_sectors / sectors_per_cluster;
         if clusters >= 65_525 {
-            return None;
+            return Ok(None);
         }
-        let root_start = root_sector * sector_size;
-        Some(Self {
-            data: volume.get(data_sector * sector_size..)?,
-            fat: volume.get(reserved * sector_size..(reserved + fat_sectors) * sector_size)?,
-            root: volume.get(root_start..root_start + root_bytes)?,
+        let fat12 = clusters < 4085;
+        // Only retain FAT bytes reachable by a cluster in this volume.
+        let fat_bytes = if fat12 {
+            (clusters + 2) * 3 / 2 + 1
+        } else {
+            (clusters + 2) * 2
+        };
+        let mut fat = vec![0; (fat_sectors * sector_size).min(fat_bytes)];
+        let mut root = vec![0; root_bytes];
+        read_at(image, start + (reserved * sector_size) as u64, &mut fat)?;
+        read_at(image, start + (root_sector * sector_size) as u64, &mut root)?;
+        Ok(Some(Self {
+            data: start + (data_sector * sector_size) as u64..start + volume_bytes,
+            fat,
+            root,
             cluster_bytes: sector_size * sectors_per_cluster,
-            fat12: clusters < 4085,
-        })
+            fat12,
+        }))
     }
 
-    fn chain(&self, mut cluster: usize, length: Option<usize>) -> Option<Vec<u8>> {
+    fn cluster_offset(&self, cluster: usize) -> Option<u64> {
+        let start = self.data.start + cluster.checked_sub(2)? as u64 * self.cluster_bytes as u64;
+        (start + self.cluster_bytes as u64 <= self.data.end).then_some(start)
+    }
+
+    fn chain(
+        &self,
+        image: &mut fs::File,
+        mut cluster: usize,
+        length: Option<usize>,
+    ) -> io::Result<Option<Vec<u8>>> {
         let end = if self.fat12 { 0xff8 } else { 0xfff8 };
         let mut visited = HashSet::new();
         let mut bytes = Vec::new();
-        while bytes.len() < length.unwrap_or(self.data.len()) && cluster < end {
+        let limit = length.unwrap_or_else(|| (self.data.end - self.data.start) as usize);
+        while bytes.len() < limit && cluster < end {
             if !visited.insert(cluster) {
-                return None;
+                return Ok(None);
             }
-            let offset = cluster.checked_sub(2)? * self.cluster_bytes;
-            let block = self.data.get(offset..offset + self.cluster_bytes)?;
-            let remaining = length.map_or(block.len(), |len| len - bytes.len());
-            bytes.extend_from_slice(&block[..remaining.min(block.len())]);
+            let Some(start) = self.cluster_offset(cluster) else {
+                return Ok(None);
+            };
+            let previous = bytes.len();
+            bytes.resize(previous + (limit - previous).min(self.cluster_bytes), 0);
+            read_at(image, start, &mut bytes[previous..])?;
             let offset = if self.fat12 {
                 cluster + cluster / 2
             } else {
                 cluster * 2
             };
-            let entry = word(self.fat.get(offset..offset + 2)?, 0);
+            let Some(entry) = self.fat.get(offset..offset + 2) else {
+                return Ok(None);
+            };
+            let entry = word(entry, 0);
             cluster = match (self.fat12, cluster % 2) {
                 (true, 0) => entry & 0xfff,
                 (true, _) => entry >> 4,
                 _ => entry,
             };
         }
-        length.is_none_or(|len| bytes.len() == len).then_some(bytes)
+        Ok(length.is_none_or(|len| bytes.len() == len).then_some(bytes))
     }
 
     fn collect_scores(
         &self,
+        image: &mut fs::File,
         directory: &[u8],
         visited: &mut HashSet<usize>,
         files: &mut MusicFiles,
         depth: usize,
-    ) {
+    ) -> io::Result<()> {
         for record in directory
             .chunks_exact(32)
             .take_while(|record| record[0] != 0)
@@ -264,14 +321,14 @@ impl<'a> Volume<'a> {
             let cluster = word(record, 26);
             if record[11] & 16 != 0 {
                 if depth < 8 && visited.insert(cluster) {
-                    if let Some(child) = self.chain(cluster, None) {
-                        self.collect_scores(&child, visited, files, depth + 1);
+                    if let Some(child) = self.chain(image, cluster, None)? {
+                        self.collect_scores(image, &child, visited, files, depth + 1)?;
                     }
                 }
                 continue;
             }
             let length = dword(record, 28);
-            if length < 16 || length > self.data.len() {
+            if length < 16 || length as u64 > self.data.end - self.data.start {
                 continue;
             }
             let extension = &record[8..11];
@@ -282,13 +339,23 @@ impl<'a> Volume<'a> {
                 if extension == b"TXT" && !is_music_comment(&name.to_ascii_lowercase()) {
                     continue;
                 }
-                if let Some(data) = self.chain(cluster, Some(length)) {
+                if let Some(data) = self.chain(image, cluster, Some(length))? {
                     files.insert(name, data);
                 }
-            } else if let Some(data) = self.chain(cluster, Some(length)) {
-                collect_archive(&data, files);
+            } else if length >= 32 {
+                let Some(start) = self.cluster_offset(cluster) else {
+                    continue;
+                };
+                let mut header = [0; 32];
+                read_at(image, start, &mut header)?;
+                if let Some(index) = archive_index(&header).filter(|index| index.end <= length) {
+                    if let Some(data) = self.chain(image, cluster, Some(length))? {
+                        collect_archive(&data, index, files);
+                    }
+                }
             }
         }
+        Ok(())
     }
 }
 
@@ -299,11 +366,10 @@ pub fn load_scores(path: &Path) -> io::Result<Vec<Score>> {
             "TH01 uses the MDRV98 driver. Open a WAV recording to play its music.",
         ));
     }
-    let image = fs::read(path)?;
-    let volume = Volume::open(&image)
-        .ok_or_else(|| invalid("Expected an HDI image with a FAT12 or FAT16 partition"))?;
+    let mut image = fs::File::open(path)?;
+    let volume = Volume::open(&mut image)?;
     let mut files = MusicFiles::default();
-    volume.collect_scores(volume.root, &mut HashSet::new(), &mut files, 0);
+    volume.collect_scores(&mut image, &volume.root, &mut HashSet::new(), &mut files, 0)?;
     if files.scores.is_empty() {
         return Err(invalid("No Touhou PMD tracks found in the disk image"));
     }
@@ -437,27 +503,28 @@ fn clean_title(line: &str) -> &str {
 }
 
 // File layout documented by Touhou Toolkit (thtk/thdat02.c and dattypes.h).
-fn collect_archive(data: &[u8], files: &mut MusicFiles) {
-    let Some(header) = data.get(..32) else { return };
+fn archive_index(header: &[u8; 32]) -> Option<Range<usize>> {
     let older = matches!(word(header, 0), 0xf388 | 0x9595);
     let (start, count) = if older {
         let first_offset = dword(header, 24);
         if first_offset % 32 != 0 || first_offset < 64 {
-            return;
+            return None;
         }
         (0, first_offset / 32 - 1)
     } else {
         let count = word(header, 4);
         if word(header, 2) != 2 || count == 0 || word(header, 0) != (count + 1) * 32 {
-            return;
+            return None;
         }
         (16, count)
     };
-    let Some(index) = data.get(start..start + count * 32) else {
-        return;
-    };
-    let mut key = header[6];
-    for raw in index.chunks_exact(32) {
+    Some(start..start + count * 32)
+}
+
+fn collect_archive(data: &[u8], index: Range<usize>, files: &mut MusicFiles) {
+    let older = matches!(word(data, 0), 0xf388 | 0x9595);
+    let mut key = data[6];
+    for raw in data[index].chunks_exact(32) {
         let mut record: [u8; 32] = raw.try_into().unwrap();
         if !older {
             for byte in &mut record {
@@ -533,4 +600,91 @@ fn expand_runs(data: &[u8], size: usize) -> Option<Vec<u8>> {
         previous = Some(byte);
     }
     (output.len() == size).then_some(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_fragmented_scores_and_archived_scores_from_fat12_and_fat16() {
+        const SECTOR: usize = 512;
+        const HEADER: usize = 32;
+        for fat12 in [true, false] {
+            let (volume_sectors, fat_sectors) = if fat12 { (128, 1) } else { (4200, 17) };
+            let disk_bytes = (2 + volume_sectors) * SECTOR;
+            let mut image = vec![0; HEADER + disk_bytes];
+            image[8..12].copy_from_slice(&(HEADER as u32).to_le_bytes());
+            image[12..16].copy_from_slice(&(disk_bytes as u32).to_le_bytes());
+            image[16..20].copy_from_slice(&(SECTOR as u32).to_le_bytes());
+            image[20..24].copy_from_slice(&32u32.to_le_bytes());
+            image[24..28].copy_from_slice(&1u32.to_le_bytes());
+            image[HEADER + SECTOR..][..9].copy_from_slice(&[1, 1, 0, 0, 0, 0, 0, 0, 2]);
+
+            let volume = &mut image[HEADER + 2 * SECTOR..];
+            volume[11..13].copy_from_slice(&(SECTOR as u16).to_le_bytes());
+            volume[13] = 1;
+            volume[14..16].copy_from_slice(&1u16.to_le_bytes());
+            volume[16] = 1;
+            volume[17..19].copy_from_slice(&16u16.to_le_bytes());
+            volume[19..21].copy_from_slice(&(volume_sectors as u16).to_le_bytes());
+            volume[22..24].copy_from_slice(&(fat_sectors as u16).to_le_bytes());
+
+            let end = if fat12 { 0xfff } else { 0xffff };
+            let fat = &mut volume[SECTOR..][..fat_sectors * SECTOR];
+            for (cluster, next) in [(2, end), (3, 5), (4, 4), (5, end), (6, end)] {
+                if fat12 {
+                    let offset = cluster + cluster / 2;
+                    let entry = word(fat, offset);
+                    let entry = if cluster % 2 == 0 {
+                        (entry & 0xf000) | next
+                    } else {
+                        (entry & 0x000f) | (next << 4)
+                    };
+                    fat[offset..offset + 2].copy_from_slice(&(entry as u16).to_le_bytes());
+                } else {
+                    fat[cluster * 2..cluster * 2 + 2].copy_from_slice(&(next as u16).to_le_bytes());
+                }
+            }
+
+            fn record(record: &mut [u8], name: &[u8; 11], flags: u8, cluster: u16, size: u32) {
+                record[..11].copy_from_slice(name);
+                record[11] = flags;
+                record[26..28].copy_from_slice(&cluster.to_le_bytes());
+                record[28..32].copy_from_slice(&size.to_le_bytes());
+            }
+
+            let root = &mut volume[(1 + fat_sectors) * SECTOR..];
+            record(&mut root[..32], b"MUSIC      ", 16, 2, 0);
+            let data = &mut root[SECTOR..];
+            record(&mut data[..32], b"FRAGMENTM86", 0, 3, 528);
+            record(&mut data[32..64], b"BROKEN  M  ", 0, 4, 528);
+            record(&mut data[64..96], b"GAME    DAT", 0, 6, 80);
+            data[SECTOR..2 * SECTOR].fill(0x12);
+            data[3 * SECTOR..][..16].fill(0x34);
+
+            let archive = &mut data[4 * SECTOR..];
+            archive[..2].copy_from_slice(&0xf388u16.to_le_bytes());
+            for (byte, &name) in archive[3..].iter_mut().zip(b"PACKED.M2") {
+                *byte = name ^ 0xff;
+            }
+            archive[16..20].copy_from_slice(&16u32.to_le_bytes());
+            archive[20..24].copy_from_slice(&16u32.to_le_bytes());
+            archive[24..28].copy_from_slice(&64u32.to_le_bytes());
+            archive[64..80].fill(0x56 ^ 0x12);
+
+            let path =
+                std::env::temp_dir().join(format!("thbgm-fat-{}-{fat12}.hdi", std::process::id()));
+            fs::write(&path, image).unwrap();
+            let scores = load_scores(&path);
+            fs::remove_file(path).unwrap();
+            let scores = scores.unwrap();
+            assert_eq!(scores.len(), 2);
+            assert_eq!(scores[0].name, "FRAGMENT.M86");
+            assert_eq!(scores[0].data[..512], [0x12; 512]);
+            assert_eq!(scores[0].data[512..], [0x34; 16]);
+            assert_eq!(scores[1].name, "PACKED.M2");
+            assert_eq!(scores[1].data.as_ref(), &[0x56; 16]);
+        }
+    }
 }

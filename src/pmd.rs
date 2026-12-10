@@ -24,12 +24,17 @@ impl Timing {
 #[derive(Default)]
 pub struct Rendered {
     chunks: Mutex<Vec<Arc<[i16]>>>,
+    pub progress: Arc<Progress>,
+}
+
+#[derive(Default)]
+pub struct Progress {
     timing: OnceLock<Timing>,
     preview: Arc<OnceLock<Timing>>,
     buffered_frames: AtomicU64,
 }
 
-impl Rendered {
+impl Progress {
     pub fn timing(&self) -> Option<Timing> {
         self.timing.get().copied()
     }
@@ -98,9 +103,9 @@ impl Iterator for PmdSource {
         }
         if self.lookahead > 0
             && self.position.is_multiple_of(2)
-            && self.audio.timing().is_none()
+            && self.audio.progress.timing().is_none()
             && (self.position as u64 / 2).saturating_add(self.lookahead)
-                >= self.audio.buffered_frames.load(Ordering::Acquire)
+                >= self.audio.progress.buffered_frames.load(Ordering::Acquire)
         {
             // Wait for enough rendered PCM to know a finite fade can still
             // start on time. Retry at a stereo frame boundary.
@@ -113,7 +118,7 @@ impl Iterator for PmdSource {
             .as_ref()
             .is_none_or(|chunk| offset == 0 || offset >= chunk.len())
         {
-            if let Some(timing) = self.audio.timing() {
+            if let Some(timing) = self.audio.progress.timing() {
                 if self.position >= timing.frames as usize * 2 {
                     if !self.looping || timing.frames == 0 {
                         return None;
@@ -160,10 +165,11 @@ mod tests {
         let count = Arc::new(AtomicU64::new(0));
         let mut source = PmdSource::new(Arc::clone(&audio), 0, true, Arc::clone(&count));
         assert_eq!(source.by_ref().take(4).collect::<Vec<_>>(), [1, 2, 3, 4]);
-        assert!(audio.timing().is_none());
+        assert!(audio.progress.timing().is_none());
         assert!(source.by_ref().take(128).all(|sample| sample == 0));
         assert_eq!(count.load(Ordering::Relaxed), 4);
         assert!(audio
+            .progress
             .timing
             .set(Timing {
                 frames: 2,
@@ -207,16 +213,16 @@ mod tests {
             let audio = start(score, folder).unwrap();
             let ready = started.elapsed();
             assert!(
-                audio.timing().is_none(),
+                audio.progress.timing().is_none(),
                 "{name} had already finished rendering"
             );
             let mut source =
                 PmdSource::new(Arc::clone(&audio), 0, true, Arc::new(AtomicU64::new(0)));
             assert_eq!(source.by_ref().take(CHUNK_SAMPLES).count(), CHUNK_SAMPLES);
-            while audio.timing().is_none() && started.elapsed() < Duration::from_secs(30) {
+            while audio.progress.timing().is_none() && started.elapsed() < Duration::from_secs(30) {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            let timing = audio.timing().expect("PMD render did not finish");
+            let timing = audio.progress.timing().expect("PMD render did not finish");
             assert!(timing.frames > u64::from(RATE), "{name} {filename}");
             let rendered_seconds = timing.frames as f64 / f64::from(RATE);
             assert!(
@@ -351,6 +357,7 @@ impl Source for PmdSource {
             return None;
         }
         self.audio
+            .progress
             .timing()
             .map(|timing| Duration::from_secs_f64(timing.frames as f64 / f64::from(RATE)))
     }
@@ -384,7 +391,7 @@ pub fn stream(
 
 #[cfg(windows)]
 mod windows_backend {
-    use super::{Rendered, Timing, CHUNK_FRAMES, RATE};
+    use super::{Progress, Rendered, Timing, CHUNK_FRAMES, RATE};
     use crate::pc98::Score;
     use std::ffi::{c_char, c_void};
     use std::os::windows::ffi::OsStrExt;
@@ -640,8 +647,11 @@ mod windows_backend {
 
     pub fn start(score: &Score, samples_dir: &Path) -> io::Result<Arc<Rendered>> {
         let rendered = Arc::new(Rendered {
-            preview: Arc::clone(&score.preview),
-            ..Rendered::default()
+            chunks: Default::default(),
+            progress: Arc::new(Progress {
+                preview: Arc::clone(&score.preview),
+                ..Progress::default()
+            }),
         });
         let render_score = Arc::clone(&score.data);
         let target = Arc::downgrade(&rendered);
@@ -699,11 +709,12 @@ mod windows_backend {
                     let frames = completed.len() / 2;
                     target.chunks.lock().unwrap().push(completed.into());
                     target
+                        .progress
                         .buffered_frames
                         .fetch_add(frames as u64, Ordering::Release);
                 }
                 if let Some(timing) = timing {
-                    let _ = target.timing.set(timing);
+                    let _ = target.progress.timing.set(timing);
                 }
                 if let Some(sender) = ready.take() {
                     let _ = sender.send(Ok(()));

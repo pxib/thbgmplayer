@@ -299,7 +299,7 @@ impl Player {
                         pmd::start(score, sample_dir)?
                     }
                 };
-                let frame = frame_at(seconds, pmd::RATE).min(audio.seek_limit());
+                let frame = frame_at(seconds, pmd::RATE).min(audio.progress.seek_limit());
                 rendered_pmd = Some((Arc::clone(&score.data), Arc::clone(&audio)));
                 Timeline::append_pmd(&sink, audio, frame, segment)
             }
@@ -433,7 +433,7 @@ pub struct Timeline {
     start_frame: u64,
     total_frames: Option<u64>,
     loop_frame: Option<u64>,
-    pmd: Option<Arc<pmd::Rendered>>,
+    pmd: Option<Arc<pmd::Progress>>,
     segment: Segment,
 }
 
@@ -472,7 +472,7 @@ impl Timeline {
             start_frame: frame,
             total_frames: None,
             loop_frame: None,
-            pmd: Some(Arc::clone(&audio)),
+            pmd: Some(Arc::clone(&audio.progress)),
             segment,
         };
         let lookahead = if segment.options.passes.is_some() {

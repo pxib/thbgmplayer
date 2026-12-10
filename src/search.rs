@@ -7,6 +7,7 @@ pub struct IndexedGame {
     pub folder: PathBuf,
     pub name: String,
     pub entries: Arc<[PlaylistEntry]>,
+    game_key: String,
     keys: Vec<String>,
 }
 
@@ -20,18 +21,15 @@ impl IndexedGame {
         let keys = entries
             .iter()
             .map(|entry| {
-                format!(
-                    "{}\n{}\n{name}\n{original_name}",
-                    entry.name(),
-                    entry.filename().unwrap_or_default()
-                )
-                .to_lowercase()
+                format!("{}\n{}", entry.name(), entry.filename().unwrap_or_default()).to_lowercase()
             })
             .collect();
+        let game_key = format!("{name}\n{original_name}").to_lowercase();
         Self {
             folder,
             name,
             entries: entries.into(),
+            game_key,
             keys,
         }
     }
@@ -61,7 +59,11 @@ impl TrackIndex {
         index
     }
 
-    pub fn matches<'a>(&'a self, query: &str) -> Vec<(&'a IndexedGame, usize)> {
+    pub fn game(&self, index: usize) -> &IndexedGame {
+        &self.games[index]
+    }
+
+    pub fn matches(&self, query: &str) -> Vec<(usize, usize)> {
         let query = query.to_lowercase();
         let terms: Vec<_> = query.split_whitespace().collect();
         if terms.is_empty() {
@@ -69,16 +71,21 @@ impl TrackIndex {
         }
         self.games
             .iter()
-            .flat_map(|game| {
-                let terms = &terms;
+            .enumerate()
+            .flat_map(|(game_index, game)| {
+                let track_terms: Vec<_> = terms
+                    .iter()
+                    .copied()
+                    .filter(|term| !game.game_key.contains(term))
+                    .collect();
                 game.keys
                     .iter()
                     .enumerate()
                     .filter_map(move |(index, key)| {
-                        terms
+                        track_terms
                             .iter()
                             .all(|term| key.contains(term))
-                            .then_some((game, index))
+                            .then_some((game_index, index))
                     })
             })
             .collect()
