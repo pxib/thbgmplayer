@@ -1,8 +1,9 @@
-use crate::player::{Player, PlaylistEntry, Timeline};
+use crate::player::{PlayOptions, Player, PlaylistEntry, Timeline};
 use eframe::egui;
 use parking_lot::Mutex;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
+use std::num::NonZeroU32;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -29,6 +30,59 @@ impl PlaybackMode {
 
     fn advances(self) -> bool {
         matches!(self, Self::Sequential | Self::Shuffle)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoopCount {
+    #[default]
+    ByMode,
+    Infinite,
+    Finite(NonZeroU32),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum FadeOut {
+    #[default]
+    Disabled,
+    Preset(u8),
+    Custom(f64),
+}
+
+impl FadeOut {
+    pub const PRESETS: [u8; 4] = [1, 3, 5, 10];
+
+    pub fn seconds(self) -> f64 {
+        match self {
+            Self::Disabled => 0.0,
+            Self::Preset(seconds) => f64::from(seconds),
+            Self::Custom(seconds) => seconds,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PlaybackSettings {
+    pub loops: LoopCount,
+    pub fade: FadeOut,
+}
+
+impl PlaybackSettings {
+    fn options(self, mode: PlaybackMode) -> PlayOptions {
+        let passes = match (mode, self.loops) {
+            (PlaybackMode::Once, _) => PlayOptions::ONCE.passes,
+            (_, LoopCount::Infinite) | (PlaybackMode::Loop, LoopCount::ByMode) => None,
+            (_, LoopCount::Finite(passes)) => Some(passes),
+            (_, LoopCount::ByMode) => PlayOptions::ONCE.passes,
+        };
+        PlayOptions {
+            passes,
+            fade_seconds: if passes.is_some() {
+                self.fade.seconds()
+            } else {
+                0.0
+            },
+        }
     }
 }
 
@@ -96,6 +150,7 @@ pub struct PlaybackSnapshot {
     pub timeline: Option<Timeline>,
     pub active: bool,
     pub paused: bool,
+    pub spirit_world: Option<bool>,
     pub notice: Option<String>,
 }
 
@@ -108,6 +163,8 @@ pub enum Command {
     Seek(f64),
     Volume(u8),
     Mode(PlaybackMode),
+    Settings(PlaybackSettings),
+    SpiritWorld(bool),
     Shutdown,
 }
 
@@ -128,6 +185,7 @@ impl Transport {
         ctx: egui::Context,
         volume: u8,
         mode: PlaybackMode,
+        settings: PlaybackSettings,
         #[cfg(windows)] window: Option<windows::Win32::Foundation::HWND>,
     ) -> io::Result<Self> {
         let (requests, receiver) = mpsc::channel();
@@ -143,6 +201,7 @@ impl Transport {
                     queue: None,
                     volume,
                     mode,
+                    settings,
                     notice: None,
                 };
                 #[cfg(windows)]
@@ -251,6 +310,7 @@ struct Playback {
     queue: Option<PlayingPlaylist>,
     volume: u8,
     mode: PlaybackMode,
+    settings: PlaybackSettings,
     notice: Option<String>,
 }
 
@@ -267,6 +327,7 @@ impl Playback {
             timeline: self.player.as_ref().and_then(Player::timeline).cloned(),
             active: self.active(),
             paused: self.paused(),
+            spirit_world: self.player.as_ref().and_then(Player::spirit_world),
             notice: self.notice.take(),
         }
     }
@@ -288,7 +349,7 @@ impl Playback {
         self.player
             .as_mut()
             .unwrap()
-            .play(entry, self.mode == PlaybackMode::Loop)
+            .play(entry, self.settings.options(self.mode))
             .map_err(|error| format!("Could not play {}: {error}", entry.name()))
     }
 
@@ -392,13 +453,26 @@ impl Playback {
                 if mode != self.mode {
                     if let Some(player) = &mut self.player {
                         player
-                            .set_looping(mode == PlaybackMode::Loop)
+                            .set_options(self.settings.options(mode))
                             .map_err(|error| error.to_string())?;
                     }
                     self.mode = mode;
                     if let Some(queue) = &mut self.queue {
                         queue.set_mode(mode);
                     }
+                }
+            }
+            Command::Settings(settings) => {
+                if let Some(player) = &mut self.player {
+                    player
+                        .set_options(settings.options(self.mode))
+                        .map_err(|error| error.to_string())?;
+                }
+                self.settings = settings;
+            }
+            Command::SpiritWorld(enabled) => {
+                if let Some(player) = &self.player {
+                    player.set_spirit_world(enabled);
                 }
             }
             Command::Shutdown => unreachable!("handled by the playback thread"),
@@ -434,6 +508,60 @@ mod tests {
 
     #[test]
     #[ignore = "requires the THBGM_TEST_COLLECTION folder and an audio device"]
+    fn spirit_world_switch_keeps_the_live_ten_desires_timeline() {
+        let root = std::path::PathBuf::from(std::env::var_os("THBGM_TEST_COLLECTION").unwrap());
+        let entries: Arc<[PlaylistEntry]> = archive_playlist(
+            &root.join("Touhou 13 - Ten Desires").join("thbgm.dat"),
+            None,
+        )
+        .unwrap()
+        .into();
+        let index = entries
+            .iter()
+            .position(|entry| entry.filename() == Some("th13_01b.wav"))
+            .unwrap();
+        let transport = Transport::new(
+            egui::Context::default(),
+            0,
+            PlaybackMode::Loop,
+            PlaybackSettings::default(),
+            #[cfg(windows)]
+            None,
+        )
+        .unwrap();
+        transport.send(Command::Start(entries, index)).unwrap();
+        transport.send(Command::Pause).unwrap();
+        transport.send(Command::Seek(12.0)).unwrap();
+        let paused = transport.snapshot();
+        assert_eq!(paused.spirit_world, Some(true));
+
+        transport.send(Command::SpiritWorld(false)).unwrap();
+        let switched = transport.snapshot();
+        assert!(switched.paused);
+        assert_eq!(switched.playing.unwrap().index, index);
+        assert_eq!(switched.spirit_world, Some(false));
+        let timeline = switched.timeline.unwrap();
+        assert!(timeline.shares_position_with(&paused.timeline.unwrap()));
+        assert_eq!(timeline.position(), 12.0);
+
+        transport.send(Command::Resume).unwrap();
+        transport.send(Command::SpiritWorld(true)).unwrap();
+        let live = transport.snapshot();
+        assert!(!live.paused);
+        assert_eq!(live.spirit_world, Some(true));
+        assert!(timeline.shares_position_with(&live.timeline.unwrap()));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while timeline.position() <= 12.0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Playback did not advance"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the THBGM_TEST_COLLECTION folder and an audio device"]
     fn transport_advances_without_gui_frames_and_skips_a_missing_track() {
         let root = std::path::PathBuf::from(std::env::var_os("THBGM_TEST_COLLECTION").unwrap());
         let load = |folder: &str| {
@@ -452,6 +580,7 @@ mod tests {
             egui::Context::default(),
             0,
             PlaybackMode::Once,
+            PlaybackSettings::default(),
             #[cfg(windows)]
             None,
         )

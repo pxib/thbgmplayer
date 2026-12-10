@@ -1,11 +1,12 @@
-use crate::bgm::{self, ArchiveSource, Track};
+use crate::bgm::{self, ArchiveSource, SpiritSource, Track};
 use crate::{pc98, pmd};
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use std::fs::File;
 use std::io::BufReader;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::time::Duration;
@@ -16,10 +17,12 @@ pub enum PlaylistEntry {
     File {
         path: PathBuf,
         title: Option<String>,
+        commentary: Option<Arc<str>>,
     },
     Archive {
         path: PathBuf,
         track: Track,
+        alternate: Option<Track>,
     },
     Pc98 {
         path: PathBuf,
@@ -29,7 +32,31 @@ pub enum PlaylistEntry {
 
 impl PlaylistEntry {
     pub fn file(path: PathBuf) -> Self {
-        Self::File { path, title: None }
+        let track = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("");
+        let metadata = if track.to_ascii_lowercase().starts_with("th06_") {
+            path.parent().map(bgm::classic_music_room).unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        Self::file_with_music_room(path, &metadata)
+    }
+
+    fn file_with_music_room(
+        path: PathBuf,
+        tracks: &std::collections::HashMap<String, bgm::MusicRoomTrack>,
+    ) -> Self {
+        let info = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| tracks.get(&stem.to_ascii_lowercase()));
+        Self::File {
+            path,
+            title: info.map(|info| info.title.clone()),
+            commentary: info.and_then(|info| info.commentary.clone()),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -53,7 +80,7 @@ impl PlaylistEntry {
                 .or_else(|| self.filename())
                 .unwrap_or("Audio file"),
             Self::Archive { track, .. } => track.title.as_deref().unwrap_or(&track.name),
-            Self::Pc98 { score, .. } => &score.name,
+            Self::Pc98 { score, .. } => score.title.as_deref().unwrap_or(&score.name),
         }
     }
 
@@ -62,6 +89,14 @@ impl PlaylistEntry {
             Self::File { path, .. } => path.file_name().and_then(|name| name.to_str()),
             Self::Archive { track, .. } => Some(&track.name),
             Self::Pc98 { score, .. } => Some(&score.name),
+        }
+    }
+
+    pub fn commentary(&self) -> Option<&Arc<str>> {
+        match self {
+            Self::File { commentary, .. } => commentary.as_ref(),
+            Self::Archive { track, .. } => track.commentary.as_ref(),
+            Self::Pc98 { score, .. } => score.commentary.as_ref(),
         }
     }
 
@@ -94,19 +129,40 @@ impl PlaylistEntry {
 
 pub fn archive_playlist(path: &Path, index: Option<&Path>) -> std::io::Result<Vec<PlaylistEntry>> {
     if pc98::is_image(path) {
-        return Ok(pc98::load_scores(path)?
+        let path = pc98::japanese_source(path)?;
+        return Ok(pc98::load_scores(&path)?
             .into_iter()
             .map(|score| PlaylistEntry::Pc98 {
-                path: path.to_owned(),
+                path: path.clone(),
                 score,
             })
             .collect());
     }
-    Ok(bgm::load_tracks(path, index)?
-        .into_iter()
-        .map(|track| PlaylistEntry::Archive {
-            path: path.to_owned(),
-            track,
+    let tracks = bgm::load_tracks(path, index)?;
+    let names: std::collections::HashMap<_, _> = tracks
+        .iter()
+        .map(|track| (track.name.to_ascii_lowercase(), track))
+        .collect();
+    Ok(tracks
+        .iter()
+        .map(|track| {
+            let name = track.name.to_ascii_lowercase();
+            let alternate = name
+                .strip_prefix("th13_")
+                .and_then(|name| name.strip_suffix(".wav"))
+                .and_then(|stem| {
+                    let counterpart = if let Some(base) = stem.strip_suffix('b') {
+                        format!("th13_{base}.wav")
+                    } else {
+                        format!("th13_{stem}b.wav")
+                    };
+                    names.get(&counterpart).map(|&track| track.clone())
+                });
+            PlaylistEntry::Archive {
+                path: path.to_owned(),
+                track: track.clone(),
+                alternate,
+            }
         })
         .collect())
 }
@@ -120,18 +176,39 @@ pub fn directory_playlist(path: &Path) -> Vec<PlaylistEntry> {
         .filter(|path| PlaylistEntry::is_audio_file(path))
         .collect();
     files.sort();
-    let titles = bgm::classic_titles(path);
+    let tracks = bgm::classic_music_room(path);
     files
         .into_iter()
-        .map(|path| {
-            let title = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .and_then(|stem| titles.get(&stem.to_ascii_lowercase()))
-                .cloned();
-            PlaylistEntry::File { path, title }
-        })
+        .map(|path| PlaylistEntry::file_with_music_room(path, &tracks))
         .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayOptions {
+    pub passes: Option<NonZeroU32>,
+    pub fade_seconds: f64,
+}
+
+impl PlayOptions {
+    pub const ONCE: Self = Self {
+        passes: NonZeroU32::new(1),
+        fade_seconds: 0.0,
+    };
+
+    fn repeats(self) -> bool {
+        self.passes.is_none_or(|passes| passes.get() > 1)
+    }
+
+    fn clamp_pass(self, pass: u64) -> u64 {
+        self.passes
+            .map_or(pass, |passes| pass.min(u64::from(passes.get() - 1)))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Segment {
+    options: PlayOptions,
+    pass: u64,
 }
 
 pub struct Player {
@@ -159,34 +236,59 @@ impl Player {
     pub fn play(
         &mut self,
         entry: &PlaylistEntry,
-        looping: bool,
+        options: PlayOptions,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.start(entry, looping, 0.0, false)
+        self.start(entry, Segment { options, pass: 0 }, 0.0, None, false)
     }
 
     fn start(
         &mut self,
         entry: &PlaylistEntry,
-        looping: bool,
+        segment: Segment,
         seconds: f64,
+        spirit_world: Option<Arc<AtomicBool>>,
         paused: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let sink = Sink::try_new(&self.stream_handle)?;
         sink.set_volume(self.volume);
         sink.pause();
         let mut rendered_pmd = None;
+        let mut arrangement = None;
+        let looping = segment.options.repeats();
         let timeline = match entry {
-            PlaylistEntry::File { path, .. } => append_file(&sink, path, seconds, looping)?,
-            PlaylistEntry::Archive { path, track } => {
-                let frame = frame_at(seconds, track.sample_rate()).min(track.frames());
-                let source = ArchiveSource::open_at(path, track, looping, frame)?;
-                Timeline::append(
-                    &sink,
-                    source,
-                    frame,
-                    Some(track.frames()),
-                    looping.then(|| track.loop_frame().unwrap_or(0)),
-                )
+            PlaylistEntry::File { path, .. } => append_file(&sink, path, seconds, segment)?,
+            PlaylistEntry::Archive {
+                path,
+                track,
+                alternate,
+            } => {
+                let spirit_first = track.name.to_ascii_lowercase().ends_with("b.wav");
+                let (normal, spirit) = match alternate {
+                    Some(alternate) if spirit_first => (alternate, Some(track)),
+                    _ => (track, alternate.as_ref()),
+                };
+                let frame = frame_at(seconds, normal.sample_rate()).min(normal.frames());
+                let bounds = (
+                    Some(normal.frames()),
+                    Some(normal.loop_frame().unwrap_or(0)),
+                );
+                if let Some(spirit) = spirit {
+                    let selected =
+                        spirit_world.unwrap_or_else(|| Arc::new(AtomicBool::new(spirit_first)));
+                    let source = SpiritSource::open(
+                        path,
+                        normal,
+                        spirit,
+                        Arc::clone(&selected),
+                        looping,
+                        frame,
+                    )?;
+                    arrangement = Some(selected);
+                    Timeline::append(&sink, source, frame, bounds, segment)
+                } else {
+                    let source = ArchiveSource::open_at(path, normal, looping, frame)?;
+                    Timeline::append(&sink, source, frame, bounds, segment)
+                }
             }
             PlaylistEntry::Pc98 { path, score } => {
                 let audio = match &self.rendered_pmd {
@@ -199,7 +301,7 @@ impl Player {
                 };
                 let frame = frame_at(seconds, pmd::RATE).min(audio.seek_limit());
                 rendered_pmd = Some((Arc::clone(&score.data), Arc::clone(&audio)));
-                Timeline::append_pmd(&sink, audio, frame, looping)
+                Timeline::append_pmd(&sink, audio, frame, segment)
             }
         };
         self.stop();
@@ -210,8 +312,8 @@ impl Player {
         self.sink = Some(sink);
         self.playback = Some(Playback {
             entry: entry.clone(),
-            looping,
             timeline,
+            spirit_world: arrangement,
         });
         Ok(())
     }
@@ -220,25 +322,54 @@ impl Player {
         self.playback.as_ref().map(|playback| &playback.timeline)
     }
 
+    pub fn spirit_world(&self) -> Option<bool> {
+        Some(
+            self.playback
+                .as_ref()?
+                .spirit_world
+                .as_ref()?
+                .load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn set_spirit_world(&self, enabled: bool) {
+        if let Some(selected) = self
+            .playback
+            .as_ref()
+            .and_then(|playback| playback.spirit_world.as_ref())
+        {
+            selected.store(enabled, Ordering::Relaxed);
+        }
+    }
+
     pub fn seek(&mut self, seconds: f64) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(playback) = &self.playback {
             self.start(
                 &playback.entry.clone(),
-                playback.looping,
+                Segment {
+                    pass: playback.timeline.cursor().1,
+                    ..playback.timeline.segment
+                },
                 seconds,
+                playback.spirit_world.clone(),
                 self.is_paused(),
             )?;
         }
         Ok(())
     }
 
-    pub fn set_looping(&mut self, looping: bool) -> Result<(), Box<dyn std::error::Error>> {
+    pub fn set_options(&mut self, options: PlayOptions) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(playback) = &self.playback {
-            if playback.looping != looping && self.is_active() {
+            if playback.timeline.segment.options != options && self.is_active() {
+                let (frame, pass) = playback.timeline.cursor();
                 self.start(
                     &playback.entry.clone(),
-                    looping,
-                    playback.timeline.position(),
+                    Segment {
+                        options,
+                        pass: options.clamp_pass(pass),
+                    },
+                    playback.timeline.seconds(frame),
+                    playback.spirit_world.clone(),
                     self.is_paused(),
                 )?;
             }
@@ -290,8 +421,8 @@ impl Player {
 
 struct Playback {
     entry: PlaylistEntry,
-    looping: bool,
     timeline: Timeline,
+    spirit_world: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone)]
@@ -302,7 +433,8 @@ pub struct Timeline {
     start_frame: u64,
     total_frames: Option<u64>,
     loop_frame: Option<u64>,
-    pmd: Option<(Arc<pmd::Rendered>, bool)>,
+    pmd: Option<Arc<pmd::Rendered>>,
+    segment: Segment,
 }
 
 impl Timeline {
@@ -315,103 +447,131 @@ impl Timeline {
         sink: &Sink,
         source: impl Source<Item = i16> + Send + 'static,
         start_frame: u64,
-        total_frames: Option<u64>,
-        loop_frame: Option<u64>,
+        bounds: (Option<u64>, Option<u64>),
+        segment: Segment,
     ) -> Self {
-        let samples_read = Arc::new(AtomicU64::new(0));
         let timeline = Self {
-            samples_read: Arc::clone(&samples_read),
+            samples_read: Arc::new(AtomicU64::new(0)),
             channels: source.channels(),
             sample_rate: source.sample_rate(),
             start_frame,
-            total_frames,
-            loop_frame,
+            total_frames: bounds.0,
+            loop_frame: bounds.1,
             pmd: None,
+            segment,
         };
-        sink.append(CountedSource {
-            source,
-            samples_read,
-            count: 0,
-        });
+        timeline.attach(sink, source);
         timeline
     }
 
-    fn append_pmd(sink: &Sink, audio: Arc<pmd::Rendered>, frame: u64, looping: bool) -> Self {
-        let samples_read = Arc::new(AtomicU64::new(0));
-        let source = pmd::PmdSource::new(
-            Arc::clone(&audio),
-            frame,
-            looping,
-            Arc::clone(&samples_read),
-        );
+    fn append_pmd(sink: &Sink, audio: Arc<pmd::Rendered>, frame: u64, segment: Segment) -> Self {
         let timeline = Self {
-            samples_read,
-            channels: source.channels(),
-            sample_rate: source.sample_rate(),
+            samples_read: Arc::new(AtomicU64::new(0)),
+            channels: 2,
+            sample_rate: pmd::RATE,
             start_frame: frame,
             total_frames: None,
             loop_frame: None,
-            pmd: Some((audio, looping)),
+            pmd: Some(Arc::clone(&audio)),
+            segment,
         };
-        sink.append(source);
+        let lookahead = if segment.options.passes.is_some() {
+            frame_at(segment.options.fade_seconds, pmd::RATE)
+        } else {
+            0
+        };
+        let source = pmd::PmdSource::new(
+            audio,
+            frame,
+            segment.options.repeats(),
+            Arc::clone(&timeline.samples_read),
+        )
+        .with_lookahead(lookahead);
+        timeline.attach(sink, source);
         timeline
     }
 
+    fn attach(&self, sink: &Sink, source: impl Source<Item = i16> + Send + 'static) {
+        sink.append(TrackSource {
+            timeline: self.clone(),
+            source,
+            count: 0,
+            fade_frames: frame_at(self.segment.options.fade_seconds, self.sample_rate),
+        });
+    }
+
     fn boundaries(&self) -> (Option<u64>, Option<u64>) {
-        if let Some((audio, looping)) = &self.pmd {
+        if let Some(audio) = &self.pmd {
             let Some(timing) = audio.timing() else {
                 return (None, None);
             };
-            let loop_frame =
-                (*looping && timing.frames > 0).then(|| timing.loop_frame.unwrap_or(0));
-            return (Some(timing.frames), loop_frame);
+            return (Some(timing.frames), Some(timing.loop_frame.unwrap_or(0)));
         }
         (self.total_frames, self.loop_frame)
     }
 
-    pub fn position(&self) -> f64 {
+    fn schedule(&self) -> Option<(u64, u64)> {
+        let repeats = u64::from(self.segment.options.passes?.get() - 1);
+        let (end, start) = self.boundaries();
+        let (end, start) = (end?, start?);
+        let length = end - start;
+        let total = end.saturating_add(repeats.saturating_mul(length));
+        let offset = self
+            .start_frame
+            .saturating_add(self.segment.pass.saturating_mul(length));
+        Some((total, offset))
+    }
+
+    fn cursor(&self) -> (u64, u64) {
         let samples = self.samples_read.load(Ordering::Relaxed);
         let frame = self.start_frame + samples / u64::from(self.channels);
-        let frame = match self.boundaries() {
-            (Some(end), Some(start)) if frame >= end && samples != 0 => {
-                start + (frame - end) % (end - start)
+        match self.boundaries() {
+            (Some(end), Some(start))
+                if self.segment.options.repeats()
+                    && end > start
+                    && frame >= end
+                    && samples != 0 =>
+            {
+                let pass = self.segment.pass + 1 + (frame - end) / (end - start);
+                if self.segment.options.clamp_pass(pass) < pass {
+                    (end, self.segment.options.clamp_pass(pass))
+                } else {
+                    (start + (frame - end) % (end - start), pass)
+                }
             }
-            (Some(end), _) => frame.min(end),
-            _ => frame,
-        };
-        self.seconds(frame)
+            (Some(end), _) => (frame.min(end), self.segment.pass),
+            _ => (frame, self.segment.pass),
+        }
+    }
+
+    pub fn position(&self) -> f64 {
+        self.seconds(self.cursor().0)
     }
 
     pub fn duration(&self) -> Option<f64> {
         self.boundaries()
             .0
             .map(|frame| self.seconds(frame))
-            .or_else(|| {
-                self.pmd
-                    .as_ref()?
-                    .0
-                    .preview()
-                    .map(|timing| timing.seconds())
-            })
+            .or_else(|| self.pmd.as_ref()?.preview().map(|timing| timing.seconds()))
     }
 
     pub fn loop_start(&self) -> Option<f64> {
-        self.boundaries()
-            .1
-            .map(|frame| self.seconds(frame))
-            .or_else(|| {
-                let (audio, looping) = self.pmd.as_ref()?;
-                if !looping || audio.timing().is_some() {
-                    return None;
-                }
-                let timing = audio.preview()?;
-                Some(self.seconds(timing.loop_frame.unwrap_or(0)))
-            })
+        if !self.segment.options.repeats() {
+            return None;
+        }
+        if let Some(audio) = &self.pmd {
+            return audio
+                .timing()
+                .or_else(|| audio.preview())?
+                .loop_frame
+                .map(|frame| self.seconds(frame));
+        }
+        self.loop_frame.map(|frame| self.seconds(frame))
     }
 
     pub fn seek_limit(&self) -> Option<f64> {
         match &self.pmd {
-            Some((audio, _)) => Some(self.seconds(audio.seek_limit())),
+            Some(audio) => Some(self.seconds(audio.seek_limit())),
             None => self.duration(),
         }
     }
@@ -419,7 +579,7 @@ impl Timeline {
     pub fn is_measuring(&self) -> bool {
         self.pmd
             .as_ref()
-            .is_some_and(|(audio, _)| audio.timing().is_none())
+            .is_some_and(|audio| audio.timing().is_none())
     }
 
     fn seconds(&self, frame: u64) -> f64 {
@@ -427,35 +587,62 @@ impl Timeline {
     }
 }
 
-struct CountedSource<S> {
+struct TrackSource<S> {
     source: S,
-    samples_read: Arc<AtomicU64>,
+    timeline: Timeline,
     count: u64,
+    fade_frames: u64,
 }
 
-impl<S: Iterator<Item = i16>> Iterator for CountedSource<S> {
+impl<S: Iterator<Item = i16>> Iterator for TrackSource<S> {
     type Item = i16;
 
-    fn next(&mut self) -> Option<Self::Item> {
+    fn next(&mut self) -> Option<i16> {
+        let mut gain = 1.0;
+        if let Some((total, offset)) = self.timeline.schedule() {
+            let frame = offset.saturating_add(self.count / u64::from(self.timeline.channels));
+            let remaining = total.checked_sub(frame)?.checked_sub(1)?;
+            let fade = self.fade_frames.min(total);
+            if fade != 0 && remaining < fade {
+                gain = remaining as f64 / fade.saturating_sub(1).max(1) as f64;
+            }
+        }
         let sample = self.source.next()?;
-        self.count += 1;
-        self.samples_read.store(self.count, Ordering::Relaxed);
-        Some(sample)
+        if self.timeline.pmd.is_some() {
+            // Temporary PMD underruns emit silence without advancing the score.
+            self.count = self.timeline.samples_read.load(Ordering::Relaxed);
+        } else {
+            self.count += 1;
+            self.timeline
+                .samples_read
+                .store(self.count, Ordering::Relaxed);
+        }
+        Some(if gain == 1.0 {
+            sample
+        } else {
+            (f64::from(sample) * gain).round() as i16
+        })
     }
 }
 
-impl<S: Source<Item = i16>> Source for CountedSource<S> {
+impl<S: Source<Item = i16>> Source for TrackSource<S> {
     fn current_frame_len(&self) -> Option<usize> {
         self.source.current_frame_len()
     }
+
     fn channels(&self) -> u16 {
         self.source.channels()
     }
+
     fn sample_rate(&self) -> u32 {
         self.source.sample_rate()
     }
+
     fn total_duration(&self) -> Option<Duration> {
-        self.source.total_duration()
+        let (total, offset) = self.timeline.schedule()?;
+        Some(Duration::from_secs_f64(
+            self.timeline.seconds(total.saturating_sub(offset)),
+        ))
     }
 }
 
@@ -467,8 +654,9 @@ fn append_file(
     sink: &Sink,
     path: &Path,
     seconds: f64,
-    looping: bool,
+    segment: Segment,
 ) -> Result<Timeline, Box<dyn std::error::Error>> {
+    let looping = segment.options.repeats();
     // Touhou 6 uses PCM WAV files, which can jump directly to the requested frame.
     if path
         .extension()
@@ -490,17 +678,31 @@ fn append_file(
                     sink,
                     source,
                     frame,
-                    Some(u64::from(total)),
-                    looping.then_some(0),
+                    (Some(u64::from(total)), Some(0)),
+                    segment,
                 ));
             }
         }
     }
     let source = Decoder::new(BufReader::new(File::open(path)?))?;
     let rate = source.sample_rate();
-    let total = source
-        .total_duration()
-        .map(|duration| frame_at(duration.as_secs_f64(), rate));
+    let exact = segment.options.passes.is_some() && (looping || segment.options.fade_seconds > 0.0);
+    let total = if exact {
+        // Container durations can be missing or rounded. Count decoded frames
+        // once so a finite repeat or fade ends at the actual PCM boundary.
+        let channels = u64::from(source.channels());
+        let (lower, upper) = source.size_hint();
+        let samples = if upper == Some(lower) {
+            lower
+        } else {
+            Decoder::new(BufReader::new(File::open(path)?))?.count()
+        } as u64;
+        Some(samples / channels)
+    } else {
+        source
+            .total_duration()
+            .map(|duration| frame_at(duration.as_secs_f64(), rate))
+    };
     let frame = frame_at(seconds, rate).min(total.unwrap_or(u64::MAX));
     if looping && total != Some(0) {
         let source = Decoder::new_looped(BufReader::new(File::open(path)?))?;
@@ -508,16 +710,16 @@ fn append_file(
             sink,
             skip_frames(source, frame),
             frame,
-            total,
-            total.map(|_| 0),
+            (total, total.map(|_| 0)),
+            segment,
         ));
     }
     Ok(Timeline::append(
         sink,
         skip_frames(source, frame),
         frame,
-        total,
-        None,
+        (total, exact.then_some(0)),
+        segment,
     ))
 }
 
@@ -598,10 +800,79 @@ mod tests {
     }
 
     #[test]
+    fn finite_repeats_fade_to_silence_on_the_last_stereo_frame() {
+        let (sink, mut output) = Sink::new_idle();
+        let source = SamplesBuffer::new(2, 4, vec![900i16; 8]).repeat_infinite();
+        let timeline = Timeline::append(
+            &sink,
+            source,
+            0,
+            (Some(4), Some(1)),
+            Segment {
+                options: PlayOptions {
+                    passes: NonZeroU32::new(2),
+                    fade_seconds: 1.0,
+                },
+                pass: 0,
+            },
+        );
+        assert_eq!(
+            output.by_ref().take(8).collect::<Vec<_>>(),
+            [900.0 / 32768.0; 8]
+        );
+        assert_eq!(timeline.cursor(), (1, 1));
+        assert_eq!(
+            output.by_ref().take(6).collect::<Vec<_>>(),
+            [600, 600, 300, 300, 0, 0].map(|sample| sample as f32 / 32768.0)
+        );
+        assert_eq!(timeline.cursor(), (4, 1));
+        let _ = output.next();
+        assert!(sink.empty());
+    }
+
+    #[test]
+    fn seeking_in_the_final_pass_preserves_the_fade_and_repeat_budget() {
+        let (sink, mut output) = Sink::new_idle();
+        let source = SamplesBuffer::new(1, 4, vec![900i16; 4]).repeat_infinite();
+        let timeline = Timeline::append(
+            &sink,
+            source,
+            2,
+            (Some(4), Some(1)),
+            Segment {
+                options: PlayOptions {
+                    passes: NonZeroU32::new(2),
+                    fade_seconds: 1.0,
+                },
+                pass: 1,
+            },
+        );
+        assert_eq!(timeline.cursor(), (2, 1));
+        assert_eq!(
+            output.by_ref().take(2).collect::<Vec<_>>(),
+            [300.0 / 32768.0, 0.0]
+        );
+        let _ = output.next();
+        assert!(sink.empty());
+    }
+
+    #[test]
     fn timeline_starts_at_the_seek_position_and_wraps_at_the_loop_end() {
         let (sink, mut output) = Sink::new_idle();
         let source = SamplesBuffer::new(2, 100, vec![1i16; 200]);
-        let timeline = Timeline::append(&sink, source, 80, Some(100), Some(30));
+        let timeline = Timeline::append(
+            &sink,
+            source,
+            80,
+            (Some(100), Some(30)),
+            Segment {
+                options: PlayOptions {
+                    passes: None,
+                    ..PlayOptions::ONCE
+                },
+                pass: 0,
+            },
+        );
         assert_eq!(timeline.duration(), Some(1.0));
         assert_eq!(timeline.loop_start(), Some(0.3));
         assert_eq!(timeline.position(), 0.8);

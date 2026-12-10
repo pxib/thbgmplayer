@@ -1,4 +1,4 @@
-use crate::bgm::find_bgm_archive;
+use crate::bgm::{find_bgm_archive, game_label};
 use crate::player::{archive_playlist, directory_playlist, PlaylistEntry};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,16 +12,16 @@ pub struct IndexedGame {
 
 impl IndexedGame {
     fn new(folder: PathBuf, entries: Vec<PlaylistEntry>) -> Self {
-        let name = folder
+        let name = game_label(&folder).into_owned();
+        let original_name = folder
             .file_name()
             .unwrap_or(folder.as_os_str())
-            .to_string_lossy()
-            .into_owned();
+            .to_string_lossy();
         let keys = entries
             .iter()
             .map(|entry| {
                 format!(
-                    "{}\n{}\n{name}",
+                    "{}\n{}\n{name}\n{original_name}",
                     entry.name(),
                     entry.filename().unwrap_or_default()
                 )
@@ -95,6 +95,7 @@ mod tests {
             PathBuf::from("Imperishable Night"),
             vec![
                 PlaylistEntry::File {
+                    commentary: None,
                     path: PathBuf::from("th08_01.wav"),
                     title: Some("永夜抄 ～ Eastern Night".to_owned()),
                 },

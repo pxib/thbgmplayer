@@ -8,6 +8,10 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 const HEADER_SIZE: u64 = 16;
@@ -17,6 +21,7 @@ const RECORD_SIZE: usize = 52;
 pub struct Track {
     pub name: String,
     pub title: Option<String>,
+    pub commentary: Option<Arc<str>>,
     offset: u64,
     intro_bytes: u64,
     total_bytes: u64,
@@ -58,15 +63,15 @@ pub fn load_tracks(archive: &Path, index: Option<&Path>) -> io::Result<Vec<Track
         return Err(invalid("Expected a Touhou ZWAV BGM archive"));
     }
 
-    let sibling = archive.with_extension("fmt");
-    if let Some(index) = index {
-        return parse_index(BufReader::new(File::open(index)?), archive_len);
-    }
-    match File::open(&sibling) {
-        Ok(file) => return parse_index(BufReader::new(file), archive_len),
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
+    let mut external_tracks = if let Some(index) = index {
+        Some(parse_index(BufReader::new(File::open(index)?), archive_len)?)
+    } else {
+        match File::open(archive.with_extension("fmt")) {
+            Ok(file) => Some(parse_index(BufReader::new(file), archive_len)?),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        }
+    };
 
     let folder = archive
         .parent()
@@ -86,7 +91,11 @@ pub fn load_tracks(archive: &Path, index: Option<&Path>) -> io::Result<Vec<Track
     while game_stem.len() > 4 && game_stem.ends_with('0') {
         game_stem.pop();
     }
-    let mut archives = dat_files(folder)?;
+    let mut archives = match dat_files(folder) {
+        Ok(archives) => archives,
+        Err(_) if external_tracks.is_some() => Vec::new(),
+        Err(error) => return Err(error),
+    };
     archives.retain(|path| !is_bgm_filename(path) && path != archive);
     let candidate_name = |path: &Path| {
         path.file_stem()
@@ -108,21 +117,24 @@ pub fn load_tracks(archive: &Path, index: Option<&Path>) -> io::Result<Vec<Track
         let Ok(mut data) = GameData::open(&data_path) else {
             continue;
         };
+        if let Some(tracks) = &mut external_tracks {
+            if apply_music_room(&mut data, comments_name, tracks) {
+                break;
+            }
+            continue;
+        }
         for bytes in data.music_member(index_name).unwrap_or_default() {
             match parse_index(bytes.as_slice(), archive_len) {
                 Ok(mut tracks) => {
-                    if let Ok(comments) = data.music_member(comments_name) {
-                        for comment in comments {
-                            if apply_titles(&comment, &mut tracks) {
-                                break;
-                            }
-                        }
-                    }
+                    apply_music_room(&mut data, comments_name, &mut tracks);
                     return Ok(tracks);
                 }
                 Err(error) => last_error = Some(error),
             }
         }
+    }
+    if let Some(tracks) = external_tracks {
+        return Ok(tracks);
     }
     Err(invalid(match last_error {
         Some(error) => format!("Could not read {index_name} from the game data archive: {error}"),
@@ -147,8 +159,10 @@ fn is_bgm_filename(path: &Path) -> bool {
 }
 
 pub fn find_bgm_archive(path: &Path) -> io::Result<Option<PathBuf>> {
-    if crate::pc98::is_image(path) && path.is_file() {
-        return Ok(Some(path.to_owned()));
+    if crate::pc98::is_image(path)
+        && (path.is_file() || crate::pc98::japanese_counterpart_name(path).is_some())
+    {
+        return crate::pc98::japanese_source(path).map(Some);
     }
     if is_archive_path(path) {
         if is_bgm_filename(path) {
@@ -203,6 +217,17 @@ pub struct LibraryScan {
     pub unavailable: usize,
 }
 
+pub fn game_label(path: &Path) -> std::borrow::Cow<'_, str> {
+    crate::pc98::image_label(path).map_or_else(
+        || {
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+        },
+        std::borrow::Cow::Owned,
+    )
+}
+
 pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
     std::fs::read_dir(root)?;
     let mut games = Vec::new();
@@ -211,8 +236,10 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
     while let Some(entry) = directories.next() {
         let Ok(entry) = entry else { continue };
         if entry.file_type().is_file() && crate::pc98::is_image(entry.path()) {
-            if let Some(game @ 2..=5) = crate::pc98::game_number(entry.path()) {
-                games.push(([game, 0], entry.into_path()));
+            if crate::pc98::japanese_counterpart_name(entry.path()).is_none() {
+                if let Some(game @ 2..=5) = crate::pc98::game_number(entry.path()) {
+                    games.push(([game, 0], entry.into_path()));
+                }
             }
             continue;
         }
@@ -248,31 +275,45 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
     })
 }
 
-fn apply_titles(bytes: &[u8], tracks: &mut [Track]) -> bool {
-    let titles = music_room_titles(bytes);
-    let mut title_found = false;
+fn apply_music_room(data: &mut GameData, name: &str, tracks: &mut [Track]) -> bool {
+    data.music_member(name)
+        .unwrap_or_default()
+        .iter()
+        .any(|bytes| apply_music_room_tracks(bytes, tracks))
+}
+
+fn apply_music_room_tracks(bytes: &[u8], tracks: &mut [Track]) -> bool {
+    let metadata = music_room_tracks(bytes);
+    let mut track_found = false;
     for track in tracks {
         let Some((stem, _)) = track.name.rsplit_once('.') else {
             continue;
         };
         let stem = stem.to_ascii_lowercase();
-        if let Some(title) = titles.get(&stem) {
-            track.title = Some(title.clone());
-            title_found = true;
+        if let Some(info) = metadata.get(&stem) {
+            track.title = Some(info.title.clone());
+            track.commentary = info.commentary.clone();
+            track_found = true;
         } else if let Some(base) = stem
             .strip_suffix('b')
             .filter(|stem| stem.starts_with("th13_"))
         {
-            if let Some(title) = titles.get(base) {
-                track.title = Some(format!("{title} (Spirit World)"));
-                title_found = true;
+            if let Some(info) = metadata.get(base) {
+                track.title = Some(format!("{} (Spirit World)", info.title));
+                track.commentary = info.commentary.clone();
+                track_found = true;
             }
         }
     }
-    title_found
+    track_found
 }
 
-pub fn classic_titles(folder: &Path) -> HashMap<String, String> {
+pub struct MusicRoomTrack {
+    pub title: String,
+    pub commentary: Option<Arc<str>>,
+}
+
+pub fn classic_music_room(folder: &Path) -> HashMap<String, MusicRoomTrack> {
     let folder = if folder.join("bgm").join("th06_01.wav").is_file() {
         folder
     } else if folder.join("th06_01.wav").is_file() {
@@ -283,9 +324,9 @@ pub fn classic_titles(folder: &Path) -> HashMap<String, String> {
     for path in dat_files(folder).unwrap_or_default() {
         if let Ok(mut data) = GameData::open(&path) {
             for member in data.music_member("musiccmt.txt").unwrap_or_default() {
-                let titles = music_room_titles(&member);
-                if titles.contains_key("th06_01") {
-                    return titles;
+                let tracks = music_room_tracks(&member);
+                if tracks.contains_key("th06_01") {
+                    return tracks;
                 }
             }
         }
@@ -293,30 +334,63 @@ pub fn classic_titles(folder: &Path) -> HashMap<String, String> {
     HashMap::new()
 }
 
-fn music_room_titles(bytes: &[u8]) -> HashMap<String, String> {
-    let mut titles = HashMap::new();
-    let (text, _, malformed) = SHIFT_JIS.decode(bytes);
-    if malformed {
-        return titles;
-    }
-    let mut current = None;
-    for line in text.lines().map(str::trim) {
-        if let Some(entry) = line.strip_prefix('@') {
-            let file = entry.rsplit(['/', '\\']).next().unwrap_or(entry);
-            let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
-            current = Some(stem);
-        } else if let (Some(stem), Some(title)) = (current, line.strip_prefix("No.")) {
-            let title = title
-                .trim_start()
-                .trim_start_matches(|ch: char| ch.is_ascii_digit())
-                .trim();
-            if !title.is_empty() {
-                titles.insert(stem.to_ascii_lowercase(), title.to_owned());
-                current = None;
+fn music_room_tracks(bytes: &[u8]) -> HashMap<String, MusicRoomTrack> {
+    let text = if let Ok(utf8) = std::str::from_utf8(bytes) {
+        std::borrow::Cow::Borrowed(utf8.trim_start_matches('\u{feff}'))
+    } else if let Some(japanese) =
+        SHIFT_JIS.decode_without_bom_handling_and_without_replacement(bytes)
+    {
+        japanese
+    } else {
+        return HashMap::new();
+    };
+    let text = text.trim_end_matches(['\0', '\u{1a}']);
+    let mut tracks = HashMap::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some(entry) = line.trim().strip_prefix('@') else {
+            continue;
+        };
+        let file = entry.rsplit(['/', '\\']).next().unwrap_or(entry);
+        let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+        let mut record = Vec::new();
+        while let Some(&line) = lines.peek() {
+            if line.trim_start().starts_with('@') {
+                break;
             }
+            record.push(line);
+            lines.next();
         }
+        let Some((title_line, title)) = record.iter().enumerate().find_map(|(index, line)| {
+            let numbered = line.trim_start().strip_prefix("No.")?.trim_start();
+            let title = numbered.trim_start_matches(|ch: char| ch.is_ascii_digit());
+            (title.len() < numbered.len() && !title.trim().is_empty())
+                .then_some((index, title.trim()))
+        }) else {
+            continue;
+        };
+        let body = &record[title_line + 1..];
+        // Some releases place a column ruler before the next record.
+        let end = body
+            .iter()
+            .rposition(|line| !line.trim().is_empty() && !is_music_room_ruler(line));
+        let commentary = end.map(|end| Arc::from(body[..=end].join("\n")));
+        tracks.insert(
+            stem.to_ascii_lowercase(),
+            MusicRoomTrack {
+                title: title.to_owned(),
+                commentary,
+            },
+        );
     }
-    titles
+    tracks
+}
+
+fn is_music_room_ruler(line: &str) -> bool {
+    let line = line.trim().trim_start_matches('#');
+    (line.starts_with("０１２３４５６７８９") || line.starts_with("0１２３４５６７８９"))
+        && line.chars().count() >= 20
+        && line.chars().all(|ch| matches!(ch, '0'..='9' | '０'..='９'))
 }
 
 fn supplemental_title(filename: &str) -> Option<String> {
@@ -395,6 +469,7 @@ fn parse_index(mut reader: impl Read, archive_len: u64) -> io::Result<Vec<Track>
         }
         tracks.push(Track {
             title: supplemental_title(&name),
+            commentary: None,
             name,
             offset,
             intro_bytes,
@@ -506,6 +581,138 @@ impl<R: Read + Seek> Source for ArchiveSource<R> {
     }
 }
 
+pub struct SpiritSource<R = BufReader<File>> {
+    normal: ArchiveSource<R>,
+    spirit: ArchiveSource<R>,
+    selected: Arc<AtomicBool>,
+    mix: f32,
+    mix_step: f32,
+    cached: Option<(u64, [i16; 2], [i16; 2])>,
+    spirit_frame: [f32; 2],
+}
+
+impl SpiritSource {
+    pub fn open(
+        path: &Path,
+        normal: &Track,
+        spirit: &Track,
+        selected: Arc<AtomicBool>,
+        looping: bool,
+        frame: u64,
+    ) -> io::Result<Self> {
+        Ok(Self::new(
+            ArchiveSource::open_at(path, normal, looping, frame)?,
+            ArchiveSource::open_at(path, spirit, false, 0)?,
+            selected,
+        ))
+    }
+}
+
+impl<R: Read + Seek> SpiritSource<R> {
+    fn new(normal: ArchiveSource<R>, spirit: ArchiveSource<R>, selected: Arc<AtomicBool>) -> Self {
+        Self {
+            mix_step: 1.0 / (normal.sample_rate() as f32 * 0.020).max(1.0),
+            normal,
+            spirit,
+            mix: f32::from(selected.load(Ordering::Relaxed)),
+            selected,
+            cached: None,
+            spirit_frame: [0.0; 2],
+        }
+    }
+
+    fn read_spirit_frame(&mut self, frame: u64) -> Option<[i16; 2]> {
+        let position = frame * self.spirit.track.frame_bytes();
+        if position != self.spirit.position {
+            self.spirit
+                .reader
+                .seek_relative(position as i64 - self.spirit.position as i64)
+                .ok()?;
+            self.spirit.position = position;
+        }
+        let left = self.spirit.next()?;
+        let right = if self.spirit.channels() == 2 {
+            self.spirit.next()?
+        } else {
+            left
+        };
+        Some([left, right])
+    }
+
+    fn update_spirit_frame(&mut self, frame: u64) -> Option<()> {
+        // Map the intro and loop separately so both arrangements line up at
+        // the loop boundary, including when their PCM sample rates differ.
+        let normal_loop = self.normal.track.loop_frame().unwrap_or(0);
+        let spirit_loop = self.spirit.track.loop_frame().unwrap_or(0);
+        let position = if frame < normal_loop {
+            frame as f64 * spirit_loop as f64 / normal_loop as f64
+        } else {
+            spirit_loop as f64
+                + (frame - normal_loop) as f64 * (self.spirit.track.frames() - spirit_loop) as f64
+                    / (self.normal.track.frames() - normal_loop) as f64
+        };
+        let index = position as u64;
+        if self.cached.is_none_or(|(cached, ..)| cached != index) {
+            let current = match self.cached {
+                Some((previous, _, next)) if previous + 1 == index => next,
+                _ => self.read_spirit_frame(index)?,
+            };
+            let next = if index + 1 < self.spirit.track.frames() {
+                self.read_spirit_frame(index + 1)?
+            } else {
+                current
+            };
+            self.cached = Some((index, current, next));
+        }
+        let (_, current, next) = self.cached?;
+        let fraction = position.fract() as f32;
+        self.spirit_frame = std::array::from_fn(|channel| {
+            let start = f32::from(current[channel]);
+            start + (f32::from(next[channel]) - start) * fraction
+        });
+        Some(())
+    }
+}
+
+impl<R: Read + Seek> Iterator for SpiritSource<R> {
+    type Item = i16;
+
+    fn next(&mut self) -> Option<i16> {
+        let normal = self.normal.next()?;
+        let byte = self.normal.position - 2;
+        let frame_bytes = self.normal.track.frame_bytes();
+        let channel = ((byte % frame_bytes) / 2) as usize;
+        if channel == 0 {
+            let target = f32::from(self.selected.load(Ordering::Relaxed));
+            self.mix += (target - self.mix).clamp(-self.mix_step, self.mix_step);
+            if self.mix > 0.0 {
+                self.update_spirit_frame(byte / frame_bytes)?;
+            }
+        }
+        let spirit = if self.channels() == 1 {
+            (self.spirit_frame[0] + self.spirit_frame[1]) * 0.5
+        } else {
+            self.spirit_frame[channel]
+        };
+        Some((f32::from(normal) * (1.0 - self.mix) + spirit * self.mix).round() as i16)
+    }
+}
+
+impl<R: Read + Seek> Source for SpiritSource<R> {
+    fn current_frame_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> u16 {
+        self.normal.channels()
+    }
+    fn sample_rate(&self) -> u32 {
+        self.normal.sample_rate()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        self.normal.total_duration()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,6 +730,63 @@ mod tests {
         LittleEndian::write_u16(&mut entry[44..], 4);
         LittleEndian::write_u16(&mut entry[46..], 16);
         entry
+    }
+
+    #[test]
+    fn spirit_world_switches_at_the_current_phase_across_mismatched_sample_rates() {
+        let track = |sample_rate, intro_bytes, total_bytes| Track {
+            name: String::new(),
+            title: None,
+            commentary: None,
+            offset: 0,
+            channels: 2,
+            sample_rate,
+            intro_bytes,
+            total_bytes,
+        };
+        let pcm = |samples: &[i16]| {
+            Cursor::new(
+                samples
+                    .iter()
+                    .flat_map(|sample| sample.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let normal = ArchiveSource::new(
+            pcm(&[1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8, -8]),
+            track(100, 8, 32),
+            true,
+            0,
+        )
+        .unwrap();
+        let spirit = ArchiveSource::new(
+            pcm(&[100, -100, 200, -200, 300, -300, 400, -400]),
+            track(50, 4, 16),
+            false,
+            0,
+        )
+        .unwrap();
+        let selected = Arc::new(AtomicBool::new(false));
+        let mut source = SpiritSource::new(normal, spirit, Arc::clone(&selected));
+
+        assert_eq!(
+            source.by_ref().take(6).collect::<Vec<_>>(),
+            [1, -1, 2, -2, 3, -3]
+        );
+        selected.store(true, Ordering::Relaxed);
+        assert_eq!(
+            source.by_ref().take(4).collect::<Vec<_>>(),
+            [127, -127, 300, -300]
+        );
+        assert_eq!(
+            source.by_ref().take(8).collect::<Vec<_>>(),
+            [350, -350, 400, -400, 400, -400, 200, -200]
+        );
+        selected.store(false, Ordering::Relaxed);
+        assert_eq!(
+            source.by_ref().take(4).collect::<Vec<_>>(),
+            [127, -127, 5, -5]
+        );
     }
 
     #[test]
@@ -567,11 +831,44 @@ mod tests {
         LittleEndian::write_u32(&mut entry[20..], 12);
         let mut tracks = parse_index(&entry[..], 28).unwrap();
         assert_eq!(tracks[0].total_bytes, 12);
-        assert!(apply_titles(
+        assert!(apply_music_room_tracks(
             b"@bgm/th18_01.wav\r\nTitle\r\nNo.1 A Music Room title\r\n",
             &mut tracks,
         ));
         assert_eq!(tracks[0].title.as_deref(), Some("A Music Room title"));
+    }
+
+    #[test]
+    fn preserves_shift_jis_commentary_and_keeps_it_with_its_track() {
+        let fixture = concat!(
+            "# 曲のコメント\r\n",
+            "@bgm/th07_01.mid\r\n",
+            "選曲リストの題名\r\n",
+            "No.1 春の曲\r\n",
+            "♪春の曲\r\n",
+            "　最初の段落。\r\n",
+            "　\r\n",
+            "  次の段落。\r\n",
+            "\r\n#0１２３４５６７８９０１２３４５６７８９\r\n",
+            "@bgm/th07_02.mid\r\n",
+            "No. 2 桜の曲\r\n",
+            "　別の曲です。\r\n",
+            "@bgm/th07_03.mid\r\n",
+            "No.3 題名のみ\r\n",
+        );
+        let (encoded, _, malformed) = SHIFT_JIS.encode(fixture);
+        assert!(!malformed);
+        let tracks = music_room_tracks(&encoded);
+        assert_eq!(tracks["th07_01"].title, "春の曲");
+        assert_eq!(
+            tracks["th07_01"].commentary.as_deref(),
+            Some("♪春の曲\n　最初の段落。\n　\n  次の段落。")
+        );
+        assert_eq!(
+            tracks["th07_02"].commentary.as_deref(),
+            Some("　別の曲です。")
+        );
+        assert!(tracks["th07_03"].commentary.is_none());
     }
 
     #[test]
@@ -580,10 +877,11 @@ mod tests {
         entry[..12].copy_from_slice(b"th13_01b.wav");
         LittleEndian::write_u32(&mut entry[20..], 12);
         let mut tracks = parse_index(&entry[..], 28).unwrap();
-        assert!(apply_titles(
-            b"@bgm/th13_01.wav\nNo.2 Stage theme\n",
+        assert!(apply_music_room_tracks(
+            "@bgm/th13_01\nNo.2 Stage theme\n　原文です。\n".as_bytes(),
             &mut tracks
         ));
+        assert_eq!(tracks[0].commentary.as_deref(), Some("　原文です。"));
         assert_eq!(
             tracks[0].title.as_deref(),
             Some("Stage theme (Spirit World)")

@@ -10,8 +10,46 @@ use std::sync::{Arc, OnceLock};
 #[derive(Clone, Debug)]
 pub struct Score {
     pub name: String,
+    pub title: Option<String>,
+    pub commentary: Option<Arc<str>>,
     pub data: Arc<[u8]>,
     pub preview: Arc<OnceLock<crate::pmd::Timing>>,
+}
+
+#[derive(Default)]
+struct MusicFiles {
+    scores: BTreeMap<String, Score>,
+    comments: BTreeMap<String, Vec<u8>>,
+}
+
+impl MusicFiles {
+    fn insert(&mut self, name: String, data: Vec<u8>) {
+        let key = name.to_ascii_lowercase();
+        if is_music_comment(&key) {
+            self.comments.entry(key).or_insert(data);
+        } else {
+            self.scores.entry(key).or_insert_with(|| Score {
+                name,
+                title: None,
+                commentary: None,
+                data: data.into(),
+                preview: Arc::default(),
+            });
+        }
+    }
+}
+
+fn is_music_comment(name: &str) -> bool {
+    matches!(
+        name,
+        "music.txt"
+            | "_music.txt"
+            | "_music0.txt"
+            | "_music1.txt"
+            | "_music2.txt"
+            | "_music3.txt"
+            | "_music4.txt"
+    )
 }
 
 pub fn is_image(path: &Path) -> bool {
@@ -27,6 +65,70 @@ pub fn game_number(path: &Path) -> Option<u8> {
         .first()?
         .checked_sub(b'0')?;
     (1..=5).contains(&number).then_some(number)
+}
+
+pub fn japanese_counterpart_name(path: &Path) -> Option<String> {
+    if !is_image(path)
+        || !path
+            .file_stem()?
+            .to_str()?
+            .get(4..)?
+            .eq_ignore_ascii_case("e")
+    {
+        return None;
+    }
+    let game = game_number(path)?;
+    (2..=5).contains(&game).then(|| format!("th0{game}j.hdi"))
+}
+
+pub fn japanese_source(path: &Path) -> io::Result<std::path::PathBuf> {
+    let Some(name) = japanese_counterpart_name(path) else {
+        return Ok(path.to_owned());
+    };
+    let japanese = path.with_file_name(&name);
+    if japanese.is_file() {
+        return Ok(japanese);
+    }
+    let folder = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if let Ok(entries) = fs::read_dir(folder) {
+        for entry in entries.flatten() {
+            if entry.file_name().eq_ignore_ascii_case(&name) && entry.path().is_file() {
+                return Ok(path.with_file_name(entry.file_name()));
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "The Japanese edition, {name}, was not found beside {}.",
+            path.display()
+        ),
+    ))
+}
+
+pub fn image_label(path: &Path) -> Option<String> {
+    if !is_image(path) {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
+    let game = game_number(path)?;
+    let title = match game {
+        2 => "Story of Eastern Wonderland",
+        3 => "Phantasmagoria of Dim.Dream",
+        4 => "Lotus Land Story",
+        5 => "Mystic Square",
+        _ => return None,
+    };
+    let edition = match stem.get(4..)?.to_ascii_lowercase().as_str() {
+        "" => "",
+        "e" => " (English)",
+        "j" => "",
+        _ => return None,
+    };
+    Some(format!("Touhou {game} - {title}{edition}"))
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -149,7 +251,7 @@ impl<'a> Volume<'a> {
         &self,
         directory: &[u8],
         visited: &mut HashSet<usize>,
-        scores: &mut BTreeMap<String, Score>,
+        files: &mut MusicFiles,
         depth: usize,
     ) {
         for record in directory
@@ -163,7 +265,7 @@ impl<'a> Volume<'a> {
             if record[11] & 16 != 0 {
                 if depth < 8 && visited.insert(cluster) {
                     if let Some(child) = self.chain(cluster, None) {
-                        self.collect_scores(&child, visited, scores, depth + 1);
+                        self.collect_scores(&child, visited, files, depth + 1);
                     }
                 }
                 continue;
@@ -173,18 +275,18 @@ impl<'a> Volume<'a> {
                 continue;
             }
             let extension = &record[8..11];
-            if matches!(extension, b"M  " | b"M2 " | b"M26" | b"M86") {
+            if matches!(extension, b"M  " | b"M2 " | b"M26" | b"M86" | b"TXT") {
+                let (stem, _, _) = SHIFT_JIS.decode(&record[..8]);
+                let (ext, _, _) = SHIFT_JIS.decode(extension);
+                let name = format!("{}.{}", stem.trim_end(), ext.trim_end());
+                if extension == b"TXT" && !is_music_comment(&name.to_ascii_lowercase()) {
+                    continue;
+                }
                 if let Some(data) = self.chain(cluster, Some(length)) {
-                    let (stem, _, _) = SHIFT_JIS.decode(&record[..8]);
-                    let (ext, _, _) = SHIFT_JIS.decode(extension);
-                    insert_score(
-                        scores,
-                        format!("{}.{}", stem.trim_end(), ext.trim_end()),
-                        data,
-                    );
+                    files.insert(name, data);
                 }
             } else if let Some(data) = self.chain(cluster, Some(length)) {
-                collect_archive(&data, scores);
+                collect_archive(&data, files);
             }
         }
     }
@@ -200,26 +302,142 @@ pub fn load_scores(path: &Path) -> io::Result<Vec<Score>> {
     let image = fs::read(path)?;
     let volume = Volume::open(&image)
         .ok_or_else(|| invalid("Expected an HDI image with a FAT12 or FAT16 partition"))?;
-    let mut scores = BTreeMap::new();
-    volume.collect_scores(volume.root, &mut HashSet::new(), &mut scores, 0);
-    if scores.is_empty() {
+    let mut files = MusicFiles::default();
+    volume.collect_scores(volume.root, &mut HashSet::new(), &mut files, 0);
+    if files.scores.is_empty() {
         return Err(invalid("No Touhou PMD tracks found in the disk image"));
     }
-    Ok(scores.into_values().collect())
+    apply_music_room(&mut files);
+    Ok(files.scores.into_values().collect())
 }
 
-fn insert_score(scores: &mut BTreeMap<String, Score>, name: String, data: Vec<u8>) {
-    scores
-        .entry(name.to_ascii_lowercase())
-        .or_insert_with(|| Score {
-            name,
-            data: data.into(),
-            preview: Arc::default(),
+fn apply_music_room(files: &mut MusicFiles) {
+    let mut tracks = BTreeMap::new();
+    // Track order and fixed-width comment records follow each game's Music Room.
+    // See ReC98's th02–th05 shiftjis/music.hpp tables and th02/formats/musiccmt.hpp.
+    if files.comments.contains_key("_music4.txt") {
+        for (file, order) in [
+            ("_music0.txt", "r_00 r_01 r_02 r_03 r_04 r_05 r_06 r_07 r_08 r_09 r_10 r_11 r_12 r_13"),
+            ("_music1.txt", "h_op h_st00 h_st00b h_st01 h_st01b h_st02 h_st02b h_st03 h_st03b h_st04 h_st04b h_st05 h_st05b h_end h_staff h_ng00 h_ng01 h_ng02"),
+            ("_music2.txt", "y_op y_select y_00mm y_01mm y_02mm y_03mm y_04mm y_05mm y_06mm y_dec y_07mm y_08mm y_demo1 y_demo2 y_demo3 y_demo4 y_demo5 y_ed y_score y_win y_over y_ng00 y_ng01 y_ng02"),
+            ("_music3.txt", "g_op g_st00 g_st10 g_st00b g_st01 g_st01b g_st02 g_st02b g_st03 g_st03c g_st03b g_st04 g_st04b g_st05 g_st05b g_st06 g_st06b g_st06c g_end1 g_end2 g_staff g_name g_ng00 g_ng01 g_ng02 g_ng03 g_ng04 g_ng05"),
+            ("_music4.txt", "op st00 st00b st01 st01b st02 st02b st03 st03b st03c st03d st04 st04b st05 st05b st06 st06b ed00 ed01 ed02 staff exed name"),
+        ] {
+            if let Some(data) = files.comments.get(file) {
+                read_music_room(data, 38, 10, order, &mut tracks);
+            }
+        }
+    } else if let Some(data) = files.comments.get("_music.txt") {
+        read_music_room(data, 38, 20,
+            "op st00 st10 st00b st01 st01b st02 st02b st03 st03c st03b st04 st04b st05 st05b st06 st06b st06c end1 end2 staff name",
+            &mut tracks);
+    } else if let Some(data) = files.comments.get("music.txt") {
+        let order = if files.scores.contains_key("00mm.m") {
+            "op select 00mm 01mm 02mm 03mm 04mm 05mm 06mm dec 07mm 08mm demo1 demo2 demo3 demo4 demo5 ed score"
+        } else {
+            "op stage0 stage1 stage2 stage3 stage4 boss1 boss4 boss2 boss3 mima end1 ending stage5 boss5"
+        };
+        read_music_room(data, 40, 20, order, &mut tracks);
+    }
+    let mut variants = BTreeMap::new();
+    for name in files.scores.keys() {
+        if let Some((stem, _)) = name.rsplit_once('.') {
+            *variants.entry(stem.to_owned()).or_insert(0) += 1;
+        }
+    }
+    for (name, score) in &mut files.scores {
+        let Some((stem, extension)) = name.rsplit_once('.') else {
+            continue;
+        };
+        let title = if let Some((title, commentary)) = tracks.get(stem) {
+            score.commentary = commentary.clone();
+            Some(title.as_str())
+        } else {
+            match stem {
+                "logo" => Some("ZUN Soft Logo"),
+                "win" => Some("Victory"),
+                "over" => Some("Game Over"),
+                _ => None,
+            }
+        };
+        score.title = title.map(|title| {
+            if variants[stem] <= 1 {
+                return title.to_owned();
+            }
+            let board = match extension {
+                "m" | "m26" => "FM 26K",
+                "m2" | "m86" => "FM 86",
+                _ => extension,
+            };
+            format!("{title} [{board}]")
         });
+    }
+}
+
+fn read_music_room<'a>(
+    data: &[u8],
+    width: usize,
+    lines: usize,
+    order: &'a str,
+    tracks: &mut BTreeMap<&'a str, (String, Option<Arc<str>>)>,
+) {
+    for (stem, record) in order
+        .split_ascii_whitespace()
+        .zip(data.chunks_exact((width + 2) * lines))
+    {
+        let mut fields = record.chunks_exact(width + 2).map(|line| {
+            let text = line[..width]
+                .split(|byte| *byte == 0)
+                .next()
+                .unwrap_or_default();
+            SHIFT_JIS.decode_without_bom_handling_and_without_replacement(text)
+        });
+        let Some(Some(title)) = fields.next() else {
+            continue;
+        };
+        let title = clean_title(&title);
+        if !title.is_empty() && !title.starts_with(';') {
+            let commentary = fields.collect::<Option<Vec<_>>>().and_then(|lines| {
+                let lines: Vec<_> = lines
+                    .iter()
+                    .map(|line| {
+                        // TH04 and TH05 skip lines marked with a semicolon.
+                        if width == 38 && line.starts_with(';') {
+                            ""
+                        } else {
+                            line.trim_end_matches(' ')
+                        }
+                    })
+                    .collect();
+                let end = lines.iter().rposition(|line| !line.trim().is_empty())?;
+                Some(Arc::from(lines[..=end].join("\n")))
+            });
+            tracks.insert(stem, (title.to_owned(), commentary));
+        }
+    }
+}
+
+fn clean_title(line: &str) -> &str {
+    let line = line.trim();
+    let Some((number, title)) = line.split_once(['<', '＜']) else {
+        return line;
+    };
+    let number = number.trim();
+    if !number
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("no."))
+        || !number[3..].bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return line;
+    }
+    title
+        .trim_start_matches(['<', '＜'])
+        .trim_end_matches(['>', '＞'])
+        .trim()
 }
 
 // File layout documented by Touhou Toolkit (thtk/thdat02.c and dattypes.h).
-fn collect_archive(data: &[u8], scores: &mut BTreeMap<String, Score>) {
+fn collect_archive(data: &[u8], files: &mut MusicFiles) {
     let Some(header) = data.get(..32) else { return };
     let older = matches!(word(header, 0), 0xf388 | 0x9595);
     let (start, count) = if older {
@@ -259,12 +477,14 @@ fn collect_archive(data: &[u8], scores: &mut BTreeMap<String, Score>) {
             name.iter_mut().for_each(|byte| *byte ^= 0xff);
         }
         let (name, _, _) = SHIFT_JIS.decode(&name);
-        if !name.rsplit_once('.').is_some_and(|(_, ext)| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "m" | "m2" | "m26" | "m86"
-            )
-        }) {
+        if !is_music_comment(&name.to_ascii_lowercase())
+            && !name.rsplit_once('.').is_some_and(|(_, ext)| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "m" | "m2" | "m26" | "m86"
+                )
+            })
+        {
             continue;
         }
         let (stored, size, offset, key) = if older {
@@ -290,9 +510,9 @@ fn collect_archive(data: &[u8], scores: &mut BTreeMap<String, Score>) {
         };
         let decoded: Vec<_> = bytes.iter().map(|byte| byte ^ key).collect();
         if stored == size {
-            insert_score(scores, name.into_owned(), decoded);
+            files.insert(name.into_owned(), decoded);
         } else if let Some(score) = expand_runs(&decoded, size) {
-            insert_score(scores, name.into_owned(), score);
+            files.insert(name.into_owned(), score);
         }
     }
 }

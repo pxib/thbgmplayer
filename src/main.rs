@@ -10,10 +10,11 @@ mod player;
 mod pmd;
 mod search;
 
-use clap::{Parser, Subcommand};
-use player::{archive_playlist, directory_playlist, Player, PlaylistEntry};
+use clap::{Args, Parser, Subcommand};
+use player::{archive_playlist, directory_playlist, PlayOptions, Player, PlaylistEntry};
 use std::error::Error;
 use std::io;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -51,14 +52,63 @@ enum Commands {
         #[arg(long)]
         fmt: Option<PathBuf>,
         /// Play the selected track once
-        #[arg(long)]
+        #[arg(long, conflicts_with = "loop_count")]
         once: bool,
+        #[command(flatten)]
+        playback: PlaybackArgs,
     },
     /// Play all tracks in an audio folder or PC-98 disk image sequentially
     PlayAll {
         #[arg(default_value = ".")]
         path: PathBuf,
+        #[command(flatten)]
+        playback: PlaybackArgs,
     },
+}
+
+#[derive(Args)]
+struct PlaybackArgs {
+    /// Number of passes through the loop section, or 'infinite'
+    #[arg(long, value_parser = parse_loop_count)]
+    loop_count: Option<LoopCountArg>,
+    /// Fade-out duration in seconds (0 disables the fade)
+    #[arg(long, default_value = "0", value_parser = parse_fade)]
+    fade_out: f64,
+}
+
+#[derive(Clone)]
+struct LoopCountArg(Option<NonZeroU32>);
+
+fn parse_loop_count(value: &str) -> Result<LoopCountArg, String> {
+    if value.eq_ignore_ascii_case("infinite") {
+        Ok(LoopCountArg(None))
+    } else {
+        value
+            .parse::<NonZeroU32>()
+            .map(|count| LoopCountArg(Some(count)))
+            .map_err(|_| "Enter a positive whole number or 'infinite'.".to_owned())
+    }
+}
+
+fn parse_fade(value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .ok_or_else(|| "Enter a finite duration of zero seconds or more.".to_owned())
+}
+
+impl PlaybackArgs {
+    fn options(&self, default_passes: Option<NonZeroU32>) -> PlayOptions {
+        let passes = self
+            .loop_count
+            .as_ref()
+            .map_or(default_passes, |count| count.0);
+        PlayOptions {
+            passes,
+            fade_seconds: if passes.is_some() { self.fade_out } else { 0.0 },
+        }
+    }
 }
 
 fn input_error(message: &str) -> io::Error {
@@ -80,8 +130,11 @@ fn run(command: Commands) -> Result<(), Box<dyn Error>> {
             }
             for (i, entry) in entries.iter().enumerate() {
                 match entry {
-                    PlaylistEntry::File { path, title: None } => {
+                    PlaylistEntry::File { path, title: None, .. } => {
                         println!("{}. {}", i + 1, path.display())
+                    }
+                    PlaylistEntry::Pc98 { score, .. } if score.title.is_some() => {
+                        println!("{}. {} ({})", i + 1, entry.name(), score.name)
                     }
                     archive => println!("{}. {}", i + 1, archive.name()),
                 }
@@ -92,6 +145,7 @@ fn run(command: Commands) -> Result<(), Box<dyn Error>> {
             track,
             fmt,
             once,
+            playback,
         } => {
             let archive = bgm::find_bgm_archive(&file)?;
             let entry = if archive.is_some() || fmt.is_some() {
@@ -117,18 +171,16 @@ fn run(command: Commands) -> Result<(), Box<dyn Error>> {
                 PlaylistEntry::file(file)
             };
             let mut player = Player::new()?;
-            player.play(
-                &entry,
-                !once
-                    && matches!(
-                        entry,
-                        PlaylistEntry::Archive { .. } | PlaylistEntry::Pc98 { .. }
-                    ),
-            )?;
+            let default_passes = if once || matches!(entry, PlaylistEntry::File { .. }) {
+                PlayOptions::ONCE.passes
+            } else {
+                None
+            };
+            player.play(&entry, playback.options(default_passes))?;
             println!("Playing {}. Press Ctrl+C to stop.", entry.name());
             player.wait();
         }
-        Commands::PlayAll { path } => {
+        Commands::PlayAll { path, playback } => {
             let entries = if pc98::is_image(&path) {
                 archive_playlist(&path, None)?
             } else {
@@ -140,7 +192,7 @@ fn run(command: Commands) -> Result<(), Box<dyn Error>> {
             }
             let mut player = Player::new()?;
             for entry in entries {
-                player.play(&entry, false)?;
+                player.play(&entry, playback.options(PlayOptions::ONCE.passes))?;
                 println!("Playing {}. Press Ctrl+C to stop.", entry.name());
                 player.wait();
             }

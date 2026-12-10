@@ -10,9 +10,11 @@ Use the search box above the track list to find a track by title or filename acr
 
 Right-click a track in a game or search result to add it to **Favourites** or a custom playlist. To create a playlist, click **+** beside **Playlists** and enter a name. Each playlist can include tracks from multiple games. Use the menu beside a saved track to remove it or change its position in a custom playlist.
 
+Right-click a track and choose **View music commentary** to read its original Japanese Music Room text. This option appears when the track has commentary in the game data.
+
 Saved tracks stay visible if their source goes missing. After moving a game, point the library at its new location and refresh. The player can reconnect when it finds a single folder with the original game folder name and the expected track files. Move any local track index override with the game. For a renamed installation, reopen the game and add its tracks from the new location.
 
-The player remembers your library folder, volume, playback mode, last opened game, and selected track.
+The player remembers your library folder, volume, playback mode, loop count, fade-out duration, last opened game, and selected track.
 
 Run the desktop player, then click **Open Game Folder** or drop a Touhou game executable, game folder, or BGM archive onto the window. The player reads the track index from the game's data archive and shows Music Room titles when available. Click a track to play it.
 
@@ -26,7 +28,7 @@ For a standalone BGM archive, you can still use a same-named `.fmt` file next to
 
 ## PC-98 music
 
-THBGM reads the FM tracks directly from Touhou 2–5 `.hdi` images. Select the collection with **Choose Library Folder** and pick an image in the sidebar, or drop an individual image onto the player. Tracks are listed by their original filenames, including alternate FM versions where present.
+THBGM reads the FM tracks directly from Touhou 2–5 `.hdi` images. The library lists the original Japanese editions from collections with separate English and Japanese images. Opening an English image from such a collection opens the matching Japanese image in the same folder. The track list uses the Music Room titles stored in the image and labels alternate FM versions. Hover over a title to see the score filename.
 
 The track list fills in durations in the background when you open an image. For looping tracks, the duration covers the intro and one pass through the loop.
 
@@ -38,10 +40,16 @@ Touhou 1 uses MDRV98. To play it in THBGM, open a folder of WAV recordings.
 
 Click a track or press **Play** to start. Previous and Next follow the game or saved playlist you started playing from. Use the seek bar during playback or while paused. The loop marker shows where playback returns at the end of the track.
 
-- **Loop track** repeats the track indefinitely. Archive tracks with native loop points play the intro once, then repeat the loop section. Other tracks repeat from the start.
+- **Loop track** uses infinite looping by default.
 - **Play once** plays the selected track and stops.
 - **Sequential** plays from the selected track to the end of the queue.
 - **Shuffle** plays the selected track first, then plays the remaining tracks in random order once each. Previous follows that order in reverse.
+
+Set **Loop count** to **Infinite**, enter a positive count under **Custom**, or choose **By playback mode** to use each mode?s default. A count of 1 plays one pass. Tracks with native loop points play the intro once and repeat the loop section. Other tracks repeat from the beginning. **Play once** always plays a single pass.
+
+**Fade-out** can be disabled or set to 1, 3, 5, 10, or a custom number of seconds. The fade ends at the last frame of a finite playback run. A fade longer than the full run starts at the first frame.
+
+The **Spirit World** checkbox appears while playing a paired track from Touhou 13: Ten Desires. It switches arrangements with a short crossfade at the current position, including while paused.
 
 | Shortcut | Action |
 | --- | --- |
@@ -59,13 +67,14 @@ cargo run -- gui "C:\Games\Touhou\th08.exe"
 cargo run -- list "C:\Games\Touhou"
 cargo run -- play "C:\Games\Touhou\thbgm.dat" --track 3
 cargo run -- play "C:\Games\Touhou\thbgm.dat" --track 3 --once
+cargo run -- play "C:\Games\Touhou\thbgm.dat" --track 3 --loop-count 2 --fade-out 5
 cargo run -- list "C:\Games\Touhou\thbgm.dat" --fmt "C:\Indexes\thbgm.fmt"
 cargo run -- play "C:\Music\track.flac"
 cargo run -- play-all "C:\Music"
-cargo run -- list "C:\Games\PC98\GAMES\th04e.hdi"
-cargo run -- play "C:\Games\PC98\GAMES\th04e.hdi" --track 1
+cargo run -- list "C:\Games\PC98\GAMES\th04j.hdi"
+cargo run -- play "C:\Games\PC98\GAMES\th04j.hdi" --track 1
 ~~~
 
-Track numbers start at 1. Omit `--track` to start with the first track. Press Ctrl+C to stop command-line playback.
+Track numbers start at 1. Omit `--track` to start with the first track. Both `play` and `play-all` accept `--loop-count` with a positive integer or `infinite`, and `--fade-out` with a duration in seconds. Use `--once` for a single pass in `play`. Press Ctrl+C to stop command-line playback.
 
 Archive support covers ZWAV files with a 52-byte-record index and 16-bit PCM audio. Embedded indices can be read from PBG4, PBGZ, and THA1 game archives. Playback requires an audio output device.

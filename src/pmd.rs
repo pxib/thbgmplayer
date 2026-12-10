@@ -59,6 +59,7 @@ pub struct PmdSource {
     chunk: Option<Arc<[i16]>>,
     chunk_index: usize,
     silence: usize,
+    lookahead: u64,
 }
 
 impl PmdSource {
@@ -77,7 +78,13 @@ impl PmdSource {
             chunk: None,
             chunk_index: usize::MAX,
             silence: 0,
+            lookahead: 0,
         }
+    }
+
+    pub fn with_lookahead(mut self, frames: u64) -> Self {
+        self.lookahead = frames;
+        self
     }
 }
 
@@ -87,6 +94,17 @@ impl Iterator for PmdSource {
     fn next(&mut self) -> Option<i16> {
         if self.silence != 0 {
             self.silence -= 1;
+            return Some(0);
+        }
+        if self.lookahead > 0
+            && self.position.is_multiple_of(2)
+            && self.audio.timing().is_none()
+            && (self.position as u64 / 2).saturating_add(self.lookahead)
+                >= self.audio.buffered_frames.load(Ordering::Acquire)
+        {
+            // Wait for enough rendered PCM to know a finite fade can still
+            // start on time. Retry at a stereo frame boundary.
+            self.silence = 127;
             return Some(0);
         }
         let mut offset = self.position % CHUNK_SAMPLES;
@@ -170,10 +188,10 @@ mod tests {
         let library = bgm::scan_library(&collection).unwrap();
         let mut looping_tracks = 0;
         for (name, minimum, filename) in [
-            ("th02e.hdi", 15, "BOSS1.M"),
-            ("th03e.hdi", 21, "00MM.M"),
-            ("th04e.hdi", 46, "ST01.M86"),
-            ("th05e.hdi", 173, "ST01.M2"),
+            ("th02j.hdi", 15, "BOSS1.M"),
+            ("th03j.hdi", 21, "00MM.M"),
+            ("th04j.hdi", 46, "ST01.M86"),
+            ("th05j.hdi", 173, "ST01.M2"),
         ] {
             let path = library
                 .games
@@ -184,11 +202,7 @@ mod tests {
             assert!(scores.len() >= minimum, "{name}");
             let score = scores.iter().find(|score| score.name == filename).unwrap();
             let folder = path.parent().unwrap();
-            let duration = DurationReader::new(folder)
-                .unwrap()
-                .timing(score)
-                .unwrap()
-                .seconds();
+            let preview = DurationReader::new(folder).unwrap().timing(score).unwrap();
             let started = Instant::now();
             let audio = start(score, folder).unwrap();
             let ready = started.elapsed();
@@ -206,9 +220,15 @@ mod tests {
             assert!(timing.frames > u64::from(RATE), "{name} {filename}");
             let rendered_seconds = timing.frames as f64 / f64::from(RATE);
             assert!(
-                (duration - rendered_seconds).abs() < 1.0,
-                "{name} {filename}: measured {duration:.2}s, rendered {rendered_seconds:.2}s"
+                (preview.seconds() - rendered_seconds).abs() < 1.0,
+                "{name} {filename}"
             );
+            if filename == "00MM.M" {
+                let measured_loop = preview.loop_frame.unwrap();
+                let rendered_loop = timing.loop_frame.unwrap();
+                assert!(rendered_loop > u64::from(RATE) * 20);
+                assert!(measured_loop.abs_diff(rendered_loop) < u64::from(RATE));
+            }
             assert!(
                 audio
                     .chunks
@@ -245,21 +265,26 @@ mod tests {
         use crate::player::{archive_playlist, PlaylistEntry};
         let collection = std::path::PathBuf::from(std::env::var_os("THBGM_TEST_PC98").unwrap());
         let entries: Arc<[PlaylistEntry]> =
-            archive_playlist(&collection.join("GAMES/th04e.hdi"), None)
+            archive_playlist(&collection.join("GAMES/th04j.hdi"), None)
                 .unwrap()
                 .into();
         let first = entries
             .iter()
-            .position(|entry| entry.name() == "ST01.M86")
+            .position(|entry| entry.filename() == Some("ST04.M86"))
             .unwrap();
         let second = entries
             .iter()
-            .position(|entry| entry.name() == "ST02.M86")
+            .position(|entry| entry.filename() == Some("ST02.M86"))
+            .unwrap();
+        let logo = entries
+            .iter()
+            .position(|entry| entry.filename() == Some("LOGO.M86"))
             .unwrap();
         let transport = Transport::new(
             eframe::egui::Context::default(),
             0,
             PlaybackMode::Loop,
+            crate::playback::PlaybackSettings::default(),
             None,
         )
         .unwrap();
@@ -280,7 +305,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         };
         assert!(timeline.is_measuring());
-        assert!(timeline.loop_start().is_some());
+        assert!(timeline.loop_start().is_some_and(|start| start > 10.0));
         let duration = timeline.duration().unwrap();
         assert!(timeline
             .seek_limit()
@@ -289,9 +314,23 @@ mod tests {
         let timeline = transport.snapshot().timeline.unwrap();
         assert!(timeline.position() > 0.0 && timeline.position() < duration);
         transport.send(Command::Resume).unwrap();
-        transport.send(Command::Start(entries, second)).unwrap();
+        transport
+            .send(Command::Start(Arc::clone(&entries), second))
+            .unwrap();
         assert_eq!(transport.snapshot().playing.unwrap().index, second);
         assert!(transport.snapshot().timeline.unwrap().is_measuring());
+        transport.send(Command::Start(entries, logo)).unwrap();
+        let start = std::time::Instant::now();
+        while transport.snapshot().timeline.unwrap().is_measuring() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(transport
+            .snapshot()
+            .timeline
+            .unwrap()
+            .loop_start()
+            .is_none());
         transport.send(Command::Stop).unwrap();
         assert!(!transport.snapshot().active);
     }

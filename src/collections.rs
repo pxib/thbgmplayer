@@ -45,9 +45,17 @@ impl SavedTrack {
     }
 
     pub fn matches(&self, entry: &PlaylistEntry, games: &[PathBuf]) -> bool {
+        let japanese = crate::pc98::japanese_counterpart_name(&self.path);
         let same_path = self.path == entry.path()
+            || japanese.as_ref().is_some_and(|name| {
+                self.path.parent() == entry.path().parent()
+                    && entry
+                        .path()
+                        .file_name()
+                        .is_some_and(|file| file.eq_ignore_ascii_case(name))
+            })
             || self.game.as_deref().is_some_and(|old| {
-                !self.path.exists()
+                (!self.path.exists() || japanese.is_some())
                     && relocated_game(old, games).is_some_and(|new| {
                         relocated_path(&self.path, old, new).as_deref() == Some(entry.path())
                     })
@@ -65,7 +73,14 @@ impl SavedTrack {
 // Leave ambiguous matches unavailable until the user chooses a narrower library.
 pub fn relocated_game<'a>(old: &Path, games: &'a [PathBuf]) -> Option<&'a Path> {
     let name = old.file_name()?;
-    let mut matches = games.iter().filter(|game| game.file_name() == Some(name));
+    let japanese = crate::pc98::japanese_counterpart_name(old);
+    let mut matches = games.iter().filter(|game| {
+        game.file_name().is_some_and(|file| {
+            japanese
+                .as_ref()
+                .map_or(file == name, |name| file.eq_ignore_ascii_case(name))
+        })
+    });
     let game = matches.next()?;
     matches.next().is_none().then_some(game.as_path())
 }
@@ -108,16 +123,24 @@ fn resolve_track(
     archives: &mut ArchiveCache,
 ) -> Option<PlaylistEntry> {
     if track.archive_track.is_empty() {
-        return path.is_file().then(|| PlaylistEntry::File {
-            path: path.to_owned(),
-            title: Some(track.title.clone()),
+        return path.is_file().then(|| {
+            let mut entry = PlaylistEntry::file(path.to_owned());
+            if let PlaylistEntry::File { title, .. } = &mut entry {
+                *title = Some(track.title.clone());
+            }
+            entry
         });
     }
     archives
         .entry((path.to_owned(), index.map(Path::to_owned)))
         .or_insert_with(|| archive_playlist(path, index).unwrap_or_default())
         .iter()
-        .find(|entry| entry.filename() == Some(track.archive_track.as_str()))
+        .find(|entry| match entry {
+            PlaylistEntry::Pc98 { score, .. } => {
+                score.name.eq_ignore_ascii_case(&track.archive_track)
+            }
+            _ => entry.filename() == Some(track.archive_track.as_str()),
+        })
         .cloned()
 }
 

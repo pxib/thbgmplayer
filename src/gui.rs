@@ -1,10 +1,13 @@
 use crate::bgm;
 use crate::collections::{self, Collections, CustomPlaylist, SavedTrack};
-use crate::playback::{Command, PlaybackMode, PlaybackSnapshot, Transport};
+use crate::playback::{
+    Command, FadeOut, LoopCount, PlaybackMode, PlaybackSettings, PlaybackSnapshot, Transport,
+};
 use crate::player::{archive_playlist, directory_playlist, PlaylistEntry};
 use crate::search::TrackIndex;
 use eframe::egui;
 use std::error::Error;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
@@ -25,6 +28,7 @@ struct TouhouPlayerApp {
     collection_queue: Arc<[PlaylistEntry]>,
     collection_name: Option<String>,
     collection_error: Option<String>,
+    music_commentary: Option<(String, Arc<str>)>,
     loaded_game: Option<PathBuf>,
     loaded_input: Option<GameSelection>,
     input_path: String,
@@ -34,6 +38,7 @@ struct TouhouPlayerApp {
     duration_updates: Option<mpsc::Receiver<Result<(usize, Option<f64>), String>>>,
     current_index: usize,
     playback_mode: PlaybackMode,
+    playback_settings: PlaybackSettings,
     reveal_selection: bool,
     seek_preview: Option<f64>,
     status: String,
@@ -48,6 +53,16 @@ enum CollectionView {
 enum TrackAction {
     Favourite,
     AddTo(usize),
+    Commentary,
+}
+
+fn commentary_option(ui: &mut egui::Ui, entry: &PlaylistEntry) -> bool {
+    if entry.commentary().is_some() && ui.button("View music commentary").clicked() {
+        ui.close_menu();
+        true
+    } else {
+        false
+    }
 }
 
 #[derive(Default)]
@@ -74,7 +89,7 @@ impl TouhouPlayerApp {
                 "Choose a game folder, BGM archive, PC-98 disk image, or audio file.".into(),
             );
         }
-        let path = std::path::absolute(input)?;
+        let path = crate::pc98::japanese_source(&std::path::absolute(input)?)?;
         path.metadata().map_err(|error| {
             format!(
                 "Could not open {}: {error}. Check the path or refresh the library.",
@@ -122,6 +137,7 @@ impl TouhouPlayerApp {
             index_path,
             track: 0,
         };
+        self.input_path = selection.path.to_string_lossy().into_owned();
         self.set_playlist(selection, loaded_game, playlist.into());
         Ok(())
     }
@@ -231,6 +247,7 @@ impl TouhouPlayerApp {
                     egui::Context::default(),
                     self.volume_percent,
                     self.playback_mode,
+                    self.playback_settings,
                     #[cfg(windows)]
                     None,
                 )
@@ -381,6 +398,118 @@ impl TouhouPlayerApp {
         self.save_settings();
     }
 
+    fn playback_options(&mut self, ui: &mut egui::Ui) {
+        let mut settings = self.playback_settings;
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(self.playback_mode != PlaybackMode::Once, |ui| {
+                ui.label("Loop count");
+                let count = match settings.loops {
+                    LoopCount::ByMode => "By playback mode",
+                    LoopCount::Infinite => "Infinite",
+                    LoopCount::Finite(_) => "Custom",
+                };
+                egui::ComboBox::from_id_source("loop_count")
+                    .selected_text(count)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut settings.loops,
+                            LoopCount::ByMode,
+                            "By playback mode",
+                        );
+                        ui.selectable_value(&mut settings.loops, LoopCount::Infinite, "Infinite");
+                        if ui
+                            .selectable_label(
+                                matches!(settings.loops, LoopCount::Finite(_)),
+                                "Custom",
+                            )
+                            .clicked()
+                            && !matches!(settings.loops, LoopCount::Finite(_))
+                        {
+                            settings.loops = LoopCount::Finite(NonZeroU32::new(2).unwrap());
+                        }
+                    });
+                if let LoopCount::Finite(count) = settings.loops {
+                    let mut value = count.get();
+                    ui.add(
+                        egui::DragValue::new(&mut value)
+                            .clamp_range(1..=u32::MAX)
+                            .speed(0.0)
+                            .custom_parser(|value| {
+                                value
+                                    .parse::<NonZeroU32>()
+                                    .ok()
+                                    .map(|count| f64::from(count.get()))
+                            })
+                            .update_while_editing(false),
+                    )
+                    .on_hover_text("Click to enter the number of passes through the loop section");
+                    settings.loops = LoopCount::Finite(NonZeroU32::new(value).unwrap());
+                }
+            });
+            ui.separator();
+            ui.label("Fade-out");
+            let fade = match settings.fade {
+                FadeOut::Disabled => "Disabled".to_owned(),
+                FadeOut::Preset(seconds) => format!("{seconds} seconds"),
+                FadeOut::Custom(_) => "Custom".to_owned(),
+            };
+            egui::ComboBox::from_id_source("fade_out")
+                .selected_text(fade)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut settings.fade, FadeOut::Disabled, "Disabled");
+                    for seconds in FadeOut::PRESETS {
+                        ui.selectable_value(
+                            &mut settings.fade,
+                            FadeOut::Preset(seconds),
+                            format!("{seconds} seconds"),
+                        );
+                    }
+                    if ui
+                        .selectable_label(matches!(settings.fade, FadeOut::Custom(_)), "Custom")
+                        .clicked()
+                        && !matches!(settings.fade, FadeOut::Custom(_))
+                    {
+                        settings.fade = FadeOut::Custom(2.0);
+                    }
+                })
+                .response
+                .on_hover_text("Applied at the end of finite playback");
+            if let FadeOut::Custom(mut seconds) = settings.fade {
+                ui.add(
+                    egui::DragValue::new(&mut seconds)
+                        .clamp_range(0.001..=f64::MAX)
+                        .speed(0.0)
+                        .max_decimals(3)
+                        .custom_parser(|value| {
+                            value
+                                .parse::<f64>()
+                                .ok()
+                                .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+                        })
+                        .suffix(" s")
+                        .update_while_editing(false),
+                )
+                .on_hover_text("Click to enter a duration in seconds");
+                settings.fade = FadeOut::Custom(seconds);
+            }
+            if let Some(mut enabled) = self.playback.spirit_world.filter(|_| self.playback.active) {
+                ui.separator();
+                if ui.checkbox(&mut enabled, "Spirit World").changed() {
+                    self.handle_playback(Command::SpiritWorld(enabled));
+                }
+            }
+        });
+        if settings != self.playback_settings {
+            match self.send_playback(Command::Settings(settings)) {
+                Ok(()) => {
+                    self.playback_settings = settings;
+                    self.save_settings();
+                }
+                Err(error) => self.status = error,
+            }
+        }
+    }
+
     fn select_track(&mut self, index: usize) {
         self.current_index = index;
         if let Some(selection) = &mut self.loaded_input {
@@ -394,6 +523,7 @@ impl TouhouPlayerApp {
             volume: self.volume_percent,
             selection: self.loaded_input.clone(),
             playback_mode: self.playback_mode,
+            playback_settings: self.playback_settings,
         };
         if let Err(error) = player_settings_path().and_then(|path| settings.save(&path)) {
             self.status = format!("Could not save player settings: {error}");
@@ -516,7 +646,7 @@ impl TouhouPlayerApp {
             } else {
                 "Seek through the track"
             });
-        if let (Some(start), Some(duration)) = (loop_start, duration) {
+        if let (Some(start), Some(duration)) = (loop_start.filter(|&start| start > 0.0), duration) {
             let rect = response
                 .rect
                 .shrink2(egui::vec2(response.rect.height() * 0.4, 0.0));
@@ -553,11 +683,15 @@ impl TouhouPlayerApp {
             let total = duration.map_or_else(|| "--:--".to_owned(), track_time);
             ui.label(format!("{} / {total}", track_time(time)));
             if let Some(start) = loop_start.filter(|_| can_seek) {
+                let label = if start == 0.0 {
+                    "Loops from the beginning".to_owned()
+                } else if start < 1.0 {
+                    format!("Loop starts at 0:{start:06.3}")
+                } else {
+                    format!("Loop starts at {}", track_time(start))
+                };
                 if ui
-                    .add_enabled(
-                        start <= seek_limit,
-                        egui::Link::new(format!("Loop starts at {}", track_time(start))),
-                    )
+                    .add_enabled(start <= seek_limit, egui::Link::new(label))
                     .on_hover_text("Jump to loop start")
                     .clicked()
                 {
@@ -653,10 +787,7 @@ impl TouhouPlayerApp {
                     .id_source("library_games")
                     .show(ui, |ui| {
                         for folder in &self.games {
-                            let label = folder
-                                .file_name()
-                                .unwrap_or(folder.as_os_str())
-                                .to_string_lossy();
+                            let label = bgm::game_label(folder);
                             let active = self.collection_view.is_none()
                                 && self.loaded_game.as_deref() == Some(folder.as_path());
                             if ui
@@ -813,6 +944,9 @@ impl TouhouPlayerApp {
     fn track_menu(&self, response: &egui::Response, entry: &PlaylistEntry) -> Option<TrackAction> {
         let mut action = None;
         response.context_menu(|ui| {
+            if commentary_option(ui, entry) {
+                action = Some(TrackAction::Commentary);
+            }
             let favourite = self
                 .collections
                 .favourites
@@ -855,9 +989,10 @@ impl TouhouPlayerApp {
         index: Option<&Path>,
         action: TrackAction,
     ) {
-        let mut updated = self.collections.clone();
+        let mut updated;
         match action {
             TrackAction::Favourite => {
+                updated = self.collections.clone();
                 if let Some(position) = updated
                     .favourites
                     .iter()
@@ -868,12 +1003,44 @@ impl TouhouPlayerApp {
                     updated.favourites.push(SavedTrack::new(entry, game, index));
                 }
             }
-            TrackAction::AddTo(playlist) => updated.playlists[playlist]
-                .tracks
-                .push(SavedTrack::new(entry, game, index)),
+            TrackAction::AddTo(playlist) => {
+                updated = self.collections.clone();
+                updated.playlists[playlist]
+                    .tracks
+                    .push(SavedTrack::new(entry, game, index));
+            }
+            TrackAction::Commentary => {
+                self.open_commentary(entry);
+                return;
+            }
         }
         if self.save_collections(updated) {
             self.resolve_collection();
+        }
+    }
+
+    fn open_commentary(&mut self, entry: &PlaylistEntry) {
+        if let Some(text) = entry.commentary() {
+            self.music_commentary = Some((entry.name().to_owned(), Arc::clone(text)));
+        }
+    }
+
+    fn commentary_window(&mut self, ctx: &egui::Context) {
+        let Some((title, text)) = &self.music_commentary else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new("Music commentary")
+            .open(&mut open)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                ui.heading(title);
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    ui.add(egui::Label::new(text.as_ref()).wrap(true).selectable(true));
+                });
+            });
+        if !open {
+            self.music_commentary = None;
         }
     }
 
@@ -905,6 +1072,7 @@ impl TouhouPlayerApp {
         let mut clicked = None;
         let mut remove_track = None;
         let mut reorder = None;
+        let mut commentary = None;
         let mut queue_index = 0;
         egui::ScrollArea::vertical()
             .id_source("collection_tracks")
@@ -912,26 +1080,43 @@ impl TouhouPlayerApp {
                 for (row, (saved, entry)) in tracks.iter().zip(&self.collection_entries).enumerate()
                 {
                     ui.horizontal(|ui| {
-                        let subtitle = saved
-                            .location()
-                            .file_name()
-                            .unwrap_or(saved.location().as_os_str())
-                            .to_string_lossy();
-                        let label = if entry.is_some() {
-                            format!("{} · {subtitle}", saved.title)
+                        let game = match entry {
+                            Some(PlaylistEntry::Pc98 { path, .. }) => path.as_path(),
+                            _ => saved.location(),
+                        };
+                        let subtitle = bgm::game_label(game);
+                        let label = if let Some(entry) = entry {
+                            let title = match entry {
+                                PlaylistEntry::Pc98 { score, .. } => {
+                                    score.title.as_deref().unwrap_or(&saved.title)
+                                }
+                                _ => &saved.title,
+                            };
+                            format!("{title} · {subtitle}")
                         } else {
                             format!("{} · {subtitle} (unavailable)", saved.title)
                         };
-                        if ui
+                        let response = ui
                             .add_enabled(entry.is_some(), egui::Button::new(label))
                             .on_disabled_hover_text(
                                 "Restore the installation and refresh the library.",
-                            )
-                            .clicked()
-                        {
+                            );
+                        if response.clicked() {
                             clicked = Some(queue_index);
                         }
+                        if let Some(entry) =
+                            entry.as_ref().filter(|entry| entry.commentary().is_some())
+                        {
+                            response.context_menu(|ui| {
+                                if commentary_option(ui, entry) {
+                                    commentary = Some(row);
+                                }
+                            });
+                        }
                         ui.menu_button("…", |ui| {
+                            if entry.as_ref().is_some_and(|entry| commentary_option(ui, entry)) {
+                                commentary = Some(row);
+                            }
                             if matches!(view, CollectionView::Playlist(_)) {
                                 for (label, target) in [
                                     ("Move up", row.checked_sub(1)),
@@ -954,6 +1139,9 @@ impl TouhouPlayerApp {
                     queue_index += usize::from(entry.is_some());
                 }
             });
+        if let Some(entry) = commentary.and_then(|row| self.collection_entries[row].clone()) {
+            self.open_commentary(&entry);
+        }
         if let Some(index) = clicked {
             self.play_track(Arc::clone(&self.collection_queue), index);
         }
@@ -1047,8 +1235,16 @@ impl TouhouPlayerApp {
                             duration,
                             color,
                         );
-                        if title.elided {
-                            response = response.on_hover_text(title.text());
+                        match entry {
+                            PlaylistEntry::Pc98 { score, .. } if score.title.is_some() => {
+                                response = response.on_hover_text(format!(
+                                    "{}\n{}",
+                                    entry.name(),
+                                    score.name
+                                ));
+                            }
+                            _ if title.elided => response = response.on_hover_text(title.text()),
+                            _ => {}
                         }
                         if self.reveal_selection && selected {
                             response.scroll_to_me(None);
@@ -1378,6 +1574,7 @@ impl eframe::App for TouhouPlayerApp {
                     self.save_settings();
                 }
             });
+            self.playback_options(ui);
 
             if !self.status.is_empty() {
                 ui.label(&self.status);
@@ -1386,6 +1583,7 @@ impl eframe::App for TouhouPlayerApp {
             ui.separator();
             self.search_panel(ui);
         });
+        self.commentary_window(ctx);
         if self.playback.active
             && (!self.playback.paused
                 || self
@@ -1476,13 +1674,35 @@ struct PlayerSettings {
     volume: u8,
     selection: Option<GameSelection>,
     playback_mode: PlaybackMode,
+    playback_settings: PlaybackSettings,
 }
 
 impl PlayerSettings {
     fn decode(contents: &str) -> Option<Self> {
         let mut fields = contents.splitn(4, '\n');
-        let header = fields.next()?;
-        let (volume, mode) = header.split_once(' ').unwrap_or((header, ""));
+        let mut header = fields.next()?.split('\t');
+        let volume_and_mode = header.next()?;
+        let (volume, mode) = volume_and_mode
+            .split_once(' ')
+            .unwrap_or((volume_and_mode, ""));
+        let loops = match header.next() {
+            Some("infinite") => LoopCount::Infinite,
+            Some(value) => value.parse().map_or(LoopCount::ByMode, LoopCount::Finite),
+            None => LoopCount::ByMode,
+        };
+        let fade = match header.next() {
+            Some(value) if value.starts_with("custom=") => value[7..]
+                .parse::<f64>()
+                .ok()
+                .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+                .map_or(FadeOut::Disabled, FadeOut::Custom),
+            Some(value) => value
+                .parse::<u8>()
+                .ok()
+                .filter(|seconds| FadeOut::PRESETS.contains(seconds))
+                .map_or(FadeOut::Disabled, FadeOut::Preset),
+            None => FadeOut::Disabled,
+        };
         let volume = volume.parse::<u8>().ok()?.min(100);
         let playback_mode = PlaybackMode::ALL
             .into_iter()
@@ -1502,6 +1722,7 @@ impl PlayerSettings {
             volume,
             selection,
             playback_mode,
+            playback_settings: PlaybackSettings { loops, fade },
         })
     }
 
@@ -1519,9 +1740,19 @@ impl PlayerSettings {
         } else {
             (0, Default::default(), Default::default())
         };
+        let loops = match self.playback_settings.loops {
+            LoopCount::ByMode => "default".to_owned(),
+            LoopCount::Infinite => "infinite".to_owned(),
+            LoopCount::Finite(count) => count.to_string(),
+        };
+        let fade = match self.playback_settings.fade {
+            FadeOut::Disabled => "0".to_owned(),
+            FadeOut::Preset(seconds) => seconds.to_string(),
+            FadeOut::Custom(seconds) => format!("custom={seconds}"),
+        };
         // The byte length keeps the path fields unambiguous, even with embedded newlines.
         format!(
-            "{} {}\n{track}\n{}\n{index}{path}",
+            "{} {}\t{loops}\t{fade}\n{track}\n{}\n{index}{path}",
             self.volume,
             self.playback_mode.label(),
             index.len()
@@ -1557,6 +1788,11 @@ pub fn run_gui(path: Option<PathBuf>, library: Option<PathBuf>) -> Result<(), ef
                 playback_mode: settings
                     .as_ref()
                     .map_or_else(PlaybackMode::default, |settings| settings.playback_mode),
+                playback_settings: settings
+                    .as_ref()
+                    .map_or_else(PlaybackSettings::default, |settings| {
+                        settings.playback_settings
+                    }),
                 ..TouhouPlayerApp::default()
             };
             match collections::settings_path().and_then(|path| Collections::load(&path)) {
@@ -1582,6 +1818,7 @@ pub fn run_gui(path: Option<PathBuf>, library: Option<PathBuf>) -> Result<(), ef
                 cc.egui_ctx.clone(),
                 app.volume_percent,
                 app.playback_mode,
+                app.playback_settings,
                 #[cfg(windows)]
                 hwnd(cc),
             ) {
@@ -1627,17 +1864,28 @@ mod tests {
         let root = PathBuf::from(std::env::var_os("THBGM_TEST_PC98").unwrap()).join("GAMES");
         let ctx = egui::Context::default();
         let mut app = TouhouPlayerApp::default();
-        let mut tested_images = 0;
-        for image in std::fs::read_dir(root).unwrap().filter_map(Result::ok) {
-            let path = image.path();
-            if !crate::pc98::is_image(&path)
-                || !matches!(crate::pc98::game_number(&path), Some(2..=5))
-            {
-                continue;
-            }
+        let games = bgm::scan_library(&root).unwrap().games;
+        assert_eq!(games.len(), 4);
+        for (game, path) in (2..=5).zip(games) {
+            assert!(
+                path.ends_with(format!("th0{game}j.hdi")),
+                "{}",
+                path.display()
+            );
             let start = std::time::Instant::now();
-            app.input_path = path.to_string_lossy().into_owned();
+            let english = path.with_file_name(format!("th0{game}e.hdi"));
+            app.input_path = english.to_string_lossy().into_owned();
             app.load().unwrap();
+            assert_eq!(app.loaded_game.as_deref(), Some(path.as_path()));
+            let mut old_entry = app.playlist[0].clone();
+            if let PlaylistEntry::Pc98 { path, .. } = &mut old_entry {
+                *path = english.clone();
+            }
+            let saved = SavedTrack::new(&old_entry, Some(&english), None);
+            let resolved = collections::resolve_tracks(std::slice::from_ref(&saved), &app.games);
+            let resolved = resolved[0].as_ref().unwrap();
+            assert_eq!(resolved.path(), path);
+            assert!(saved.matches(resolved, &app.games));
             while app.duration_updates.is_some() && start.elapsed() < Duration::from_secs(15) {
                 app.update_track_durations(&ctx);
                 std::thread::sleep(Duration::from_millis(5));
@@ -1651,8 +1899,28 @@ mod tests {
                 .map(|(entry, _)| entry.name())
                 .collect();
             assert!(unknown.is_empty(), "{}: {unknown:?}", path.display());
+            assert!(
+                app.playlist.iter().all(|entry| matches!(entry,
+                    PlaylistEntry::Pc98 { score, .. } if score.title.is_some()
+                )),
+                "{}",
+                path.display()
+            );
+            if crate::pc98::game_number(&path) == Some(4) {
+                let bad_apple = app
+                    .playlist
+                    .iter()
+                    .find(|entry| entry.filename() == Some("ST02.M86"))
+                    .unwrap();
+                assert_eq!(bad_apple.name(), "Bad Apple!! [FM 86]");
+            }
+            let label = bgm::game_label(&path);
+            assert!(label.starts_with(&format!(
+                "Touhou {} - ",
+                crate::pc98::game_number(&path).unwrap()
+            )));
+            assert!(!label.contains(" ("));
             assert!(!app.playback.active);
-            tested_images += 1;
             println!(
                 "{}: {} durations in {:?}",
                 path.display(),
@@ -1660,7 +1928,6 @@ mod tests {
                 start.elapsed()
             );
         }
-        assert_eq!(tested_images, 8);
     }
 
     #[test]
@@ -1708,6 +1975,67 @@ mod tests {
             assert!((right_edge(find_text("Duration")) - duration_edge).abs() < 1.0);
             assert!(duration_edge > width - 20.0);
         }
+    }
+
+    #[test]
+    fn opens_music_commentary_from_the_track_context_menu() {
+        let commentary = "　曲の解説です。\n\n　次の段落。";
+        let mut app = TouhouPlayerApp {
+            playlist: vec![PlaylistEntry::File {
+                path: PathBuf::from("Track.wav"),
+                title: None,
+                commentary: Some(Arc::from(commentary)),
+            }]
+            .into(),
+            track_durations: vec!["0:30".to_owned()],
+            ..TouhouPlayerApp::default()
+        };
+        let ctx = egui::Context::default();
+        let mut frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(650.0, 480.0),
+                    )),
+                    events,
+                    ..egui::RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.track_list(ui));
+                    app.commentary_window(ctx);
+                },
+            )
+        };
+        let text_position = |output: &egui::FullOutput, label| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + egui::vec2(5.0, 5.0))
+                }
+                _ => None,
+            })
+        };
+        let pointer = |pos, button, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let row = text_position(&frame(vec![]), "1. Track.wav").unwrap();
+        let _ = frame(vec![egui::Event::PointerMoved(row)]);
+        let _ = frame(pointer(row, egui::PointerButton::Secondary, true));
+        let _ = frame(pointer(row, egui::PointerButton::Secondary, false));
+        let menu = frame(vec![]);
+        let option = text_position(&menu, "View music commentary").unwrap();
+        let _ = frame(pointer(option, egui::PointerButton::Primary, true));
+        let _ = frame(pointer(option, egui::PointerButton::Primary, false));
+        assert!(text_position(&frame(vec![]), commentary).is_some());
+        assert!(!app.playback.active);
     }
 
     #[test]
@@ -1807,6 +2135,10 @@ mod tests {
         let settings = PlayerSettings {
             volume: 37,
             playback_mode: PlaybackMode::Shuffle,
+            playback_settings: PlaybackSettings {
+                loops: LoopCount::Finite(NonZeroU32::new(3).unwrap()),
+                fade: FadeOut::Custom(2.5),
+            },
             selection: Some(GameSelection {
                 path: PathBuf::from("東方/thbgm.dat"),
                 index_path: Some(PathBuf::from("曲目/thbgm.fmt")),
@@ -1817,6 +2149,7 @@ mod tests {
         assert_eq!(restored.volume, 37);
         assert_eq!(restored.selection, settings.selection);
         assert_eq!(restored.playback_mode, PlaybackMode::Shuffle);
+        assert_eq!(restored.playback_settings, settings.playback_settings);
         assert_eq!(
             PlayerSettings::decode("25\n0\n0\n").unwrap().playback_mode,
             PlaybackMode::Loop
