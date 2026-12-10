@@ -1,0 +1,46 @@
+[
+  {
+    "title": "Bad Apple!! feat. nomico",
+    "artist": "Alstroemeria Records feat. nomico",
+    "release": "Lovelight (2007)",
+    "source_url": "https://musicbrainz.org/release/55e06638-8e12-43f4-bccc-7d2c1fade1cf",
+    "originals": [{ "game": "th04", "track": "st02" }]
+  },
+  {
+    "title": "Cirno's Perfect Math Class",
+    "artist": "IOSYS",
+    "release": "Touhou Hyousetsu Kashuu (2008)",
+    "source_url": "https://www.youtube.com/watch?v=5ETmrso3Dt8",
+    "originals": [{ "game": "th06", "track": "th06_05" }]
+  },
+  {
+    "title": "Marisa Stole the Precious Thing",
+    "artist": "IOSYS",
+    "release": "Touhou Otome Bayashi (2006)",
+    "source_url": "https://www.youtube.com/watch?v=shmAGOTo824",
+    "originals": [{ "game": "th07", "track": "th07_07" }]
+  },
+  {
+    "title": "Night of Nights",
+    "artist": "beatMARIO (COOL&CREATE)",
+    "release": "Hanataba (2007)",
+    "source_url": "https://danmaku.jp/archive/music/m026/",
+    "originals": [
+      { "game": "th09", "track": "th09_04" },
+      { "game": "th06", "track": "th06_11" }
+    ]
+  },
+  {
+    "title": "Grip & Break down !!",
+    "artist": "SOUND HOLIC feat. Nana Takahashi",
+    "release": "Kurenai (2008)",
+    "source_url": "https://www.youtube.com/watch?v=5K3Zz_PQGzo",
+    "originals": [{ "game": "th06", "track": "th06_15" }]
+  },
+  {
+    "title": "色は匂へど 散りぬるを",
+    "artist": "Yuuhei Satellite",
+    "source_url": "https://www.youtube.com/watch?v=NpgaGhAW9So",
+    "originals": [{ "game": "th10", "track": "th10_06" }]
+  }
+]

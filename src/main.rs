@@ -1,3 +1,4 @@
+mod arrangements;
 mod bgm;
 mod collections;
 mod game_data;
@@ -170,6 +171,7 @@ fn run(command: Commands) -> Result<(), Box<dyn Error>> {
                 }
                 PlaylistEntry::file(file)
             };
+            let catalog = arrangement_catalog();
             let mut player = Player::new()?;
             let default_passes = if once || matches!(entry, PlaylistEntry::File { .. }) {
                 PlayOptions::ONCE.passes
@@ -177,7 +179,7 @@ fn run(command: Commands) -> Result<(), Box<dyn Error>> {
                 None
             };
             player.play(&entry, playback.options(default_passes))?;
-            println!("Playing {}. Press Ctrl+C to stop.", entry.name());
+            print_now_playing(&entry, &catalog);
             player.wait();
         }
         Commands::PlayAll { path, playback } => {
@@ -190,15 +192,41 @@ fn run(command: Commands) -> Result<(), Box<dyn Error>> {
                 println!("No audio files found in {}", path.display());
                 return Ok(());
             }
+            let catalog = arrangement_catalog();
             let mut player = Player::new()?;
             for entry in entries {
                 player.play(&entry, playback.options(PlayOptions::ONCE.passes))?;
-                println!("Playing {}. Press Ctrl+C to stop.", entry.name());
+                print_now_playing(&entry, &catalog);
                 player.wait();
             }
         }
     }
     Ok(())
+}
+
+fn arrangement_catalog() -> arrangements::Catalog {
+    let (catalog, warning) = arrangements::Catalog::load();
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    catalog
+}
+
+fn print_now_playing(entry: &PlaylistEntry, catalog: &arrangements::Catalog) {
+    println!("Playing {}. Press Ctrl+C to stop.", entry.name());
+    let arrangements = catalog.for_track(entry);
+    if arrangements.len() > 0 {
+        println!("Fan arrangements");
+        for arrangement in arrangements {
+            println!("  {} — {}", arrangement.title, arrangement.artist);
+            if let Some(release) = &arrangement.release {
+                println!("    {release}");
+            }
+            if let Some(url) = arrangement.source_url() {
+                println!("    {url}");
+            }
+        }
+    }
 }
 
 fn main() -> std::process::ExitCode {

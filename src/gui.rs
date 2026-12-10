@@ -1,3 +1,4 @@
+use crate::arrangements::Catalog;
 use crate::bgm;
 use crate::collections::{self, Collections, CustomPlaylist, SavedTrack};
 use crate::playback::{
@@ -29,6 +30,9 @@ struct TouhouPlayerApp {
     collection_name: Option<String>,
     collection_error: Option<String>,
     music_commentary: Option<(String, Arc<str>)>,
+    arrangement_track: Option<PlaylistEntry>,
+    arrangements: Catalog,
+    arrangement_warning: Option<String>,
     loaded_game: Option<PathBuf>,
     loaded_input: Option<GameSelection>,
     input_path: String,
@@ -54,15 +58,7 @@ enum TrackAction {
     Favourite,
     AddTo(usize),
     Commentary,
-}
-
-fn commentary_option(ui: &mut egui::Ui, entry: &PlaylistEntry) -> bool {
-    if entry.commentary().is_some() && ui.button("View music commentary").clicked() {
-        ui.close_menu();
-        true
-    } else {
-        false
-    }
+    FanArrangements,
 }
 
 #[derive(Default)]
@@ -276,8 +272,10 @@ impl TouhouPlayerApp {
                 if let Some(selected) = self.playlist.iter().position(|candidate| {
                     candidate.path() == entry.path() && candidate.filename() == entry.filename()
                 }) {
-                    self.select_track(selected);
-                    self.save_settings();
+                    if selected != self.current_index {
+                        self.select_track(selected);
+                        self.save_settings();
+                    }
                 }
             }
         }
@@ -944,9 +942,7 @@ impl TouhouPlayerApp {
     fn track_menu(&self, response: &egui::Response, entry: &PlaylistEntry) -> Option<TrackAction> {
         let mut action = None;
         response.context_menu(|ui| {
-            if commentary_option(ui, entry) {
-                action = Some(TrackAction::Commentary);
-            }
+            action = self.track_details_menu(ui, entry);
             let favourite = self
                 .collections
                 .favourites
@@ -982,6 +978,18 @@ impl TouhouPlayerApp {
         action
     }
 
+    fn track_details_menu(&self, ui: &mut egui::Ui, entry: &PlaylistEntry) -> Option<TrackAction> {
+        if self.arrangements.for_track(entry).len() > 0 && ui.button("Fan Arrangements").clicked() {
+            ui.close_menu();
+            return Some(TrackAction::FanArrangements);
+        }
+        if entry.commentary().is_some() && ui.button("View music commentary").clicked() {
+            ui.close_menu();
+            return Some(TrackAction::Commentary);
+        }
+        None
+    }
+
     fn edit_track(
         &mut self,
         entry: &PlaylistEntry,
@@ -1011,6 +1019,10 @@ impl TouhouPlayerApp {
             }
             TrackAction::Commentary => {
                 self.open_commentary(entry);
+                return;
+            }
+            TrackAction::FanArrangements => {
+                self.arrangement_track = Some(entry.clone());
                 return;
             }
         }
@@ -1072,7 +1084,7 @@ impl TouhouPlayerApp {
         let mut clicked = None;
         let mut remove_track = None;
         let mut reorder = None;
-        let mut commentary = None;
+        let mut details = None;
         let mut queue_index = 0;
         egui::ScrollArea::vertical()
             .id_source("collection_tracks")
@@ -1104,18 +1116,22 @@ impl TouhouPlayerApp {
                         if response.clicked() {
                             clicked = Some(queue_index);
                         }
-                        if let Some(entry) =
-                            entry.as_ref().filter(|entry| entry.commentary().is_some())
-                        {
+                        if let Some(entry) = entry.as_ref().filter(|entry| {
+                            entry.commentary().is_some()
+                                || self.arrangements.for_track(entry).len() > 0
+                        }) {
                             response.context_menu(|ui| {
-                                if commentary_option(ui, entry) {
-                                    commentary = Some(row);
+                                if let Some(action) = self.track_details_menu(ui, entry) {
+                                    details = Some((row, action));
                                 }
                             });
                         }
                         ui.menu_button("…", |ui| {
-                            if entry.as_ref().is_some_and(|entry| commentary_option(ui, entry)) {
-                                commentary = Some(row);
+                            if let Some(action) = entry
+                                .as_ref()
+                                .and_then(|entry| self.track_details_menu(ui, entry))
+                            {
+                                details = Some((row, action));
                             }
                             if matches!(view, CollectionView::Playlist(_)) {
                                 for (label, target) in [
@@ -1139,8 +1155,10 @@ impl TouhouPlayerApp {
                     queue_index += usize::from(entry.is_some());
                 }
             });
-        if let Some(entry) = commentary.and_then(|row| self.collection_entries[row].clone()) {
-            self.open_commentary(&entry);
+        if let Some((row, action)) = details {
+            if let Some(entry) = self.collection_entries[row].clone() {
+                self.edit_track(&entry, None, None, action);
+            }
         }
         if let Some(index) = clicked {
             self.play_track(Arc::clone(&self.collection_queue), index);
@@ -1261,7 +1279,9 @@ impl TouhouPlayerApp {
 
         self.reveal_selection = false;
         if let Some(index) = clicked_track {
+            self.select_track(index);
             self.play_track(Arc::clone(&self.playlist), index);
+            self.save_settings();
         }
         if let Some((entry, action)) = edit {
             let game = self.loaded_game.clone();
@@ -1414,6 +1434,36 @@ impl TouhouPlayerApp {
         }
         if let Some((entry, game, action)) = edit {
             self.edit_track(&entry, Some(&game), None, action);
+        }
+    }
+    fn arrangement_window(&mut self, ctx: &egui::Context) {
+        let Some(entry) = &self.arrangement_track else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new("Fan Arrangements")
+            .open(&mut open)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                ui.heading(entry.name());
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        for arrangement in self.arrangements.for_track(entry) {
+                            ui.label(egui::RichText::new(&arrangement.title).strong());
+                            ui.label(&arrangement.artist);
+                            if let Some(release) = &arrangement.release {
+                                ui.label(release);
+                            }
+                            if let Some(url) = arrangement.source_url() {
+                                ui.hyperlink_to("Source", url);
+                            }
+                            ui.add_space(4.0);
+                        }
+                    });
+            });
+        if !open {
+            self.arrangement_track = None;
         }
     }
 }
@@ -1579,11 +1629,14 @@ impl eframe::App for TouhouPlayerApp {
             if !self.status.is_empty() {
                 ui.label(&self.status);
             }
-
+            if let Some(warning) = &self.arrangement_warning {
+                ui.label(warning);
+            }
             ui.separator();
             self.search_panel(ui);
         });
         self.commentary_window(ctx);
+        self.arrangement_window(ctx);
         if self.playback.active
             && (!self.playback.paused
                 || self
@@ -1783,7 +1836,10 @@ pub fn run_gui(path: Option<PathBuf>, library: Option<PathBuf>) -> Result<(), ef
                 .and_then(std::fs::read_to_string)
                 .ok()
                 .and_then(|contents| PlayerSettings::decode(&contents));
+            let (arrangements, arrangement_warning) = Catalog::load();
             let mut app = TouhouPlayerApp {
+                arrangements,
+                arrangement_warning,
                 volume_percent: settings.as_ref().map_or(25, |settings| settings.volume),
                 playback_mode: settings
                     .as_ref()
@@ -1978,20 +2034,20 @@ mod tests {
     }
 
     #[test]
-    fn opens_music_commentary_from_the_track_context_menu() {
+    fn opens_track_details_from_the_context_menu() {
         let commentary = "　曲の解説です。\n\n　次の段落。";
         let mut app = TouhouPlayerApp {
+            arrangements: Catalog::load().0,
             playlist: vec![PlaylistEntry::File {
-                path: PathBuf::from("Track.wav"),
-                title: None,
+                path: PathBuf::from("th06_05.wav"),
+                title: Some("Track".to_owned()),
                 commentary: Some(Arc::from(commentary)),
             }]
             .into(),
             track_durations: vec!["0:30".to_owned()],
             ..TouhouPlayerApp::default()
         };
-        let ctx = egui::Context::default();
-        let mut frame = |events| {
+        let frame = |app: &mut TouhouPlayerApp, ctx: &egui::Context, events| {
             ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -2004,6 +2060,7 @@ mod tests {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| app.track_list(ui));
                     app.commentary_window(ctx);
+                    app.arrangement_window(ctx);
                 },
             )
         };
@@ -2026,15 +2083,23 @@ mod tests {
                 },
             ]
         };
-        let row = text_position(&frame(vec![]), "1. Track.wav").unwrap();
-        let _ = frame(vec![egui::Event::PointerMoved(row)]);
-        let _ = frame(pointer(row, egui::PointerButton::Secondary, true));
-        let _ = frame(pointer(row, egui::PointerButton::Secondary, false));
-        let menu = frame(vec![]);
-        let option = text_position(&menu, "View music commentary").unwrap();
-        let _ = frame(pointer(option, egui::PointerButton::Primary, true));
-        let _ = frame(pointer(option, egui::PointerButton::Primary, false));
-        assert!(text_position(&frame(vec![]), commentary).is_some());
+        for (action, content) in [
+            ("View music commentary", commentary),
+            ("Fan Arrangements", "Cirno's Perfect Math Class"),
+        ] {
+            app.music_commentary = None;
+            app.arrangement_track = None;
+            let ctx = egui::Context::default();
+            let mut frame = |events| frame(&mut app, &ctx, events);
+            let row = text_position(&frame(vec![]), "1. Track").unwrap();
+            let _ = frame(vec![egui::Event::PointerMoved(row)]);
+            let _ = frame(pointer(row, egui::PointerButton::Secondary, true));
+            let _ = frame(pointer(row, egui::PointerButton::Secondary, false));
+            let option = text_position(&frame(vec![]), action).unwrap();
+            let _ = frame(pointer(option, egui::PointerButton::Primary, true));
+            let _ = frame(pointer(option, egui::PointerButton::Primary, false));
+            assert!(text_position(&frame(vec![]), content).is_some());
+        }
         assert!(!app.playback.active);
     }
 

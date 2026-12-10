@@ -60,6 +60,31 @@ The **Spirit World** checkbox appears while playing a paired track from Touhou 1
 
 On Windows, system media controls support play, pause, stop, previous, and next during a playback session, including when another window has focus. You can also control the player from the Windows media panel.
 
+## Fan arrangements
+
+Arrangement titles, credits, and release information are available offline. Source links open in a browser. The command-line player prints matches when a track starts.
+
+Right-click a track with catalog entries and choose **Fan Arrangements** to open its arrangements without starting playback. This is also available in search results, Favourites, and custom playlists.
+
+The starter catalog is in [arrangements.json](arrangements.json). To add entries without rebuilding, create an `arrangements.local.json` file beside the executable (`target/debug` for `cargo run`) and restart the player. The local file uses the same JSON array format and adds to the bundled entries.
+
+```json
+[
+  {
+    "title": "Arrangement title",
+    "artist": "Artist or circle",
+    "originals": [
+      { "game": "th09", "track": "th09_04" },
+      { "game": "th06", "track": "th06_11" }
+    ]
+  }
+]
+```
+
+Each entry needs at least one original. Add more game and track pairs to `originals` for arrangements based on several compositions. You can also add a `release` string and an HTTP or HTTPS `source_url`.
+
+Use the game code and the original track's filename without its extension. For example, `th09_04.wav` uses game `th09` and track `th09_04`. A PC-98 score such as `ST02.M86` from `th04j.hdi` uses game `th04` and track `st02`, which also matches `ST02.M26`. Paired *Ten Desires* tracks use the filename stem of the normal version for both versions. Identifiers are case-insensitive.
+
 ## Command line
 
 ~~~powershell
