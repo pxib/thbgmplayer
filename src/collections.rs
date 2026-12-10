@@ -28,6 +28,7 @@ impl SavedTrack {
     pub fn new(entry: &PlaylistEntry, game: Option<&Path>, index: Option<&Path>) -> Self {
         let (archive_track, index) = match entry {
             PlaylistEntry::Archive { track, .. } => (track.name.clone(), index.map(Path::to_owned)),
+            PlaylistEntry::Pc98 { score, .. } => (score.name.clone(), None),
             PlaylistEntry::File { .. } => (String::new(), None),
         };
         Self {
@@ -48,14 +49,13 @@ impl SavedTrack {
             || self.game.as_deref().is_some_and(|old| {
                 !self.path.exists()
                     && relocated_game(old, games).is_some_and(|new| {
-                        self.path
-                            .strip_prefix(old)
-                            .is_ok_and(|relative| new.join(relative) == entry.path())
+                        relocated_path(&self.path, old, new).as_deref() == Some(entry.path())
                     })
             });
         same_path
             && match entry {
                 PlaylistEntry::Archive { track, .. } => self.archive_track == track.name,
+                PlaylistEntry::Pc98 { score, .. } => self.archive_track == score.name,
                 PlaylistEntry::File { .. } => self.archive_track.is_empty(),
             }
     }
@@ -70,6 +70,15 @@ pub fn relocated_game<'a>(old: &Path, games: &'a [PathBuf]) -> Option<&'a Path> 
     matches.next().is_none().then_some(game.as_path())
 }
 
+pub fn relocated_path(path: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
+    let relative = path.strip_prefix(old).ok()?;
+    Some(if relative.as_os_str().is_empty() {
+        new.to_owned()
+    } else {
+        new.join(relative)
+    })
+}
+
 type ArchiveCache = HashMap<(PathBuf, Option<PathBuf>), Vec<PlaylistEntry>>;
 
 pub fn resolve_tracks(tracks: &[SavedTrack], games: &[PathBuf]) -> Vec<Option<PlaylistEntry>> {
@@ -80,7 +89,7 @@ pub fn resolve_tracks(tracks: &[SavedTrack], games: &[PathBuf]) -> Vec<Option<Pl
             resolve_track(track, &track.path, track.index.as_deref(), &mut archives).or_else(|| {
                 let old = track.game.as_deref()?;
                 let new = relocated_game(old, games)?;
-                let path = new.join(track.path.strip_prefix(old).ok()?);
+                let path = relocated_path(&track.path, old, new)?;
                 let index = track.index.as_ref().map(|index| {
                     index
                         .strip_prefix(old)

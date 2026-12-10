@@ -24,6 +24,16 @@ Keep the game data archive (such as `th08.dat`) beside the BGM archive (such as 
 
 For a standalone BGM archive, you can still use a same-named `.fmt` file next to it, drop both files together, or use **Track index override**.
 
+## PC-98 music
+
+THBGM reads the FM tracks directly from Touhou 2–5 `.hdi` images. Select the collection with **Choose Library Folder** and pick an image in the sidebar, or drop an individual image onto the player. Tracks are listed by their original filenames, including alternate FM versions where present.
+
+The track list fills in durations in the background when you open an image. For looping tracks, the duration covers the intro and one pass through the loop.
+
+Playback on Windows requires C60’s [PMDWin 0.52](https://c60.la.coocan.jp/download.html). Put the matching `PMDWin.dll` next to the THBGM executable (`target\debug` for `cargo run`), or set `THBGM_PMDWIN_DLL` to its full path. Keep the collection’s `2608_*.WAV` rhythm samples beside the images. Playback starts as soon as the first audio buffer is ready. The seek bar and loop marker use PMDWin’s timing estimate while the audio renders. You can seek within the buffered portion as it grows.
+
+Touhou 1 uses MDRV98. To play it in THBGM, open a folder of WAV recordings.
+
 ## Playback
 
 Click a track or press **Play** to start. Previous and Next follow the game or saved playlist you started playing from. Use the seek bar during playback or while paused. The loop marker shows where playback returns at the end of the track.
@@ -52,6 +62,8 @@ cargo run -- play "C:\Games\Touhou\thbgm.dat" --track 3 --once
 cargo run -- list "C:\Games\Touhou\thbgm.dat" --fmt "C:\Indexes\thbgm.fmt"
 cargo run -- play "C:\Music\track.flac"
 cargo run -- play-all "C:\Music"
+cargo run -- list "C:\Games\PC98\GAMES\th04e.hdi"
+cargo run -- play "C:\Games\PC98\GAMES\th04e.hdi" --track 1
 ~~~
 
 Track numbers start at 1. Omit `--track` to start with the first track. Press Ctrl+C to stop command-line playback.

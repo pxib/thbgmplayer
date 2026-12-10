@@ -1,0 +1,692 @@
+use rodio::Source;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex, OnceLock,
+};
+use std::time::Duration;
+
+pub const RATE: u32 = 44_100;
+const CHUNK_FRAMES: usize = 2048;
+const CHUNK_SAMPLES: usize = CHUNK_FRAMES * 2;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    pub frames: u64,
+    pub loop_frame: Option<u64>,
+}
+
+impl Timing {
+    pub fn seconds(&self) -> f64 {
+        self.frames as f64 / f64::from(RATE)
+    }
+}
+
+#[derive(Default)]
+pub struct Rendered {
+    chunks: Mutex<Vec<Arc<[i16]>>>,
+    timing: OnceLock<Timing>,
+    preview: Arc<OnceLock<Timing>>,
+    buffered_frames: AtomicU64,
+}
+
+impl Rendered {
+    pub fn timing(&self) -> Option<Timing> {
+        self.timing.get().copied()
+    }
+
+    pub fn preview(&self) -> Option<Timing> {
+        self.preview.get().copied()
+    }
+
+    pub fn seek_limit(&self) -> u64 {
+        self.timing().map_or_else(
+            || {
+                self.buffered_frames
+                    .load(Ordering::Acquire)
+                    .saturating_sub(1)
+            },
+            |timing| timing.frames,
+        )
+    }
+}
+
+pub struct PmdSource {
+    audio: Arc<Rendered>,
+    position: usize,
+    samples_read: Arc<AtomicU64>,
+    played: u64,
+    looping: bool,
+    chunk: Option<Arc<[i16]>>,
+    chunk_index: usize,
+    silence: usize,
+}
+
+impl PmdSource {
+    pub fn new(
+        audio: Arc<Rendered>,
+        frame: u64,
+        looping: bool,
+        samples_read: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            position: frame as usize * 2,
+            audio,
+            samples_read,
+            played: 0,
+            looping,
+            chunk: None,
+            chunk_index: usize::MAX,
+            silence: 0,
+        }
+    }
+}
+
+impl Iterator for PmdSource {
+    type Item = i16;
+
+    fn next(&mut self) -> Option<i16> {
+        if self.silence != 0 {
+            self.silence -= 1;
+            return Some(0);
+        }
+        let mut offset = self.position % CHUNK_SAMPLES;
+        if self
+            .chunk
+            .as_ref()
+            .is_none_or(|chunk| offset == 0 || offset >= chunk.len())
+        {
+            if let Some(timing) = self.audio.timing() {
+                if self.position >= timing.frames as usize * 2 {
+                    if !self.looping || timing.frames == 0 {
+                        return None;
+                    }
+                    self.position = timing.loop_frame.unwrap_or(0) as usize * 2;
+                    offset = self.position % CHUNK_SAMPLES;
+                }
+            }
+            let index = self.position / CHUNK_SAMPLES;
+            if self.chunk_index != index {
+                self.chunk = self.audio.chunks.lock().unwrap().get(index).cloned();
+                if self.chunk.is_some() {
+                    self.chunk_index = index;
+                }
+            }
+        }
+        if let Some(sample) = self
+            .chunk
+            .as_ref()
+            .and_then(|chunk| chunk.get(offset))
+            .copied()
+        {
+            self.position += 1;
+            self.played += 1;
+            self.samples_read.store(self.played, Ordering::Relaxed);
+            Some(sample)
+        } else {
+            // The mixer must keep moving during a temporary underrun. Retry on
+            // a stereo frame boundary without counting the silence as playback.
+            self.silence = 127;
+            Some(0)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_plays_buffered_pcm_before_timing_is_ready() {
+        let audio = Arc::new(Rendered::default());
+        audio.chunks.lock().unwrap().push(vec![1, 2, 3, 4].into());
+        let count = Arc::new(AtomicU64::new(0));
+        let mut source = PmdSource::new(Arc::clone(&audio), 0, true, Arc::clone(&count));
+        assert_eq!(source.by_ref().take(4).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert!(audio.timing().is_none());
+        assert!(source.by_ref().take(128).all(|sample| sample == 0));
+        assert_eq!(count.load(Ordering::Relaxed), 4);
+        assert!(audio
+            .timing
+            .set(Timing {
+                frames: 2,
+                loop_frame: Some(1)
+            })
+            .is_ok());
+        assert_eq!(source.take(4).collect::<Vec<_>>(), [3, 4, 3, 4]);
+
+        let mut once = PmdSource::new(audio, 1, false, Arc::new(AtomicU64::new(0)));
+        assert_eq!(once.next(), Some(3));
+        assert_eq!(once.next(), Some(4));
+        assert_eq!(once.next(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the PC-98 collection and the official PMDWin DLL"]
+    fn starts_pc98_tracks_while_they_are_still_rendering() {
+        use crate::{bgm, pc98};
+        use std::time::Instant;
+        let collection = std::path::PathBuf::from(std::env::var_os("THBGM_TEST_PC98").unwrap());
+        let library = bgm::scan_library(&collection).unwrap();
+        let mut looping_tracks = 0;
+        for (name, minimum, filename) in [
+            ("th02e.hdi", 15, "BOSS1.M"),
+            ("th03e.hdi", 21, "00MM.M"),
+            ("th04e.hdi", 46, "ST01.M86"),
+            ("th05e.hdi", 173, "ST01.M2"),
+        ] {
+            let path = library
+                .games
+                .iter()
+                .find(|path| path.ends_with(name))
+                .unwrap();
+            let scores = pc98::load_scores(path).unwrap();
+            assert!(scores.len() >= minimum, "{name}");
+            let score = scores.iter().find(|score| score.name == filename).unwrap();
+            let folder = path.parent().unwrap();
+            let duration = DurationReader::new(folder)
+                .unwrap()
+                .timing(score)
+                .unwrap()
+                .seconds();
+            let started = Instant::now();
+            let audio = start(score, folder).unwrap();
+            let ready = started.elapsed();
+            assert!(
+                audio.timing().is_none(),
+                "{name} had already finished rendering"
+            );
+            let mut source =
+                PmdSource::new(Arc::clone(&audio), 0, true, Arc::new(AtomicU64::new(0)));
+            assert_eq!(source.by_ref().take(CHUNK_SAMPLES).count(), CHUNK_SAMPLES);
+            while audio.timing().is_none() && started.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let timing = audio.timing().expect("PMD render did not finish");
+            assert!(timing.frames > u64::from(RATE), "{name} {filename}");
+            let rendered_seconds = timing.frames as f64 / f64::from(RATE);
+            assert!(
+                (duration - rendered_seconds).abs() < 1.0,
+                "{name} {filename}: measured {duration:.2}s, rendered {rendered_seconds:.2}s"
+            );
+            assert!(
+                audio
+                    .chunks
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|chunk| { chunk.iter().any(|sample| sample.unsigned_abs() > 64) }),
+                "{name} {filename}"
+            );
+            if let Some(loop_frame) = timing.loop_frame {
+                looping_tracks += 1;
+                assert!(loop_frame < timing.frames);
+                let count = || Arc::new(AtomicU64::new(0));
+                let end = PmdSource::new(Arc::clone(&audio), timing.frames - 1, true, count());
+                let beginning = PmdSource::new(audio, loop_frame, false, count());
+                assert_eq!(
+                    end.skip(2).take(64).collect::<Vec<_>>(),
+                    beginning.take(64).collect::<Vec<_>>()
+                );
+            }
+            println!(
+                "{name}: first buffer in {ready:?}, rendered in {:?}",
+                started.elapsed()
+            );
+        }
+        assert!(looping_tracks > 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the PC-98 collection, PMDWin, and an audio device"]
+    fn transport_stays_responsive_during_pc98_rendering() {
+        use crate::playback::{Command, PlaybackMode, Transport};
+        use crate::player::{archive_playlist, PlaylistEntry};
+        let collection = std::path::PathBuf::from(std::env::var_os("THBGM_TEST_PC98").unwrap());
+        let entries: Arc<[PlaylistEntry]> =
+            archive_playlist(&collection.join("GAMES/th04e.hdi"), None)
+                .unwrap()
+                .into();
+        let first = entries
+            .iter()
+            .position(|entry| entry.name() == "ST01.M86")
+            .unwrap();
+        let second = entries
+            .iter()
+            .position(|entry| entry.name() == "ST02.M86")
+            .unwrap();
+        let transport = Transport::new(
+            eframe::egui::Context::default(),
+            0,
+            PlaybackMode::Loop,
+            None,
+        )
+        .unwrap();
+        transport
+            .send(Command::Start(Arc::clone(&entries), first))
+            .unwrap();
+        transport.send(Command::Pause).unwrap();
+        let paused = transport.snapshot();
+        assert!(paused.paused);
+        assert!(paused.timeline.unwrap().is_measuring());
+        let start = std::time::Instant::now();
+        let timeline = loop {
+            let timeline = transport.snapshot().timeline.unwrap();
+            if timeline.duration().is_some() {
+                break timeline;
+            }
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(timeline.is_measuring());
+        assert!(timeline.loop_start().is_some());
+        let duration = timeline.duration().unwrap();
+        assert!(timeline
+            .seek_limit()
+            .is_some_and(|limit| 0.0 < limit && limit < duration));
+        transport.send(Command::Seek(duration)).unwrap();
+        let timeline = transport.snapshot().timeline.unwrap();
+        assert!(timeline.position() > 0.0 && timeline.position() < duration);
+        transport.send(Command::Resume).unwrap();
+        transport.send(Command::Start(entries, second)).unwrap();
+        assert_eq!(transport.snapshot().playing.unwrap().index, second);
+        assert!(transport.snapshot().timeline.unwrap().is_measuring());
+        transport.send(Command::Stop).unwrap();
+        assert!(!transport.snapshot().active);
+    }
+}
+
+impl Source for PmdSource {
+    fn current_frame_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> u16 {
+        2
+    }
+    fn sample_rate(&self) -> u32 {
+        RATE
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        if self.looping {
+            return None;
+        }
+        self.audio
+            .timing()
+            .map(|timing| Duration::from_secs_f64(timing.frames as f64 / f64::from(RATE)))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn start(
+    _score: &crate::pc98::Score,
+    _samples_dir: &std::path::Path,
+) -> std::io::Result<Arc<Rendered>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "PMD playback requires PMDWin on Windows",
+    ))
+}
+
+#[cfg(windows)]
+pub use windows_backend::{start, DurationReader};
+
+#[cfg(windows)]
+mod windows_backend {
+    use super::{Rendered, Timing, CHUNK_FRAMES, RATE};
+    use crate::pc98::Score;
+    use std::ffi::{c_char, c_void};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc, Weak};
+    use std::{env, fs, io};
+    use windows::core::{GUID, HRESULT, PCSTR, PCWSTR};
+    use windows::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows::Win32::Globalization::{WideCharToMultiByte, CP_ACP, WC_NO_BEST_FIT_CHARS};
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    };
+
+    struct Library(HMODULE);
+
+    impl Drop for Library {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = FreeLibrary(self.0);
+            }
+        }
+    }
+
+    // IFMPMD as declared by PMDWin 0.52 in pcmmusdriver.h. Each worker owns
+    // an instance, created through the DLL factory without COM registration.
+    #[repr(C)]
+    struct DriverVtable {
+        query_interface: usize,
+        add_ref: usize,
+        release: unsafe extern "system" fn(NonNull<Driver>) -> u32,
+        init: unsafe extern "system" fn(NonNull<Driver>, *mut c_char) -> bool,
+        music_load: usize,
+        music_load2: unsafe extern "system" fn(NonNull<Driver>, *mut u8, i32) -> i32,
+        getmusicfilename: usize,
+        music_start: unsafe extern "system" fn(NonNull<Driver>),
+        music_stop: usize,
+        getloopcount: unsafe extern "system" fn(NonNull<Driver>) -> i32,
+        getlength:
+            unsafe extern "system" fn(NonNull<Driver>, *mut c_char, *mut i32, *mut i32) -> bool,
+        getpos: usize,
+        setpos: usize,
+        getpcmdata: unsafe extern "system" fn(NonNull<Driver>, *mut i16, i32),
+        loadrhythmsample: usize,
+        setpcmdir: usize,
+        setpcmrate: unsafe extern "system" fn(NonNull<Driver>, i32),
+    }
+
+    #[repr(C)]
+    struct Driver {
+        vtable: *const DriverVtable,
+    }
+
+    struct Decoder {
+        driver: NonNull<Driver>,
+        _library: Library,
+    }
+
+    impl Decoder {
+        fn vtable(&self) -> &DriverVtable {
+            unsafe { &*self.driver.as_ref().vtable }
+        }
+
+        fn pcm(&self, block: &mut [i16]) -> i32 {
+            unsafe {
+                (self.vtable().getpcmdata)(
+                    self.driver,
+                    block.as_mut_ptr(),
+                    (block.len() / 2) as i32,
+                );
+                (self.vtable().getloopcount)(self.driver)
+            }
+        }
+
+        fn load(&self, score: &[u8]) -> io::Result<()> {
+            let mut score = score.to_vec();
+            let length = i32::try_from(score.len())
+                .map_err(|_| io::Error::other("PMD score is too large"))?;
+            let api = self.vtable();
+            let result = unsafe { (api.music_load2)(self.driver, score.as_mut_ptr(), length) };
+            if result != 0 {
+                return Err(io::Error::other(format!(
+                    "PMDWin could not load this score (code {result})."
+                )));
+            }
+            unsafe {
+                (api.music_start)(self.driver);
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for Decoder {
+        fn drop(&mut self) {
+            unsafe {
+                (self.vtable().release)(self.driver);
+            }
+        }
+    }
+
+    fn ansi_path(path: &Path) -> io::Result<Vec<u8>> {
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut encoded = vec![0u8; wide.len() * 4];
+        let mut replaced = false.into();
+        let length = unsafe {
+            WideCharToMultiByte(
+                CP_ACP,
+                WC_NO_BEST_FIT_CHARS,
+                &wide,
+                Some(&mut encoded),
+                PCSTR::null(),
+                Some(&mut replaced),
+            )
+        };
+        if length <= 0 || replaced.as_bool() || length >= 240 {
+            return Err(io::Error::other(
+                "PMDWin requires shorter paths in the Windows system code page.",
+            ));
+        }
+
+        encoded.truncate(length as usize);
+        Ok(encoded)
+    }
+
+    fn open(samples_dir: &Path) -> io::Result<Decoder> {
+        let path = match env::var_os("THBGM_PMDWIN_DLL") {
+            Some(path) => std::path::absolute(PathBuf::from(path))?,
+            None => env::current_exe()?.with_file_name("PMDWin.dll"),
+        };
+        if !path.is_file() {
+            return Err(io::Error::new(io::ErrorKind::NotFound,
+                "Install the matching PMDWin 0.52 DLL beside THBGM or set THBGM_PMDWIN_DLL to its path."));
+        }
+        let wide_path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut directory = ansi_path(samples_dir)?;
+        let library = Library(
+            unsafe {
+                LoadLibraryExW(
+                    PCWSTR(wide_path.as_ptr()),
+                    None,
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                )
+            }
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "Could not load PMDWin at {} ({error})",
+                    path.display()
+                ))
+            })?,
+        );
+        let decoder = unsafe {
+            let factory = GetProcAddress(library.0, PCSTR(c"pmd_CoCreateInstance".as_ptr().cast()))
+                .ok_or_else(|| io::Error::other("PMDWin has no instance factory"))?;
+            let factory: unsafe extern "system" fn(
+                &GUID,
+                *mut c_void,
+                u32,
+                &GUID,
+                *mut *mut Driver,
+            ) -> HRESULT = std::mem::transmute(factory);
+            let class = GUID::from_u128(0x97C7C3F0_35D8_4304_8C1B_AA926E7AEC5C);
+            let interface = GUID::from_u128(0x81977D60_9496_4F20_A3BB_19B19943DA6D);
+            let mut driver = std::ptr::null_mut();
+            factory(&class, std::ptr::null_mut(), 1, &interface, &mut driver).ok()?;
+            let driver = NonNull::new(driver)
+                .ok_or_else(|| io::Error::other("PMDWin returned no decoder"))?;
+            let decoder = Decoder {
+                driver,
+                _library: library,
+            };
+            let api = decoder.vtable();
+            if !(api.init)(driver, directory.as_mut_ptr().cast()) {
+                return Err(io::Error::other(
+                    "PMDWin could not initialize the YM2608 rhythm samples.",
+                ));
+            }
+            (api.setpcmrate)(driver, RATE as i32);
+            decoder
+        };
+        Ok(decoder)
+    }
+
+    pub struct DurationReader {
+        decoder: Decoder,
+        scratch: PathBuf,
+        filename: Vec<u8>,
+    }
+
+    impl DurationReader {
+        pub fn new(samples_dir: &Path) -> io::Result<Self> {
+            let decoder = open(samples_dir)?;
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            // PMDWin's timing API takes a filename. One temporary score serves
+            // the whole scan and is deleted when the scan completes or is canceled.
+            loop {
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                let scratch = env::temp_dir().join(format!("thbgm-{}-{id}.m", std::process::id()));
+                let filename = ansi_path(&scratch)?;
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&scratch)
+                {
+                    Ok(_) => {
+                        return Ok(Self {
+                            decoder,
+                            scratch,
+                            filename,
+                        })
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        pub fn timing(&mut self, score: &Score) -> Option<Timing> {
+            if let Some(timing) = score.preview.get() {
+                return Some(*timing);
+            }
+            fs::write(&self.scratch, &score.data).ok()?;
+            let mut length = 0;
+            let mut loop_length = 0;
+            let measured = unsafe {
+                (self.decoder.vtable().getlength)(
+                    self.decoder.driver,
+                    self.filename.as_mut_ptr().cast(),
+                    &mut length,
+                    &mut loop_length,
+                )
+            };
+            if !measured || length <= 0 {
+                return None;
+            }
+            let to_frames = |milliseconds| u64::from(RATE) * milliseconds as u64 / 1000;
+            let timing = Timing {
+                frames: to_frames(length),
+                loop_frame: (0 < loop_length && loop_length <= length)
+                    .then(|| to_frames(length - loop_length)),
+            };
+            let _ = score.preview.set(timing);
+            Some(timing)
+        }
+    }
+
+    impl Drop for DurationReader {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.scratch);
+        }
+    }
+
+    pub fn start(score: &Score, samples_dir: &Path) -> io::Result<Arc<Rendered>> {
+        let rendered = Arc::new(Rendered {
+            preview: Arc::clone(&score.preview),
+            ..Rendered::default()
+        });
+        let render_score = Arc::clone(&score.data);
+        let target = Arc::downgrade(&rendered);
+        let directory = samples_dir.to_owned();
+        let (ready, started) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("pmd-render".into())
+            .spawn(move || {
+                match open(&directory).and_then(|decoder| {
+                    decoder.load(&render_score)?;
+                    Ok(decoder)
+                }) {
+                    Ok(decoder) => render(&decoder, target, ready),
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                    }
+                }
+            })?;
+        // Wait for the decoder and the first small PCM buffer. The rest of
+        // the score is rendered independently of the playback control thread.
+        started
+            .recv()
+            .map_err(|_| io::Error::other("PMDWin renderer stopped"))??;
+        if score.preview.get().is_none() {
+            // Search results and saved playlists can start before the game
+            // list has measured this score.
+            let score = score.clone();
+            let directory = samples_dir.to_owned();
+            let _ = std::thread::Builder::new()
+                .name("pmd-timing".into())
+                .spawn(move || {
+                    if let Ok(mut reader) = DurationReader::new(&directory) {
+                        reader.timing(&score);
+                    }
+                });
+        }
+        Ok(rendered)
+    }
+
+    fn render(decoder: &Decoder, target: Weak<Rendered>, ready: mpsc::SyncSender<io::Result<()>>) {
+        const BLOCK: usize = 64;
+        const MAX_FRAMES: usize = RATE as usize * 60 * 15;
+        let mut ready = Some(ready);
+        let mut block = [0; BLOCK * 2];
+        let mut chunk = Vec::with_capacity(CHUNK_FRAMES * 2);
+        let mut first_loop = None;
+        for frame in (0..MAX_FRAMES).step_by(BLOCK) {
+            if target.strong_count() == 0 {
+                return;
+            }
+            let count = decoder.pcm(&mut block);
+            let timing = if count < 0 || frame + BLOCK >= MAX_FRAMES {
+                if first_loop.is_none() {
+                    chunk.extend_from_slice(&block);
+                }
+                Some(Timing {
+                    frames: first_loop.unwrap_or(frame + BLOCK) as u64,
+                    loop_frame: None,
+                })
+            } else if let Some(end) = first_loop.filter(|_| count >= 2) {
+                Some(Timing {
+                    frames: end as u64,
+                    loop_frame: Some(end.saturating_sub(frame - end) as u64),
+                })
+            } else {
+                if count == 1 && first_loop.is_none() {
+                    first_loop = Some(frame);
+                }
+                if first_loop.is_none() {
+                    chunk.extend_from_slice(&block);
+                }
+                None
+            };
+            if chunk.len() == CHUNK_FRAMES * 2 || timing.is_some() || first_loop == Some(frame) {
+                let Some(target) = target.upgrade() else {
+                    return;
+                };
+                if !chunk.is_empty() {
+                    let completed =
+                        std::mem::replace(&mut chunk, Vec::with_capacity(CHUNK_FRAMES * 2));
+                    let frames = completed.len() / 2;
+                    target.chunks.lock().unwrap().push(completed.into());
+                    target
+                        .buffered_frames
+                        .fetch_add(frames as u64, Ordering::Release);
+                }
+                if let Some(timing) = timing {
+                    let _ = target.timing.set(timing);
+                }
+                if let Some(sender) = ready.take() {
+                    let _ = sender.send(Ok(()));
+                }
+                if timing.is_some() {
+                    return;
+                }
+            }
+        }
+    }
+}

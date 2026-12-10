@@ -31,6 +31,7 @@ struct TouhouPlayerApp {
     index_path: String,
     playlist: Arc<[PlaylistEntry]>,
     track_durations: Vec<String>,
+    duration_updates: Option<mpsc::Receiver<Result<(usize, Option<f64>), String>>>,
     current_index: usize,
     playback_mode: PlaybackMode,
     reveal_selection: bool,
@@ -69,7 +70,9 @@ impl TouhouPlayerApp {
     fn load(&mut self) -> Result<(), Box<dyn Error>> {
         let input = self.input_path.trim();
         if input.is_empty() {
-            return Err("Choose a game folder, BGM archive, or audio file.".into());
+            return Err(
+                "Choose a game folder, BGM archive, PC-98 disk image, or audio file.".into(),
+            );
         }
         let path = std::path::absolute(input)?;
         path.metadata().map_err(|error| {
@@ -94,7 +97,10 @@ impl TouhouPlayerApp {
         } else if path.is_file() && PlaylistEntry::is_audio_file(&path) {
             vec![PlaylistEntry::file(path.clone())]
         } else {
-            return Err("No supported BGM archive or audio file found at this path.".into());
+            return Err(
+                "No supported BGM archive, PC-98 disk image, or audio file found at this path."
+                    .into(),
+            );
         };
         if playlist.is_empty() {
             return Err("The track index contains no playable tracks.".into());
@@ -102,7 +108,13 @@ impl TouhouPlayerApp {
 
         let loaded_game = archive
             .as_deref()
-            .and_then(Path::parent)
+            .and_then(|path| {
+                if crate::pc98::is_image(path) {
+                    Some(path)
+                } else {
+                    path.parent()
+                }
+            })
             .or_else(|| path.is_dir().then_some(path.as_path()))
             .and_then(|folder| std::path::absolute(folder).ok());
         let selection = GameSelection {
@@ -138,6 +150,67 @@ impl TouhouPlayerApp {
         } else {
             String::new()
         };
+        self.duration_updates = None;
+        #[cfg(windows)]
+        if let Some(PlaylistEntry::Pc98 { path, .. }) = self.playlist.first() {
+            let source = path.clone();
+            let entries = Arc::clone(&self.playlist);
+            let (sender, receiver) = mpsc::channel();
+            match std::thread::Builder::new()
+                .name("pmd-durations".to_owned())
+                .spawn(move || {
+                    let samples = std::path::absolute(source).and_then(|path| {
+                        let folder = path
+                            .parent()
+                            .ok_or_else(|| std::io::Error::other("Missing disk image folder"))?;
+                        crate::pmd::DurationReader::new(folder)
+                    });
+                    let mut reader = match samples {
+                        Ok(reader) => reader,
+                        Err(error) => {
+                            let _ = sender.send(Err(error.to_string()));
+                            return;
+                        }
+                    };
+                    for (index, entry) in entries.iter().enumerate() {
+                        if let PlaylistEntry::Pc98 { score, .. } = entry {
+                            if sender
+                                .send(Ok((
+                                    index,
+                                    reader.timing(score).map(|timing| timing.seconds()),
+                                )))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }) {
+                Ok(_) => self.duration_updates = Some(receiver),
+                Err(error) => self.status = format!("Could not read PC-98 durations: {error}"),
+            }
+        }
+    }
+
+    fn update_track_durations(&mut self, ctx: &egui::Context) {
+        let Some(updates) = &self.duration_updates else {
+            return;
+        };
+        loop {
+            match updates.try_recv() {
+                Ok(Ok((index, Some(seconds)))) => self.track_durations[index] = track_time(seconds),
+                Ok(Ok((_, None))) => {}
+                Ok(Err(error)) => self.status = format!("Could not read PC-98 durations: {error}"),
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.duration_updates = None;
+                    return;
+                }
+            }
+        }
     }
 
     fn load_input(&mut self) {
@@ -346,6 +419,7 @@ impl TouhouPlayerApp {
                 self.loaded_input = Some(selection);
                 self.playlist = Arc::default();
                 self.track_durations.clear();
+                self.duration_updates = None;
                 self.current_index = 0;
                 self.status = error.to_string();
                 false
@@ -399,7 +473,7 @@ impl TouhouPlayerApp {
         });
         let new_game =
             collections::relocated_game(old_game, &self.games).filter(|new| *new != old_game)?;
-        let path = new_game.join(selection.path.strip_prefix(old_game).ok()?);
+        let path = collections::relocated_path(&selection.path, old_game, new_game)?;
         let index_path = selection.index_path.as_ref().map(|index| {
             index
                 .strip_prefix(old_game)
@@ -420,6 +494,10 @@ impl TouhouPlayerApp {
             .and_then(|timeline| timeline.duration())
             .filter(|&duration| duration > 0.0);
         let loop_start = timeline.and_then(|timeline| timeline.loop_start());
+        let seek_limit = timeline
+            .and_then(|timeline| timeline.seek_limit())
+            .unwrap_or(0.0);
+        let buffering = duration.is_some_and(|duration| seek_limit < duration);
         if duration.is_none() {
             self.seek_preview = None;
         }
@@ -430,10 +508,14 @@ impl TouhouPlayerApp {
                 let slider =
                     egui::Slider::new(&mut time, 0.0..=duration.unwrap_or(elapsed.max(1.0)))
                         .show_value(false);
-                ui.add_enabled(can_seek && duration.is_some(), slider)
+                ui.add_enabled(can_seek && duration.is_some() && seek_limit > 0.0, slider)
             })
             .inner
-            .on_hover_text("Seek through the track");
+            .on_hover_text(if buffering {
+                "Seek within the buffered audio"
+            } else {
+                "Seek through the track"
+            });
         if let (Some(start), Some(duration)) = (loop_start, duration) {
             let rect = response
                 .rect
@@ -447,18 +529,35 @@ impl TouhouPlayerApp {
                 egui::Stroke::new(2.0_f32, ui.visuals().selection.stroke.color),
             );
         }
+        if let Some(duration) = duration.filter(|_| buffering) {
+            let rect = response
+                .rect
+                .shrink2(egui::vec2(response.rect.height() * 0.4, 0.0));
+            let x = egui::lerp(rect.x_range(), (seek_limit / duration) as f32);
+            ui.painter().line_segment(
+                [
+                    egui::pos2(rect.left(), rect.bottom() - 2.0),
+                    egui::pos2(x, rect.bottom() - 2.0),
+                ],
+                egui::Stroke::new(1.0_f32, ui.visuals().weak_text_color()),
+            );
+        }
         let mut seek_to = None;
         if response.dragged() {
+            time = time.min(seek_limit);
             self.seek_preview = Some(time);
         } else if response.changed() || response.drag_stopped() {
-            seek_to = Some(time);
+            seek_to = Some(time.min(seek_limit));
         }
         ui.horizontal(|ui| {
             let total = duration.map_or_else(|| "--:--".to_owned(), track_time);
             ui.label(format!("{} / {total}", track_time(time)));
             if let Some(start) = loop_start.filter(|_| can_seek) {
                 if ui
-                    .link(format!("Loop starts at {}", track_time(start)))
+                    .add_enabled(
+                        start <= seek_limit,
+                        egui::Link::new(format!("Loop starts at {}", track_time(start))),
+                    )
                     .on_hover_text("Jump to loop start")
                     .clicked()
                 {
@@ -884,6 +983,7 @@ impl TouhouPlayerApp {
     }
 
     fn track_list(&mut self, ui: &mut egui::Ui) {
+        self.update_track_durations(ui.ctx());
         if self.playlist.is_empty() {
             return;
         }
@@ -1173,7 +1273,7 @@ impl eframe::App for TouhouPlayerApp {
                 ui.label("Path");
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut self.input_path)
-                        .hint_text("Drop a game executable, folder, or BGM archive")
+                        .hint_text("Drop a game folder, executable, BGM archive, or HDI image")
                         .desired_width(390.0),
                 );
                 if ui.button("Load").clicked()
@@ -1286,7 +1386,14 @@ impl eframe::App for TouhouPlayerApp {
             ui.separator();
             self.search_panel(ui);
         });
-        if self.playback.active && !self.playback.paused {
+        if self.playback.active
+            && (!self.playback.paused
+                || self
+                    .playback
+                    .timeline
+                    .as_ref()
+                    .is_some_and(|timeline| timeline.is_measuring()))
+        {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
@@ -1512,6 +1619,49 @@ fn add_japanese_font(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the PC-98 collection and PMDWin"]
+    fn shows_pc98_track_durations_without_starting_playback() {
+        let root = PathBuf::from(std::env::var_os("THBGM_TEST_PC98").unwrap()).join("GAMES");
+        let ctx = egui::Context::default();
+        let mut app = TouhouPlayerApp::default();
+        let mut tested_images = 0;
+        for image in std::fs::read_dir(root).unwrap().filter_map(Result::ok) {
+            let path = image.path();
+            if !crate::pc98::is_image(&path)
+                || !matches!(crate::pc98::game_number(&path), Some(2..=5))
+            {
+                continue;
+            }
+            let start = std::time::Instant::now();
+            app.input_path = path.to_string_lossy().into_owned();
+            app.load().unwrap();
+            while app.duration_updates.is_some() && start.elapsed() < Duration::from_secs(15) {
+                app.update_track_durations(&ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(app.status, "", "{}", path.display());
+            let unknown: Vec<_> = app
+                .playlist
+                .iter()
+                .zip(&app.track_durations)
+                .filter(|(_, duration)| *duration == "--:--")
+                .map(|(entry, _)| entry.name())
+                .collect();
+            assert!(unknown.is_empty(), "{}: {unknown:?}", path.display());
+            assert!(!app.playback.active);
+            tested_images += 1;
+            println!(
+                "{}: {} durations in {:?}",
+                path.display(),
+                app.track_durations.len(),
+                start.elapsed()
+            );
+        }
+        assert_eq!(tested_images, 8);
+    }
 
     #[test]
     fn playlist_keeps_durations_aligned_when_track_titles_are_truncated() {

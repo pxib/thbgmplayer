@@ -4,8 +4,10 @@ mod game_data;
 mod gui;
 #[cfg(windows)]
 mod media_controls;
+mod pc98;
 mod playback;
 mod player;
+mod pmd;
 mod search;
 
 use clap::{Parser, Subcommand};
@@ -25,13 +27,13 @@ struct Cli {
 enum Commands {
     /// Open the desktop player (default)
     Gui {
-        /// Open a game folder, game executable, or BGM archive
+        /// Open a game folder, game executable, BGM archive, or PC-98 disk image
         path: Option<PathBuf>,
         /// Scan and remember this Touhou collection folder
         #[arg(long)]
         library: Option<PathBuf>,
     },
-    /// List the tracks in an archive or audio files in a directory
+    /// List tracks in an archive, PC-98 disk image, or audio folder
     List {
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -39,20 +41,20 @@ enum Commands {
         #[arg(long)]
         fmt: Option<PathBuf>,
     },
-    /// Play one audio file or one track from an archive
+    /// Play an audio file or one track from an archive or PC-98 disk image
     Play {
         file: PathBuf,
-        /// Track number within an archive, starting at 1
+        /// Track number within an archive or disk image, starting at 1
         #[arg(long)]
         track: Option<usize>,
         /// Override the .fmt file next to the archive
         #[arg(long)]
         fmt: Option<PathBuf>,
-        /// Play the archive track once instead of looping
+        /// Play the selected track once
         #[arg(long)]
         once: bool,
     },
-    /// Play all audio files in a directory sequentially
+    /// Play all tracks in an audio folder or PC-98 disk image sequentially
     PlayAll {
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -108,20 +110,30 @@ fn run(command: Commands) -> Result<(), Box<dyn Error>> {
                     })?
             } else {
                 if track.is_some() {
-                    return Err(input_error("--track requires a BGM archive").into());
+                    return Err(
+                        input_error("--track requires a BGM archive or PC-98 disk image").into(),
+                    );
                 }
                 PlaylistEntry::file(file)
             };
             let mut player = Player::new()?;
             player.play(
                 &entry,
-                !once && matches!(entry, PlaylistEntry::Archive { .. }),
+                !once
+                    && matches!(
+                        entry,
+                        PlaylistEntry::Archive { .. } | PlaylistEntry::Pc98 { .. }
+                    ),
             )?;
             println!("Playing {}. Press Ctrl+C to stop.", entry.name());
             player.wait();
         }
         Commands::PlayAll { path } => {
-            let entries = directory_playlist(&path);
+            let entries = if pc98::is_image(&path) {
+                archive_playlist(&path, None)?
+            } else {
+                directory_playlist(&path)
+            };
             if entries.is_empty() {
                 println!("No audio files found in {}", path.display());
                 return Ok(());

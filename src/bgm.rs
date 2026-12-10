@@ -147,6 +147,9 @@ fn is_bgm_filename(path: &Path) -> bool {
 }
 
 pub fn find_bgm_archive(path: &Path) -> io::Result<Option<PathBuf>> {
+    if crate::pc98::is_image(path) && path.is_file() {
+        return Ok(Some(path.to_owned()));
+    }
     if is_archive_path(path) {
         if is_bgm_filename(path) {
             return Ok(Some(path.to_owned()));
@@ -207,6 +210,12 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
     let mut directories = walkdir::WalkDir::new(root).into_iter();
     while let Some(entry) = directories.next() {
         let Ok(entry) = entry else { continue };
+        if entry.file_type().is_file() && crate::pc98::is_image(entry.path()) {
+            if let Some(game @ 2..=5) = crate::pc98::game_number(entry.path()) {
+                games.push(([game, 0], entry.into_path()));
+            }
+            continue;
+        }
         if !entry.file_type().is_dir() {
             continue;
         }

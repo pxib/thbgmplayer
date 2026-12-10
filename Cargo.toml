@@ -17,7 +17,7 @@ hound = "3.5"
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
-windows = { version = "0.54", features = ["Foundation", "Media", "Win32_Foundation", "Win32_System_Com", "Win32_System_WinRT", "Win32_UI_Shell"] }
+windows = { version = "0.54", features = ["Foundation", "Media", "Win32_Foundation", "Win32_Globalization", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_WinRT", "Win32_UI_Shell"] }
 
 [build-dependencies]
 pkg-config = "0.3"
