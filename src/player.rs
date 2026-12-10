@@ -598,14 +598,11 @@ impl<S: Iterator<Item = i16>> Iterator for TrackSource<S> {
     type Item = i16;
 
     fn next(&mut self) -> Option<i16> {
-        let mut gain = 1.0;
+        let mut fade = None;
         if let Some((total, offset)) = self.timeline.schedule() {
             let frame = offset.saturating_add(self.count / u64::from(self.timeline.channels));
             let remaining = total.checked_sub(frame)?.checked_sub(1)?;
-            let fade = self.fade_frames.min(total);
-            if fade != 0 && remaining < fade {
-                gain = remaining as f64 / fade.saturating_sub(1).max(1) as f64;
-            }
+            fade = Some((remaining, self.fade_frames.min(total)));
         }
         let sample = self.source.next()?;
         if self.timeline.pmd.is_some() {
@@ -617,11 +614,9 @@ impl<S: Iterator<Item = i16>> Iterator for TrackSource<S> {
                 .samples_read
                 .store(self.count, Ordering::Relaxed);
         }
-        Some(if gain == 1.0 {
-            sample
-        } else {
-            (f64::from(sample) * gain).round() as i16
-        })
+        Some(fade.map_or(sample, |(remaining, length)| {
+            fade_sample(sample, remaining, length)
+        }))
     }
 }
 
@@ -646,7 +641,15 @@ impl<S: Source<Item = i16>> Source for TrackSource<S> {
     }
 }
 
-fn frame_at(seconds: f64, rate: u32) -> u64 {
+pub(crate) fn fade_sample(sample: i16, remaining: u64, length: u64) -> i16 {
+    if remaining >= length {
+        return sample;
+    }
+    let gain = remaining as f64 / length.saturating_sub(1).max(1) as f64;
+    (f64::from(sample) * gain).round() as i16
+}
+
+pub(crate) fn frame_at(seconds: f64, rate: u32) -> u64 {
     (seconds * f64::from(rate)).round() as u64
 }
 

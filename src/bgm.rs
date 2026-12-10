@@ -334,6 +334,53 @@ pub fn classic_music_room(folder: &Path) -> HashMap<String, MusicRoomTrack> {
     HashMap::new()
 }
 
+pub fn classic_loop(path: &Path) -> io::Result<Option<(u64, u64)>> {
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return Ok(None);
+    };
+    if !stem.to_ascii_lowercase().starts_with("th06_")
+        || !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+    {
+        return Ok(None);
+    }
+    let parse = |data: &[u8]| {
+        let read = |offset| u64::from(LittleEndian::read_u32(&data[offset..]));
+        if data.len() == 8 && read(0) < read(4) {
+            Ok(Some((read(0), read(4))))
+        } else {
+            Err(invalid("Invalid Touhou 6 .pos loop points"))
+        }
+    };
+    let sidecar = path.with_extension("pos");
+    match File::open(&sidecar) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            file.take(9).read_to_end(&mut bytes)?;
+            return parse(&bytes);
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let name = format!("{}.pos", stem.to_ascii_lowercase());
+    for folder in std::iter::once(folder).chain(folder.parent().filter(|_| {
+        folder
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("bgm"))
+    })) {
+        for archive in dat_files(folder).unwrap_or_default() {
+            if let Ok(mut data) = GameData::open(&archive) {
+                if let Some(member) = data.music_member(&name)?.first() {
+                    return parse(member);
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn music_room_tracks(bytes: &[u8]) -> HashMap<String, MusicRoomTrack> {
     let text = if let Ok(utf8) = std::str::from_utf8(bytes) {
         std::borrow::Cow::Borrowed(utf8.trim_start_matches('\u{feff}'))

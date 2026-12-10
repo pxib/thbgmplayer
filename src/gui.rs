@@ -1,6 +1,7 @@
 use crate::arrangements::Catalog;
 use crate::bgm;
 use crate::collections::{self, Collections, CustomPlaylist, SavedTrack};
+use crate::export_dialog::ExportDialog;
 use crate::playback::{
     Command, FadeOut, LoopCount, PlaybackMode, PlaybackSettings, PlaybackSnapshot, Transport,
 };
@@ -33,6 +34,7 @@ struct TouhouPlayerApp {
     arrangement_track: Option<PlaylistEntry>,
     arrangements: Catalog,
     arrangement_warning: Option<String>,
+    export_dialog: ExportDialog,
     loaded_game: Option<PathBuf>,
     loaded_input: Option<GameSelection>,
     input_path: String,
@@ -59,6 +61,7 @@ enum TrackAction {
     AddTo(usize),
     Commentary,
     FanArrangements,
+    Export,
 }
 
 #[derive(Default)]
@@ -987,6 +990,16 @@ impl TouhouPlayerApp {
             ui.close_menu();
             return Some(TrackAction::Commentary);
         }
+        if ui
+            .add_enabled(
+                !self.export_dialog.busy(),
+                egui::Button::new("Export track…"),
+            )
+            .clicked()
+        {
+            ui.close_menu();
+            return Some(TrackAction::Export);
+        }
         None
     }
 
@@ -1023,6 +1036,10 @@ impl TouhouPlayerApp {
             }
             TrackAction::FanArrangements => {
                 self.arrangement_track = Some(entry.clone());
+                return;
+            }
+            TrackAction::Export => {
+                self.export_dialog.open(Arc::from([entry.clone()]));
                 return;
             }
         }
@@ -1077,6 +1094,15 @@ impl TouhouPlayerApp {
             if self.loaded_input.is_some() && ui.button("Back to game").clicked() {
                 self.collection_view = None;
             }
+            if ui
+                .add_enabled(
+                    !self.collection_queue.is_empty() && !self.export_dialog.busy(),
+                    egui::Button::new("Export available tracks…"),
+                )
+                .clicked()
+            {
+                self.export_dialog.open(Arc::clone(&self.collection_queue));
+            }
         });
         if tracks.is_empty() {
             ui.label("Right-click a track in a game or search result to add it here.");
@@ -1116,10 +1142,7 @@ impl TouhouPlayerApp {
                         if response.clicked() {
                             clicked = Some(queue_index);
                         }
-                        if let Some(entry) = entry.as_ref().filter(|entry| {
-                            entry.commentary().is_some()
-                                || self.arrangements.for_track(entry).len() > 0
-                        }) {
+                        if let Some(entry) = entry {
                             response.context_menu(|ui| {
                                 if let Some(action) = self.track_details_menu(ui, entry) {
                                     details = Some((row, action));
@@ -1192,6 +1215,15 @@ impl TouhouPlayerApp {
         self.update_track_durations(ui.ctx());
         if self.playlist.is_empty() {
             return;
+        }
+        if ui
+            .add_enabled(
+                !self.export_dialog.busy(),
+                egui::Button::new("Export all tracks…"),
+            )
+            .clicked()
+        {
+            self.export_dialog.open(Arc::clone(&self.playlist));
         }
 
         let mut clicked_track = None;
@@ -1637,6 +1669,7 @@ impl eframe::App for TouhouPlayerApp {
         });
         self.commentary_window(ctx);
         self.arrangement_window(ctx);
+        self.export_dialog.show(ctx, _frame);
         if self.playback.active
             && (!self.playback.paused
                 || self
@@ -1673,7 +1706,7 @@ fn hwnd(
 }
 
 #[cfg(windows)]
-fn pick_folder(frame: &eframe::Frame) -> windows::core::Result<Option<PathBuf>> {
+pub(crate) fn pick_folder(frame: &eframe::Frame) -> windows::core::Result<Option<PathBuf>> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     use windows::Win32::{
         Foundation::ERROR_CANCELLED,

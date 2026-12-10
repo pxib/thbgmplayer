@@ -60,6 +60,16 @@ The **Spirit World** checkbox appears while playing a paired track from Touhou 1
 
 On Windows, system media controls support play, pause, stop, previous, and next during a playback session, including when another window has focus. You can also control the player from the Windows media panel.
 
+## Audio export
+
+Right-click any available track and choose **Export track…**. To export a whole game or audio folder, use **Export all tracks…**. Favourites and custom playlists have an **Export available tracks…** button.
+
+Choose WAV or FLAC, an existing output folder, a positive loop count, and a fade-out duration. WAV and FLAC exports use 16-bit PCM at the source sample rate. FLAC export requires FFmpeg on `PATH`. MP3 export is planned.
+
+A loop count of 1 renders the intro and one loop pass. Additional passes start at the native loop point. Touhou 6 export reads loop points from a matching `.pos` file or the original game data archive when available. Tracks without loop points repeat from the beginning. The fade ends at the last frame, and zero seconds disables it.
+
+The export window shows batch progress and lets you cancel while the player remains usable. Completed tracks stay in the output folder. Files with matching names can be skipped or replaced after confirmation. Duplicate names within a batch receive numbered suffixes.
+
 ## Fan arrangements
 
 Arrangement titles, credits, and release information are available offline. Source links open in a browser. The command-line player prints matches when a track starts.

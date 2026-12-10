@@ -368,7 +368,19 @@ pub fn start(
 }
 
 #[cfg(windows)]
-pub use windows_backend::{start, DurationReader};
+pub use windows_backend::{start, stream, DurationReader};
+
+#[cfg(not(windows))]
+pub fn stream(
+    _score: &crate::pc98::Score,
+    _samples_dir: &std::path::Path,
+    _write: impl FnMut(&[i16]) -> std::io::Result<()>,
+) -> std::io::Result<Timing> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "PMD export requires PMDWin on Windows",
+    ))
+}
 
 #[cfg(windows)]
 mod windows_backend {
@@ -670,42 +682,16 @@ mod windows_backend {
     }
 
     fn render(decoder: &Decoder, target: Weak<Rendered>, ready: mpsc::SyncSender<io::Result<()>>) {
-        const BLOCK: usize = 64;
-        const MAX_FRAMES: usize = RATE as usize * 60 * 15;
         let mut ready = Some(ready);
-        let mut block = [0; BLOCK * 2];
         let mut chunk = Vec::with_capacity(CHUNK_FRAMES * 2);
-        let mut first_loop = None;
-        for frame in (0..MAX_FRAMES).step_by(BLOCK) {
+        let result = render_pcm::<64>(decoder, |block, boundary, timing| {
             if target.strong_count() == 0 {
-                return;
+                return Err(io::ErrorKind::Interrupted.into());
             }
-            let count = decoder.pcm(&mut block);
-            let timing = if count < 0 || frame + BLOCK >= MAX_FRAMES {
-                if first_loop.is_none() {
-                    chunk.extend_from_slice(&block);
-                }
-                Some(Timing {
-                    frames: first_loop.unwrap_or(frame + BLOCK) as u64,
-                    loop_frame: None,
-                })
-            } else if let Some(end) = first_loop.filter(|_| count >= 2) {
-                Some(Timing {
-                    frames: end as u64,
-                    loop_frame: Some(end.saturating_sub(frame - end) as u64),
-                })
-            } else {
-                if count == 1 && first_loop.is_none() {
-                    first_loop = Some(frame);
-                }
-                if first_loop.is_none() {
-                    chunk.extend_from_slice(&block);
-                }
-                None
-            };
-            if chunk.len() == CHUNK_FRAMES * 2 || timing.is_some() || first_loop == Some(frame) {
+            chunk.extend_from_slice(block);
+            if chunk.len() == CHUNK_FRAMES * 2 || boundary || timing.is_some() {
                 let Some(target) = target.upgrade() else {
-                    return;
+                    return Err(io::ErrorKind::Interrupted.into());
                 };
                 if !chunk.is_empty() {
                     let completed =
@@ -722,10 +708,63 @@ mod windows_backend {
                 if let Some(sender) = ready.take() {
                     let _ = sender.send(Ok(()));
                 }
-                if timing.is_some() {
-                    return;
+            }
+            Ok(())
+        });
+        if let Some(sender) = ready {
+            let _ = sender.send(result.map(|_| ()));
+        }
+    }
+
+    pub fn stream(
+        score: &Score,
+        samples_dir: &Path,
+        mut write: impl FnMut(&[i16]) -> io::Result<()>,
+    ) -> io::Result<Timing> {
+        let decoder = open(samples_dir)?;
+        decoder.load(&score.data)?;
+        // A single frame per call detects exactly where PMDWin crosses a
+        // loop boundary. Playback uses larger blocks to fill its buffers.
+        render_pcm::<1>(&decoder, |block, _, _| write(block))
+    }
+
+    fn render_pcm<const BLOCK: usize>(
+        decoder: &Decoder,
+        mut write: impl FnMut(&[i16], bool, Option<Timing>) -> io::Result<()>,
+    ) -> io::Result<Timing> {
+        const MAX_FRAMES: usize = RATE as usize * 60 * 15;
+        let mut block = vec![0; BLOCK * 2];
+        let mut first_loop = None;
+        for frame in (0..MAX_FRAMES).step_by(BLOCK) {
+            let count = decoder.pcm(&mut block);
+            let timing = if count < 0 || frame + BLOCK >= MAX_FRAMES {
+                Some(Timing {
+                    frames: first_loop.unwrap_or(frame + BLOCK) as u64,
+                    loop_frame: None,
+                })
+            } else if let Some(end) = first_loop.filter(|_| count >= 2) {
+                Some(Timing {
+                    frames: end as u64,
+                    loop_frame: Some(end.saturating_sub(frame - end) as u64),
+                })
+            } else {
+                if count == 1 && first_loop.is_none() {
+                    first_loop = Some(frame);
                 }
+                None
+            };
+            let samples = if first_loop.is_none() {
+                &block[..]
+            } else {
+                &[]
+            };
+            write(samples, first_loop == Some(frame), timing)?;
+            if let Some(timing) = timing {
+                return Ok(timing);
             }
         }
+        Err(io::Error::other(
+            "PMDWin did not finish rendering the score",
+        ))
     }
 }
