@@ -1,199 +1,1823 @@
-use crate::player::Player;
+use crate::bgm;
+use crate::collections::{self, Collections, CustomPlaylist, SavedTrack};
+use crate::playback::{Command, PlaybackMode, PlaybackSnapshot, Transport};
+use crate::player::{archive_playlist, directory_playlist, PlaylistEntry};
+use crate::search::TrackIndex;
 use eframe::egui;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
-pub struct TouhouPlayerApp {
-    player: Arc<Mutex<Player>>,
-    directory_path: String,
-    status_message: String,
+#[derive(Default)]
+struct TouhouPlayerApp {
+    transport: Option<Transport>,
+    playback: PlaybackSnapshot,
+    volume_percent: u8,
+    library_input: String,
+    library_status: String,
+    games: Vec<PathBuf>,
+    search_query: String,
+    search_index: SearchIndex,
+    collections: Collections,
+    collection_view: Option<CollectionView>,
+    collection_entries: Vec<Option<PlaylistEntry>>,
+    collection_queue: Arc<[PlaylistEntry]>,
+    collection_name: Option<String>,
+    collection_error: Option<String>,
+    loaded_game: Option<PathBuf>,
+    loaded_input: Option<GameSelection>,
+    input_path: String,
+    index_path: String,
+    playlist: Arc<[PlaylistEntry]>,
+    track_durations: Vec<String>,
+    current_index: usize,
+    playback_mode: PlaybackMode,
+    reveal_selection: bool,
+    seek_preview: Option<f64>,
+    status: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CollectionView {
+    Favourites,
+    Playlist(usize),
+}
+
+enum TrackAction {
+    Favourite,
+    AddTo(usize),
+}
+
+#[derive(Default)]
+enum SearchIndex {
+    #[default]
+    Idle,
+    Loading(mpsc::Receiver<TrackIndex>),
+    Ready(TrackIndex),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GameSelection {
+    path: PathBuf,
+    index_path: Option<PathBuf>,
+    track: usize,
 }
 
 impl TouhouPlayerApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
-        let player = match Player::new() {
-            Ok(p) => Arc::new(Mutex::new(p)),
-            Err(e) => {
-                eprintln!("Failed to initialize player: {}", e);
-                std::process::exit(1);
+    fn load(&mut self) -> Result<(), Box<dyn Error>> {
+        let input = self.input_path.trim();
+        if input.is_empty() {
+            return Err("Choose a game folder, BGM archive, or audio file.".into());
+        }
+        let path = std::path::absolute(input)?;
+        path.metadata().map_err(|error| {
+            format!(
+                "Could not open {}: {error}. Check the path or refresh the library.",
+                path.display()
+            )
+        })?;
+        let index = self.index_path.trim();
+        let index_path = (!index.is_empty())
+            .then(|| std::path::absolute(index))
+            .transpose()?;
+        let archive = bgm::find_bgm_archive(&path)?;
+        let playlist = if let Some(archive) = &archive {
+            archive_playlist(archive, index_path.as_deref())?
+        } else if path.is_dir() {
+            let entries = directory_playlist(&path);
+            if entries.is_empty() {
+                return Err("No supported BGM archive or audio files found in this folder.".into());
+            }
+            entries
+        } else if path.is_file() && PlaylistEntry::is_audio_file(&path) {
+            vec![PlaylistEntry::file(path.clone())]
+        } else {
+            return Err("No supported BGM archive or audio file found at this path.".into());
+        };
+        if playlist.is_empty() {
+            return Err("The track index contains no playable tracks.".into());
+        }
+
+        let loaded_game = archive
+            .as_deref()
+            .and_then(Path::parent)
+            .or_else(|| path.is_dir().then_some(path.as_path()))
+            .and_then(|folder| std::path::absolute(folder).ok());
+        let selection = GameSelection {
+            path,
+            index_path,
+            track: 0,
+        };
+        self.set_playlist(selection, loaded_game, playlist.into());
+        Ok(())
+    }
+
+    fn set_playlist(
+        &mut self,
+        selection: GameSelection,
+        loaded_game: Option<PathBuf>,
+        playlist: Arc<[PlaylistEntry]>,
+    ) {
+        self.loaded_game = loaded_game;
+        self.current_index = selection.track;
+        self.reveal_selection = true;
+        self.loaded_input = Some(selection);
+        self.track_durations = playlist
+            .iter()
+            .map(|entry| {
+                entry
+                    .duration()
+                    .map_or_else(|| "--:--".to_owned(), track_time)
+            })
+            .collect();
+        self.playlist = playlist;
+        self.status = if self.playlist.is_empty() {
+            "No audio files found.".to_owned()
+        } else {
+            String::new()
+        };
+    }
+
+    fn load_input(&mut self) {
+        match self.load() {
+            Ok(()) => {
+                self.collection_view = None;
+                self.search_query.clear();
+                self.save_settings();
+            }
+            Err(error) => self.status = error.to_string(),
+        }
+    }
+
+    fn send_playback(&mut self, command: Command) -> Result<(), String> {
+        if self.transport.is_none() {
+            self.transport = Some(
+                Transport::new(
+                    egui::Context::default(),
+                    self.volume_percent,
+                    self.playback_mode,
+                    #[cfg(windows)]
+                    None,
+                )
+                .map_err(|error| error.to_string())?,
+            );
+        }
+        let result = self.transport.as_ref().unwrap().send(command);
+        self.sync_playback();
+        result
+    }
+
+    fn sync_playback(&mut self) {
+        let Some(state) = self.transport.as_ref().map(Transport::snapshot) else {
+            return;
+        };
+        if state.revision == self.playback.revision {
+            return;
+        }
+        if let Some(playing) = &state.playing {
+            let changed = self.playback.playing.as_ref().is_none_or(|previous| {
+                previous.index != playing.index || !Arc::ptr_eq(&previous.entries, &playing.entries)
+            });
+            if changed {
+                self.seek_preview = None;
+                let entry = &playing.entries[playing.index];
+                if let Some(selected) = self.playlist.iter().position(|candidate| {
+                    candidate.path() == entry.path() && candidate.filename() == entry.filename()
+                }) {
+                    self.select_track(selected);
+                    self.save_settings();
+                }
+            }
+        }
+        if let Some(notice) = &state.notice {
+            self.status.clone_from(notice);
+        }
+        self.playback = state;
+    }
+
+    fn play_track(&mut self, entries: Arc<[PlaylistEntry]>, index: usize) {
+        self.seek_preview = None;
+        self.status.clear();
+        self.handle_playback(Command::Start(entries, index));
+    }
+
+    fn handle_playback(&mut self, command: Command) {
+        if let Err(error) = self.send_playback(command) {
+            self.status = error;
+        }
+    }
+
+    fn browsed_queue(&self) -> (&Arc<[PlaylistEntry]>, usize) {
+        if self.collection_view.is_some() {
+            (&self.collection_queue, 0)
+        } else {
+            (&self.playlist, self.current_index)
+        }
+    }
+
+    fn toggle_play(&mut self) {
+        if self.playback.active {
+            let command = if self.playback.paused {
+                Command::Resume
+            } else {
+                Command::Pause
+            };
+            self.handle_playback(command);
+        } else {
+            let (entries, index) = self.browsed_queue();
+            if !entries.is_empty() {
+                self.play_track(Arc::clone(entries), index);
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        if self.transport.is_some() {
+            self.handle_playback(Command::Stop);
+        }
+        self.seek_preview = None;
+    }
+
+    fn neighbor_available(&self, forward: bool) -> bool {
+        if let Some(queue) = &self.playback.playing {
+            return if forward { queue.next } else { queue.previous };
+        }
+        let (entries, index) = self.browsed_queue();
+        if forward {
+            index + 1 < entries.len()
+        } else {
+            index > 0
+        }
+    }
+
+    fn step(&mut self, forward: bool) {
+        if self.playback.playing.is_some() {
+            self.handle_playback(Command::Step(forward));
+        } else if self.neighbor_available(forward) {
+            let (entries, index) = self.browsed_queue();
+            let target = if forward { index + 1 } else { index - 1 };
+            self.play_track(Arc::clone(entries), target);
+        }
+    }
+
+    fn keyboard_shortcuts(&mut self, ctx: &egui::Context) {
+        let pressed = |modifiers, key| {
+            ctx.input_mut(|input| {
+                input.events.iter().any(|event| {
+                    matches!(event, egui::Event::Key {
+                    key: event_key, pressed: true, repeat: false, modifiers: event_modifiers, ..
+                } if *event_key == key && event_modifiers.matches_exact(modifiers))
+                }) && input.consume_key(modifiers, key)
+            })
+        };
+        if pressed(egui::Modifiers::NONE, egui::Key::F5) {
+            self.refresh_library();
+        }
+        let editing = ctx
+            .memory(|memory| memory.focused())
+            .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+        if editing {
+            return;
+        }
+        if pressed(egui::Modifiers::NONE, egui::Key::Space) {
+            self.toggle_play();
+        }
+        if pressed(egui::Modifiers::NONE, egui::Key::S) {
+            self.stop();
+        }
+        let command = egui::Modifiers::COMMAND;
+        if pressed(command, egui::Key::ArrowLeft) {
+            self.step(false);
+        }
+        if pressed(command, egui::Key::ArrowRight) {
+            self.step(true);
+        }
+    }
+
+    fn change_playback_mode(&mut self, mode: PlaybackMode) {
+        if mode == self.playback_mode {
+            return;
+        }
+        if let Err(error) = self.send_playback(Command::Mode(mode)) {
+            self.status = error;
+            return;
+        }
+        self.playback_mode = mode;
+        self.save_settings();
+    }
+
+    fn select_track(&mut self, index: usize) {
+        self.current_index = index;
+        if let Some(selection) = &mut self.loaded_input {
+            selection.track = index;
+        }
+        self.reveal_selection = true;
+    }
+
+    fn save_settings(&mut self) {
+        let settings = PlayerSettings {
+            volume: self.volume_percent,
+            selection: self.loaded_input.clone(),
+            playback_mode: self.playback_mode,
+        };
+        if let Err(error) = player_settings_path().and_then(|path| settings.save(&path)) {
+            self.status = format!("Could not save player settings: {error}");
+        }
+    }
+
+    fn restore_selection(&mut self, selection: GameSelection) -> bool {
+        self.input_path = selection.path.to_string_lossy().into_owned();
+        self.index_path = selection
+            .index_path
+            .as_deref()
+            .map(Path::to_string_lossy)
+            .unwrap_or_default()
+            .into_owned();
+        match self.load() {
+            Ok(()) => {
+                if selection.track < self.playlist.len() {
+                    self.select_track(selection.track);
+                }
+                true
+            }
+            Err(error) => {
+                self.loaded_input = Some(selection);
+                self.playlist = Arc::default();
+                self.track_durations.clear();
+                self.current_index = 0;
+                self.status = error.to_string();
+                false
+            }
+        }
+    }
+
+    fn refresh_library(&mut self) {
+        if !self.library_input.trim().is_empty() {
+            self.scan_library(true);
+        }
+        if let Some(selection) = self.loaded_input.clone() {
+            let previous = self.playlist.get(self.current_index).cloned();
+            let moved = !self.restore_selection(selection.clone())
+                && self.moved_selection(&selection).is_some_and(|moved| {
+                    if self.restore_selection(moved) {
+                        true
+                    } else {
+                        self.restore_selection(selection);
+                        false
+                    }
+                });
+            if let Some(previous) = previous {
+                if let Some(index) = self.playlist.iter().position(|entry| {
+                    entry.filename() == previous.filename()
+                        && (entry.path() == previous.path() || moved)
+                }) {
+                    self.select_track(index);
+                }
+            }
+            if !self.playlist.is_empty() {
+                self.save_settings();
+            }
+        }
+        self.resolve_collection();
+    }
+
+    fn moved_selection(&self, selection: &GameSelection) -> Option<GameSelection> {
+        let old_game = self.loaded_game.as_deref().unwrap_or_else(|| {
+            let path = &selection.path;
+            if bgm::is_archive_path(path)
+                || PlaylistEntry::is_audio_file(path)
+                || path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            {
+                path.parent().unwrap_or(path)
+            } else {
+                path
+            }
+        });
+        let new_game =
+            collections::relocated_game(old_game, &self.games).filter(|new| *new != old_game)?;
+        let path = new_game.join(selection.path.strip_prefix(old_game).ok()?);
+        let index_path = selection.index_path.as_ref().map(|index| {
+            index
+                .strip_prefix(old_game)
+                .map_or_else(|_| index.clone(), |relative| new_game.join(relative))
+        });
+        Some(GameSelection {
+            path,
+            index_path,
+            track: selection.track,
+        })
+    }
+
+    fn seek_bar(&mut self, ui: &mut egui::Ui) {
+        let can_seek = self.playback.active;
+        let timeline = self.playback.timeline.as_ref();
+        let elapsed = timeline.map_or(0.0, |timeline| timeline.position());
+        let duration = timeline
+            .and_then(|timeline| timeline.duration())
+            .filter(|&duration| duration > 0.0);
+        let loop_start = timeline.and_then(|timeline| timeline.loop_start());
+        if duration.is_none() {
+            self.seek_preview = None;
+        }
+        let mut time = self.seek_preview.unwrap_or(elapsed);
+        let response = ui
+            .scope(|ui| {
+                ui.spacing_mut().slider_width = ui.available_width();
+                let slider =
+                    egui::Slider::new(&mut time, 0.0..=duration.unwrap_or(elapsed.max(1.0)))
+                        .show_value(false);
+                ui.add_enabled(can_seek && duration.is_some(), slider)
+            })
+            .inner
+            .on_hover_text("Seek through the track");
+        if let (Some(start), Some(duration)) = (loop_start, duration) {
+            let rect = response
+                .rect
+                .shrink2(egui::vec2(response.rect.height() * 0.4, 0.0));
+            let x = egui::lerp(rect.x_range(), (start / duration) as f32);
+            ui.painter().line_segment(
+                [
+                    egui::pos2(x, rect.top() + 1.0),
+                    egui::pos2(x, rect.top() + 5.0),
+                ],
+                egui::Stroke::new(2.0_f32, ui.visuals().selection.stroke.color),
+            );
+        }
+        let mut seek_to = None;
+        if response.dragged() {
+            self.seek_preview = Some(time);
+        } else if response.changed() || response.drag_stopped() {
+            seek_to = Some(time);
+        }
+        ui.horizontal(|ui| {
+            let total = duration.map_or_else(|| "--:--".to_owned(), track_time);
+            ui.label(format!("{} / {total}", track_time(time)));
+            if let Some(start) = loop_start.filter(|_| can_seek) {
+                if ui
+                    .link(format!("Loop starts at {}", track_time(start)))
+                    .on_hover_text("Jump to loop start")
+                    .clicked()
+                {
+                    seek_to = Some(start);
+                }
+            }
+        });
+        if let Some(seconds) = seek_to {
+            self.seek_preview = None;
+            self.handle_playback(Command::Seek(seconds));
+        }
+    }
+
+    fn scan_library(&mut self, remember: bool) {
+        self.games.clear();
+        self.search_index = SearchIndex::Idle;
+        let input = self.library_input.trim();
+        if input.is_empty() {
+            self.library_status = "Choose the folder containing your Touhou games.".to_owned();
+            return;
+        }
+        match std::path::absolute(input)
+            .and_then(|folder| bgm::scan_library(&folder).map(|scan| (folder, scan)))
+        {
+            Ok((folder, scan)) => {
+                self.games = scan.games;
+                self.library_status = if scan.unavailable > 0 {
+                    format!(
+                        "Skipped {} unreadable or unsupported BGM archives.",
+                        scan.unavailable
+                    )
+                } else if self.games.is_empty() {
+                    "No Touhou BGM archives found.".to_owned()
+                } else {
+                    String::new()
+                };
+                if remember {
+                    if let Err(error) = library_settings_path()
+                        .and_then(|file| std::fs::write(file, folder.to_string_lossy().as_bytes()))
+                    {
+                        self.library_status = format!("Could not save the library folder: {error}");
+                    }
+                }
+            }
+            Err(error) => {
+                self.library_status = format!("Could not scan the library folder: {error}")
+            }
+        }
+    }
+
+    fn library_panel(&mut self, ctx: &egui::Context, _frame: &eframe::Frame) {
+        egui::SidePanel::left("game_library")
+            .default_width(260.0)
+            .min_width(210.0)
+            .show(ctx, |ui| {
+                ui.heading("Game Library");
+                ui.horizontal(|ui| {
+                    #[cfg(windows)]
+                    if ui.button("Choose Library Folder").clicked() {
+                        match pick_folder(_frame) {
+                            Ok(Some(path)) => {
+                                self.library_input = path.to_string_lossy().into_owned();
+                                self.refresh_library();
+                            }
+                            Ok(None) => {}
+                            Err(error) => self.library_status = error.to_string(),
+                        }
+                    }
+                    if ui
+                        .button("Refresh")
+                        .on_hover_text("Rescan the library and reload the open game (F5)")
+                        .clicked()
+                    {
+                        self.refresh_library();
+                    }
+                });
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.library_input)
+                        .hint_text("Touhou collection folder")
+                        .desired_width(f32::INFINITY),
+                );
+                if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    self.refresh_library();
+                }
+                if !self.library_status.is_empty() {
+                    ui.label(&self.library_status);
+                }
+                ui.separator();
+                self.collection_sidebar(ui);
+                ui.separator();
+                let mut selected = None;
+                egui::ScrollArea::vertical()
+                    .id_source("library_games")
+                    .show(ui, |ui| {
+                        for folder in &self.games {
+                            let label = folder
+                                .file_name()
+                                .unwrap_or(folder.as_os_str())
+                                .to_string_lossy();
+                            let active = self.collection_view.is_none()
+                                && self.loaded_game.as_deref() == Some(folder.as_path());
+                            if ui
+                                .selectable_label(active, label)
+                                .on_hover_text(folder.display().to_string())
+                                .clicked()
+                            {
+                                selected = Some(folder.clone());
+                            }
+                        }
+                    });
+                if let Some(folder) = selected {
+                    self.input_path = folder.to_string_lossy().into_owned();
+                    self.index_path.clear();
+                    self.load_input();
+                }
+            });
+    }
+
+    fn collection_sidebar(&mut self, ui: &mut egui::Ui) {
+        let toggle_create = ui
+            .horizontal(|ui| {
+                ui.heading("Playlists");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.button("+").on_hover_text("Create a playlist").clicked()
+                })
+                .inner
+            })
+            .inner;
+        if toggle_create {
+            self.collection_name = self.collection_name.is_none().then(String::new);
+        }
+        if let Some(draft) = &mut self.collection_name {
+            let field = ui.add(
+                egui::TextEdit::singleline(draft)
+                    .hint_text("New playlist name")
+                    .desired_width(f32::INFINITY),
+            );
+            if toggle_create {
+                field.request_focus();
+            }
+            let name = draft.trim();
+            let (create, cancel) = ui
+                .horizontal(|ui| {
+                    (
+                        ui.add_enabled(!name.is_empty(), egui::Button::new("Create"))
+                            .clicked(),
+                        ui.button("Cancel").clicked(),
+                    )
+                })
+                .inner;
+            if cancel || ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                self.collection_name = None;
+            } else if !name.is_empty()
+                && (create
+                    || (field.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))))
+            {
+                if self
+                    .collections
+                    .playlists
+                    .iter()
+                    .any(|playlist| playlist.name.eq_ignore_ascii_case(name))
+                {
+                    self.status = "A playlist with that name already exists.".to_owned();
+                    field.request_focus();
+                } else {
+                    let mut updated = self.collections.clone();
+                    let index = updated.playlists.len();
+                    updated.playlists.push(CustomPlaylist {
+                        name: name.replace('\0', ""),
+                        tracks: Vec::new(),
+                    });
+                    if self.save_collections(updated) {
+                        self.collection_name = None;
+                        self.open_collection(CollectionView::Playlist(index));
+                    }
+                }
+            }
+        }
+        if ui
+            .selectable_label(
+                self.collection_view == Some(CollectionView::Favourites),
+                "Favourites",
+            )
+            .clicked()
+        {
+            self.open_collection(CollectionView::Favourites);
+        }
+        let mut selected = None;
+        egui::ScrollArea::vertical()
+            .id_source("custom_playlists")
+            .max_height(130.0)
+            .show(ui, |ui| {
+                for (index, playlist) in self.collections.playlists.iter().enumerate() {
+                    let view = CollectionView::Playlist(index);
+                    if ui
+                        .selectable_label(self.collection_view == Some(view), &playlist.name)
+                        .clicked()
+                    {
+                        selected = Some(view);
+                    }
+                }
+            });
+        if let Some(view) = selected {
+            self.open_collection(view);
+        }
+        if let Some(error) = &self.collection_error {
+            ui.label(error);
+        }
+    }
+
+    fn open_collection(&mut self, view: CollectionView) {
+        self.search_query.clear();
+        self.collection_view = Some(view);
+        self.resolve_collection();
+    }
+
+    fn collection_tracks(collections: &Collections, view: CollectionView) -> &[SavedTrack] {
+        match view {
+            CollectionView::Favourites => &collections.favourites,
+            CollectionView::Playlist(index) => &collections.playlists[index].tracks,
+        }
+    }
+
+    fn resolve_collection(&mut self) {
+        if let Some(view) = self.collection_view {
+            let tracks = Self::collection_tracks(&self.collections, view);
+            self.collection_entries = collections::resolve_tracks(tracks, &self.games);
+            self.collection_queue = self.collection_entries.iter().flatten().cloned().collect();
+        }
+    }
+
+    fn save_collections(&mut self, updated: Collections) -> bool {
+        if self.collection_error.is_some() {
+            self.status =
+                "Could not edit playlists because the saved collections could not be read."
+                    .to_owned();
+            return false;
+        }
+        match collections::settings_path().and_then(|path| updated.save(&path)) {
+            Ok(()) => {
+                self.collections = updated;
+                self.status.clear();
+                true
+            }
+            Err(error) => {
+                self.status = format!("Could not save playlists: {error}");
+                false
+            }
+        }
+    }
+
+    fn track_menu(&self, response: &egui::Response, entry: &PlaylistEntry) -> Option<TrackAction> {
+        let mut action = None;
+        response.context_menu(|ui| {
+            let favourite = self
+                .collections
+                .favourites
+                .iter()
+                .any(|saved| saved.matches(entry, &self.games));
+            let label = if favourite {
+                "Remove from Favourites"
+            } else {
+                "Add to Favourites"
+            };
+            if ui.button(label).clicked() {
+                action = Some(TrackAction::Favourite);
+                ui.close_menu();
+            }
+            if !self.collections.playlists.is_empty() {
+                ui.menu_button("Add to playlist", |ui| {
+                    for (index, playlist) in self.collections.playlists.iter().enumerate() {
+                        let exists = playlist
+                            .tracks
+                            .iter()
+                            .any(|saved| saved.matches(entry, &self.games));
+                        if ui
+                            .add_enabled(!exists, egui::Button::new(&playlist.name))
+                            .clicked()
+                        {
+                            action = Some(TrackAction::AddTo(index));
+                            ui.close_menu();
+                        }
+                    }
+                });
+            }
+        });
+        action
+    }
+
+    fn edit_track(
+        &mut self,
+        entry: &PlaylistEntry,
+        game: Option<&Path>,
+        index: Option<&Path>,
+        action: TrackAction,
+    ) {
+        let mut updated = self.collections.clone();
+        match action {
+            TrackAction::Favourite => {
+                if let Some(position) = updated
+                    .favourites
+                    .iter()
+                    .position(|saved| saved.matches(entry, &self.games))
+                {
+                    updated.favourites.remove(position);
+                } else {
+                    updated.favourites.push(SavedTrack::new(entry, game, index));
+                }
+            }
+            TrackAction::AddTo(playlist) => updated.playlists[playlist]
+                .tracks
+                .push(SavedTrack::new(entry, game, index)),
+        }
+        if self.save_collections(updated) {
+            self.resolve_collection();
+        }
+    }
+
+    fn collection_panel(&mut self, ui: &mut egui::Ui, view: CollectionView) {
+        let tracks = Self::collection_tracks(&self.collections, view);
+        let mut remove_playlist = false;
+        ui.horizontal(|ui| {
+            match view {
+                CollectionView::Favourites => ui.heading("Favourites"),
+                CollectionView::Playlist(index) => {
+                    ui.heading(&self.collections.playlists[index].name)
+                }
+            };
+            if let CollectionView::Playlist(_) = view {
+                ui.menu_button("Manage", |ui| {
+                    if ui.button("Delete playlist").clicked() {
+                        remove_playlist = true;
+                        ui.close_menu();
+                    }
+                });
+            }
+            if self.loaded_input.is_some() && ui.button("Back to game").clicked() {
+                self.collection_view = None;
+            }
+        });
+        if tracks.is_empty() {
+            ui.label("Right-click a track in a game or search result to add it here.");
+        }
+        let mut clicked = None;
+        let mut remove_track = None;
+        let mut reorder = None;
+        let mut queue_index = 0;
+        egui::ScrollArea::vertical()
+            .id_source("collection_tracks")
+            .show(ui, |ui| {
+                for (row, (saved, entry)) in tracks.iter().zip(&self.collection_entries).enumerate()
+                {
+                    ui.horizontal(|ui| {
+                        let subtitle = saved
+                            .location()
+                            .file_name()
+                            .unwrap_or(saved.location().as_os_str())
+                            .to_string_lossy();
+                        let label = if entry.is_some() {
+                            format!("{} · {subtitle}", saved.title)
+                        } else {
+                            format!("{} · {subtitle} (unavailable)", saved.title)
+                        };
+                        if ui
+                            .add_enabled(entry.is_some(), egui::Button::new(label))
+                            .on_disabled_hover_text(
+                                "Restore the installation and refresh the library.",
+                            )
+                            .clicked()
+                        {
+                            clicked = Some(queue_index);
+                        }
+                        ui.menu_button("…", |ui| {
+                            if matches!(view, CollectionView::Playlist(_)) {
+                                for (label, target) in [
+                                    ("Move up", row.checked_sub(1)),
+                                    ("Move down", (row + 1 < tracks.len()).then_some(row + 1)),
+                                ] {
+                                    if let Some(target) = target {
+                                        if ui.button(label).clicked() {
+                                            reorder = Some((row, target));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                }
+                            }
+                            if ui.button("Remove track").clicked() {
+                                remove_track = Some(row);
+                                ui.close_menu();
+                            }
+                        });
+                    });
+                    queue_index += usize::from(entry.is_some());
+                }
+            });
+        if let Some(index) = clicked {
+            self.play_track(Arc::clone(&self.collection_queue), index);
+        }
+        if remove_playlist || remove_track.is_some() || reorder.is_some() {
+            let mut updated = self.collections.clone();
+            if let (true, CollectionView::Playlist(index)) = (remove_playlist, view) {
+                updated.playlists.remove(index);
+                if self.save_collections(updated) {
+                    self.open_collection(CollectionView::Favourites);
+                }
+            } else {
+                let tracks = match view {
+                    CollectionView::Favourites => &mut updated.favourites,
+                    CollectionView::Playlist(index) => &mut updated.playlists[index].tracks,
+                };
+                if let Some(row) = remove_track {
+                    tracks.remove(row);
+                }
+                if let Some((row, target)) = reorder {
+                    tracks.swap(row, target);
+                }
+                if self.save_collections(updated) {
+                    self.resolve_collection();
+                }
+            }
+        }
+    }
+
+    fn track_list(&mut self, ui: &mut egui::Ui) {
+        if self.playlist.is_empty() {
+            return;
+        }
+
+        let mut clicked_track = None;
+        let mut edit = None;
+        ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+            egui::ScrollArea::vertical()
+                .id_source("playlist_tracks")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let font = egui::TextStyle::Button.resolve(ui.style());
+                    let padding = ui.spacing().button_padding;
+                    let (header, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().text(
+                        header.right_center() - egui::vec2(padding.x, 0.0),
+                        egui::Align2::RIGHT_CENTER,
+                        "Duration",
+                        font.clone(),
+                        ui.visuals().weak_text_color(),
+                    );
+
+                    for (index, (entry, duration)) in
+                        self.playlist.iter().zip(&self.track_durations).enumerate()
+                    {
+                        let duration = ui.painter().layout_no_wrap(
+                            duration.clone(),
+                            font.clone(),
+                            egui::Color32::PLACEHOLDER,
+                        );
+                        let title_width = ui.available_width()
+                            - 2.0 * padding.x
+                            - duration.size().x
+                            - ui.spacing().item_spacing.x;
+                        let mut title = egui::text::LayoutJob::simple(
+                            format!("{}. {}", index + 1, entry.name()),
+                            font.clone(),
+                            egui::Color32::PLACEHOLDER,
+                            title_width.max(0.0),
+                        );
+                        title.wrap.max_rows = 1;
+                        title.wrap.break_anywhere = true;
+                        title.break_on_newline = false;
+                        let title = ui.painter().layout_job(title);
+                        let selected = index == self.current_index;
+                        let mut response = ui.selectable_label(selected, Arc::clone(&title));
+                        let color = ui
+                            .style()
+                            .interact_selectable(&response, selected)
+                            .text_color();
+                        ui.painter().galley(
+                            response.rect.right_center()
+                                - egui::vec2(
+                                    padding.x + duration.size().x,
+                                    duration.size().y / 2.0,
+                                ),
+                            duration,
+                            color,
+                        );
+                        if title.elided {
+                            response = response.on_hover_text(title.text());
+                        }
+                        if self.reveal_selection && selected {
+                            response.scroll_to_me(None);
+                        }
+                        if response.clicked() {
+                            clicked_track = Some(index);
+                        }
+                        if let Some(action) = self.track_menu(&response, entry) {
+                            edit = Some((entry.clone(), action));
+                        }
+                    }
+                });
+        });
+
+        self.reveal_selection = false;
+        if let Some(index) = clicked_track {
+            self.play_track(Arc::clone(&self.playlist), index);
+        }
+        if let Some((entry, action)) = edit {
+            let game = self.loaded_game.clone();
+            let index = self
+                .loaded_input
+                .as_ref()
+                .and_then(|input| input.index_path.clone());
+            self.edit_track(&entry, game.as_deref(), index.as_deref(), action);
+        }
+    }
+
+    fn start_search_index(&mut self, ctx: &egui::Context) {
+        let folders = self.games.clone();
+        let ctx = ctx.clone();
+        let (sender, receiver) = mpsc::channel();
+        let launched = std::thread::Builder::new()
+            .name("library-search".to_owned())
+            .spawn(move || {
+                if sender.send(TrackIndex::build(folders)).is_ok() {
+                    ctx.request_repaint();
+                }
+            });
+        self.search_index = match launched {
+            Ok(_) => SearchIndex::Loading(receiver),
+            Err(error) => SearchIndex::Failed(error.to_string()),
+        };
+    }
+
+    fn search_panel(&mut self, ui: &mut egui::Ui) {
+        let changed = ui
+            .horizontal(|ui| {
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.search_query)
+                        .hint_text("Search all games by title or filename")
+                        .desired_width((ui.available_width() - 56.0).max(100.0)),
+                );
+                if ui
+                    .add_enabled(!self.search_query.is_empty(), egui::Button::new("Clear"))
+                    .clicked()
+                {
+                    self.search_query.clear();
+                }
+                field.changed()
+            })
+            .inner;
+        if self.search_query.trim().is_empty() {
+            if let Some(view) = self.collection_view {
+                self.collection_panel(ui, view);
+            } else {
+                self.track_list(ui);
+            }
+            return;
+        }
+        if self.games.is_empty() {
+            ui.label("Choose a library folder to search its games.");
+            return;
+        }
+        if matches!(self.search_index, SearchIndex::Idle) {
+            self.start_search_index(ui.ctx());
+        }
+        if let SearchIndex::Loading(receiver) = &self.search_index {
+            match receiver.try_recv() {
+                Ok(index) => self.search_index = SearchIndex::Ready(index),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.search_index =
+                        SearchIndex::Failed("The indexing worker stopped.".to_owned());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let index = match &self.search_index {
+            SearchIndex::Ready(index) => index,
+            SearchIndex::Failed(error) => {
+                ui.label(format!("Could not index library: {error}"));
+                return;
+            }
+            _ => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Indexing library…");
+                });
+                return;
             }
         };
-
-        Self {
-            player,
-            directory_path: String::from("."),
-            status_message: String::from("Ready"),
+        let results = index.matches(&self.search_query);
+        if results.is_empty() {
+            ui.label("No matching tracks.");
+        } else {
+            ui.label(format!(
+                "{} matching {}",
+                results.len(),
+                if results.len() == 1 {
+                    "track"
+                } else {
+                    "tracks"
+                }
+            ));
+        }
+        if index.unavailable_games > 0 {
+            ui.label(format!(
+                "Could not load tracks from {} of {} games.",
+                index.unavailable_games,
+                self.games.len()
+            ));
+        }
+        let mut clicked = None;
+        let mut edit = None;
+        let mut scroll = egui::ScrollArea::vertical().id_source("search_results");
+        if changed {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        scroll.show(ui, |ui| {
+            ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                for (game, track) in results {
+                    let entry = &game.entries[track];
+                    let subtitle = match entry.filename() {
+                        Some(filename) if filename != entry.name() => {
+                            format!("{} · {filename}", game.name)
+                        }
+                        _ => game.name.clone(),
+                    };
+                    let selected = self.loaded_game.as_ref() == Some(&game.folder)
+                        && track == self.current_index;
+                    let response =
+                        ui.selectable_label(selected, format!("{}\n{subtitle}", entry.name()));
+                    if response.clicked() {
+                        clicked = Some((game.folder.clone(), Arc::clone(&game.entries), track));
+                    }
+                    if let Some(action) = self.track_menu(&response, entry) {
+                        edit = Some((entry.clone(), game.folder.clone(), action));
+                    }
+                }
+            });
+        });
+        if let Some((folder, entries, track)) = clicked {
+            self.collection_view = None;
+            self.input_path = folder.to_string_lossy().into_owned();
+            self.index_path.clear();
+            self.set_playlist(
+                GameSelection {
+                    path: folder.clone(),
+                    index_path: None,
+                    track,
+                },
+                Some(folder),
+                Arc::clone(&entries),
+            );
+            self.play_track(entries, track);
+            ui.ctx().request_repaint();
+        }
+        if let Some((entry, game, action)) = edit {
+            self.edit_track(&entry, Some(&game), None, action);
         }
     }
 }
 
 impl eframe::App for TouhouPlayerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_playback();
+        self.keyboard_shortcuts(ctx);
+        let dropped_paths: Vec<PathBuf> = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .filter_map(|file| file.path.clone())
+                .collect()
+        });
+        let (index_files, inputs): (Vec<_>, Vec<_>) = dropped_paths.into_iter().partition(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("fmt"))
+        });
+        if let Some(index) = index_files.first() {
+            self.index_path = index.to_string_lossy().into_owned();
+        }
+        if let Some(input) = inputs.first() {
+            self.input_path = input.to_string_lossy().into_owned();
+            if index_files.is_empty() {
+                self.index_path.clear();
+            }
+        }
+        if !inputs.is_empty() || (!index_files.is_empty() && !self.input_path.is_empty()) {
+            self.load_input();
+        }
+
+        self.library_panel(ctx, _frame);
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("🎵 Touhou BGM Player");
-            ui.separator();
+            ui.heading("Touhou BGM Player");
+            ui.add_space(8.0);
 
-            // Directory selection
-            ui.horizontal(|ui| {
-                ui.label("Directory:");
-                ui.text_edit_singleline(&mut self.directory_path);
-                if ui.button("Load").clicked() {
-                    let path = PathBuf::from(&self.directory_path);
-                    if path.exists() {
-                        let player = self.player.lock().unwrap();
-                        player.load_directory(&path);
-                        self.status_message = format!("Loaded directory: {}", self.directory_path);
-                    } else {
-                        self.status_message = "Directory not found!".to_string();
+            #[cfg(windows)]
+            if ui.button("Open Game Folder…").clicked() {
+                match pick_folder(_frame) {
+                    Ok(Some(path)) => {
+                        self.input_path = path.to_string_lossy().into_owned();
+                        self.index_path.clear();
+                        self.load_input();
                     }
-                }
-            });
-
-            ui.separator();
-
-            // Current playing info
-            let player = self.player.lock().unwrap();
-            let state = player.state.lock().unwrap();
-            
-            ui.group(|ui| {
-                ui.label("Now Playing:");
-                if let Some(ref file) = state.current_file {
-                    ui.label(file);
-                } else {
-                    ui.label("No file playing");
-                }
-                ui.label(format!("Track {} of {}", 
-                    if state.playlist.is_empty() { 0 } else { state.current_index + 1 },
-                    state.playlist.len()
-                ));
-            });
-
-            drop(state);
-            drop(player);
-
-            ui.separator();
-
-            // Playback controls
-            ui.horizontal(|ui| {
-                if ui.button("⏮ Previous").clicked() {
-                    let mut player = self.player.lock().unwrap();
-                    if let Err(e) = player.previous() {
-                        self.status_message = format!("Error: {}", e);
-                    }
-                }
-
-                let player = self.player.lock().unwrap();
-                let is_playing = player.state.lock().unwrap().is_playing;
-                drop(player);
-
-                if is_playing {
-                    if ui.button("⏸ Pause").clicked() {
-                        let mut player = self.player.lock().unwrap();
-                        player.pause();
-                        self.status_message = "Paused".to_string();
-                    }
-                } else {
-                    if ui.button("▶ Play").clicked() {
-                        let mut player = self.player.lock().unwrap();
-                        let state = player.state.lock().unwrap();
-                        if !state.playlist.is_empty() {
-                            let path = state.playlist[state.current_index].clone();
-                            drop(state);
-                            if let Err(e) = player.play(&path) {
-                                self.status_message = format!("Error: {}", e);
-                            } else {
-                                self.status_message = "Playing".to_string();
-                            }
-                        } else {
-                            self.status_message = "No playlist loaded".to_string();
-                        }
-                    }
-                }
-
-                if ui.button("⏹ Stop").clicked() {
-                    let mut player = self.player.lock().unwrap();
-                    player.stop();
-                    self.status_message = "Stopped".to_string();
-                }
-
-                if ui.button("⏭ Next").clicked() {
-                    let mut player = self.player.lock().unwrap();
-                    if let Err(e) = player.next() {
-                        self.status_message = format!("Error: {}", e);
-                    }
-                }
-            });
-
-            ui.separator();
-
-            // Playlist — snapshot state so we can release the lock before mutating
-            let (playlist_names, current_index): (Vec<(usize, String, PathBuf)>, usize) = {
-                let player = self.player.lock().unwrap();
-                let state = player.state.lock().unwrap();
-                let names = state
-                    .playlist
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| {
-                        let name = p
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("Unknown")
-                            .to_string();
-                        (i, name, p.clone())
-                    })
-                    .collect();
-                (names, state.current_index)
-            };
-
-            let mut clicked_track: Option<(usize, PathBuf)> = None;
-
-            ui.group(|ui| {
-                ui.label("Playlist:");
-                egui::ScrollArea::vertical()
-                    .max_height(300.0)
-                    .show(ui, |ui| {
-                        for (i, name, path) in &playlist_names {
-                            let is_current = *i == current_index;
-                            let label = if is_current {
-                                format!("▶ {}", name)
-                            } else {
-                                format!("  {}", name)
-                            };
-                            if ui.selectable_label(is_current, label).clicked() {
-                                clicked_track = Some((*i, path.clone()));
-                            }
-                        }
-                    });
-            });
-
-            if let Some((i, path)) = clicked_track {
-                let mut player = self.player.lock().unwrap();
-                player.state.lock().unwrap().current_index = i;
-                if let Err(e) = player.play(&path) {
-                    self.status_message = format!("Error: {}", e);
+                    Ok(None) => {}
+                    Err(error) => self.status = error.to_string(),
                 }
             }
 
-            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Path");
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.input_path)
+                        .hint_text("Drop a game executable, folder, or BGM archive")
+                        .desired_width(390.0),
+                );
+                if ui.button("Load").clicked()
+                    || (field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                {
+                    self.load_input();
+                }
+            });
+            egui::CollapsingHeader::new("Track index override").show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.index_path)
+                        .hint_text("Optional .fmt file path")
+                        .desired_width(350.0),
+                );
+            });
 
-            // Status bar
-            ui.label(&self.status_message);
+            ui.separator();
+            let active = self.playback.active;
+            let paused = self.playback.paused;
+            let playing = self.playback.playing.as_ref().filter(|_| active);
+            if let Some(playing) = playing {
+                let name = playing.entries[playing.index].name();
+                ui.label(if paused {
+                    format!("Paused  {name}")
+                } else {
+                    format!("Playing  {name}")
+                });
+            } else {
+                ui.label("Idle");
+            }
+            self.seek_bar(ui);
+
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        self.neighbor_available(false),
+                        egui::Button::new("Previous"),
+                    )
+                    .on_hover_text(if cfg!(target_os = "macos") {
+                        "Command+Left"
+                    } else {
+                        "Ctrl+Left"
+                    })
+                    .clicked()
+                {
+                    self.step(false);
+                }
+
+                let play_label = match (active, paused) {
+                    (true, true) => "Resume",
+                    (true, false) => "Pause",
+                    (false, _) => "Play",
+                };
+                if ui
+                    .add_enabled(
+                        active || !self.browsed_queue().0.is_empty(),
+                        egui::Button::new(play_label),
+                    )
+                    .on_hover_text("Space")
+                    .clicked()
+                {
+                    self.toggle_play();
+                }
+
+                if ui
+                    .add_enabled(self.playback.playing.is_some(), egui::Button::new("Stop"))
+                    .on_hover_text("S")
+                    .clicked()
+                {
+                    self.stop();
+                }
+                if ui
+                    .add_enabled(self.neighbor_available(true), egui::Button::new("Next"))
+                    .on_hover_text(if cfg!(target_os = "macos") {
+                        "Command+Right"
+                    } else {
+                        "Ctrl+Right"
+                    })
+                    .clicked()
+                {
+                    self.step(true);
+                }
+                let mut mode = self.playback_mode;
+                egui::ComboBox::from_id_source("playback_mode")
+                    .selected_text(mode.label())
+                    .show_ui(ui, |ui| {
+                        for option in PlaybackMode::ALL {
+                            ui.selectable_value(&mut mode, option, option.label());
+                        }
+                    });
+                self.change_playback_mode(mode);
+            });
+
+            let volume = ui.add(
+                egui::Slider::new(&mut self.volume_percent, 0..=100)
+                    .text("Volume")
+                    .suffix("%"),
+            );
+            if volume.changed() {
+                self.handle_playback(Command::Volume(self.volume_percent));
+            }
+            if (volume.changed() && !volume.dragged()) || volume.drag_stopped() {
+                self.save_settings();
+            }
+
+            if !self.status.is_empty() {
+                ui.label(&self.status);
+            }
+
+            ui.separator();
+            self.search_panel(ui);
         });
+        if self.playback.active && !self.playback.paused {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
     }
 }
 
-pub fn run_gui() -> Result<(), eframe::Error> {
+fn track_time(seconds: f64) -> String {
+    let seconds = seconds as u64;
+    let minutes = seconds / 60;
+    if minutes < 60 {
+        format!("{minutes}:{:02}", seconds % 60)
+    } else {
+        format!("{}:{:02}:{:02}", minutes / 60, minutes % 60, seconds % 60)
+    }
+}
+
+#[cfg(windows)]
+fn hwnd(
+    window: &impl raw_window_handle::HasWindowHandle,
+) -> Option<windows::Win32::Foundation::HWND> {
+    match window.window_handle().ok()?.as_raw() {
+        raw_window_handle::RawWindowHandle::Win32(handle) => {
+            Some(windows::Win32::Foundation::HWND(handle.hwnd.get()))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn pick_folder(frame: &eframe::Frame) -> windows::core::Result<Option<PathBuf>> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows::Win32::{
+        Foundation::ERROR_CANCELLED,
+        System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        },
+        UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+            SIGDN_FILESYSPATH,
+        },
+    };
+
+    struct ComApartment;
+    impl Drop for ComApartment {
+        fn drop(&mut self) {
+            // Balances the successful initialization on this thread.
+            unsafe { CoUninitialize() }
+        }
+    }
+    let owner = hwnd(frame).unwrap_or_default();
+
+    // The dialog and its result stay on this thread. Its path is copied before
+    // freeing the COM-allocated string.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let _apartment = ComApartment;
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+        match dialog.Show(owner) {
+            Err(error) if error.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+            result => result?,
+        }
+        let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = PathBuf::from(OsString::from_wide(name.as_wide()));
+        CoTaskMemFree(Some(name.0.cast()));
+        Ok(Some(path))
+    }
+}
+
+fn library_settings_path() -> std::io::Result<PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name("library-folder.txt"))
+}
+
+fn player_settings_path() -> std::io::Result<PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name("player-settings.txt"))
+}
+
+struct PlayerSettings {
+    volume: u8,
+    selection: Option<GameSelection>,
+    playback_mode: PlaybackMode,
+}
+
+impl PlayerSettings {
+    fn decode(contents: &str) -> Option<Self> {
+        let mut fields = contents.splitn(4, '\n');
+        let header = fields.next()?;
+        let (volume, mode) = header.split_once(' ').unwrap_or((header, ""));
+        let volume = volume.parse::<u8>().ok()?.min(100);
+        let playback_mode = PlaybackMode::ALL
+            .into_iter()
+            .find(|option| option.label() == mode)
+            .unwrap_or_default();
+        let track = fields.next()?.parse().ok()?;
+        let index_bytes = fields.next()?.parse::<usize>().ok()?;
+        let paths = fields.next()?;
+        let index = paths.get(..index_bytes)?;
+        let path = paths.get(index_bytes..)?;
+        let selection = (!path.is_empty()).then(|| GameSelection {
+            path: PathBuf::from(path),
+            index_path: (!index.is_empty()).then(|| PathBuf::from(index)),
+            track,
+        });
+        Some(Self {
+            volume,
+            selection,
+            playback_mode,
+        })
+    }
+
+    fn encode(&self) -> String {
+        let (track, index, path) = if let Some(selection) = &self.selection {
+            (
+                selection.track,
+                selection
+                    .index_path
+                    .as_deref()
+                    .map(Path::to_string_lossy)
+                    .unwrap_or_default(),
+                selection.path.to_string_lossy(),
+            )
+        } else {
+            (0, Default::default(), Default::default())
+        };
+        // The byte length keeps the path fields unambiguous, even with embedded newlines.
+        format!(
+            "{} {}\n{track}\n{}\n{index}{path}",
+            self.volume,
+            self.playback_mode.label(),
+            index.len()
+        )
+    }
+
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::write(&temporary, self.encode())?;
+        std::fs::rename(temporary, path)
+    }
+}
+
+pub fn run_gui(path: Option<PathBuf>, library: Option<PathBuf>) -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([600.0, 500.0])
+            .with_inner_size([900.0, 620.0])
             .with_title("Touhou BGM Player"),
         ..Default::default()
     };
-
     eframe::run_native(
         "Touhou BGM Player",
         options,
-        Box::new(|cc| Box::new(TouhouPlayerApp::new(cc))),
+        Box::new(move |cc| {
+            #[cfg(windows)]
+            add_japanese_font(&cc.egui_ctx);
+            let settings = player_settings_path()
+                .and_then(std::fs::read_to_string)
+                .ok()
+                .and_then(|contents| PlayerSettings::decode(&contents));
+            let mut app = TouhouPlayerApp {
+                volume_percent: settings.as_ref().map_or(25, |settings| settings.volume),
+                playback_mode: settings
+                    .as_ref()
+                    .map_or_else(PlaybackMode::default, |settings| settings.playback_mode),
+                ..TouhouPlayerApp::default()
+            };
+            match collections::settings_path().and_then(|path| Collections::load(&path)) {
+                Ok(collections) => app.collections = collections,
+                Err(error) => {
+                    app.collection_error = Some(format!("Could not load playlists: {error}"))
+                }
+            }
+            if let Some(library) = &library {
+                app.library_input = library.to_string_lossy().into_owned();
+                app.scan_library(true);
+            } else if let Ok(saved) = library_settings_path().and_then(std::fs::read_to_string) {
+                app.library_input = saved;
+                app.scan_library(false);
+            }
+            if let Some(path) = path {
+                app.input_path = path.to_string_lossy().into_owned();
+                app.load_input();
+            } else if let Some(selection) = settings.and_then(|settings| settings.selection) {
+                app.restore_selection(selection);
+            }
+            match Transport::new(
+                cc.egui_ctx.clone(),
+                app.volume_percent,
+                app.playback_mode,
+                #[cfg(windows)]
+                hwnd(cc),
+            ) {
+                Ok(transport) => app.transport = Some(transport),
+                Err(error) => app.status = format!("Could not start playback thread: {error}"),
+            }
+            Box::new(app)
+        }),
     )
+}
+
+#[cfg(windows)]
+fn add_japanese_font(ctx: &egui::Context) {
+    let Some(directory) = std::env::var_os("WINDIR") else {
+        return;
+    };
+    let directory = PathBuf::from(directory).join("Fonts");
+    let Some(font) = ["meiryo.ttc", "YuGothM.ttc", "NotoSansJP-VF.ttf"]
+        .iter()
+        .find_map(|name| std::fs::read(directory.join(name)).ok())
+    else {
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    let name = "Japanese".to_owned();
+    fonts
+        .font_data
+        .insert(name.clone(), egui::FontData::from_owned(font));
+    if let Some(fallbacks) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        fallbacks.push(name);
+    }
+    ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playlist_keeps_durations_aligned_when_track_titles_are_truncated() {
+        let title = "A long track title with both an original name and a translation.wav";
+        let mut app = TouhouPlayerApp {
+            playlist: vec![
+                PlaylistEntry::file(PathBuf::from(title)),
+                PlaylistEntry::file(PathBuf::from("Short.wav")),
+            ]
+            .into(),
+            track_durations: vec!["2:59".to_owned(), "1:02:03".to_owned()],
+            ..TouhouPlayerApp::default()
+        };
+        let ctx = egui::Context::default();
+        for (width, elided) in [(220.0, true), (650.0, false)] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 150.0),
+                    )),
+                    ..egui::RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.track_list(ui));
+                },
+            );
+            let find_text = |label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => Some(text),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let long_title = find_text(&format!("1. {title}"));
+            let right_edge = |text: &egui::epaint::TextShape| text.pos.x + text.galley.size().x;
+            let duration_edge = right_edge(find_text("2:59"));
+            assert_eq!(long_title.galley.elided, elided);
+            assert!(right_edge(long_title) < find_text("2:59").pos.x);
+            assert!((right_edge(find_text("1:02:03")) - duration_edge).abs() < 1.0);
+            assert!((right_edge(find_text("Duration")) - duration_edge).abs() < 1.0);
+            assert!(duration_edge > width - 20.0);
+        }
+    }
+
+    #[test]
+    fn refresh_reopens_a_moved_installation_and_resolves_saved_tracks() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("thbgm-refresh-{}-{unique}", std::process::id()));
+        let old = root.join("old").join("Game");
+        let new = root.join("new").join("Game");
+        std::fs::create_dir_all(old.join("bgm")).unwrap();
+        let path = old.join("bgm").join("th06_01.wav");
+        let mut wav = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 44100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        wav.write_sample(0i16).unwrap();
+        wav.finalize().unwrap();
+        let mut app = TouhouPlayerApp {
+            input_path: old.to_string_lossy().into_owned(),
+            library_input: root.to_string_lossy().into_owned(),
+            ..TouhouPlayerApp::default()
+        };
+        app.load().unwrap();
+        app.collections
+            .favourites
+            .push(SavedTrack::new(&app.playlist[0], Some(&old), None));
+        app.open_collection(CollectionView::Favourites);
+        assert_eq!(app.collection_queue[0].path(), path);
+
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        std::fs::create_dir(&old).unwrap();
+        let unsupported = root.join("Unsupported");
+        std::fs::create_dir(&unsupported).unwrap();
+        std::fs::write(unsupported.join("thbgm.dat"), [0; 16]).unwrap();
+        app.refresh_library();
+        assert_eq!(app.games, std::slice::from_ref(&new));
+        assert_eq!(app.loaded_game.as_deref(), Some(new.as_path()));
+        assert_eq!(
+            app.collection_queue[0].path(),
+            new.join("bgm").join("th06_01.wav")
+        );
+        assert!(app.library_status.contains("unsupported"));
+        assert_eq!(app.collections.favourites.len(), 1);
+
+        std::fs::remove_file(new.join("bgm").join("th06_01.wav")).unwrap();
+        app.refresh_library();
+        assert!(app.collection_entries[0].is_none());
+        assert!(app.collection_queue.is_empty());
+        assert_eq!(app.collections.favourites.len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn keyboard_shortcuts_respect_text_focus() {
+        let mut app = TouhouPlayerApp {
+            seek_preview: Some(1.0),
+            ..TouhouPlayerApp::default()
+        };
+        let ctx = egui::Context::default();
+        let mut field = String::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = ui.text_edit_singleline(&mut field);
+                response.request_focus();
+            });
+        });
+        let input = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::S,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..egui::RawInput::default()
+        };
+        let _ = ctx.run(input(), |ctx| app.keyboard_shortcuts(ctx));
+        assert_eq!(app.seek_preview, Some(1.0));
+        // A fresh context has no focused text field and no held key from the previous frame.
+        let ctx = egui::Context::default();
+        let _ = ctx.run(input(), |ctx| app.keyboard_shortcuts(ctx));
+        assert_eq!(app.seek_preview, None);
+    }
+
+    #[test]
+    fn saved_settings_round_trip_volume_game_index_path_and_track() {
+        let settings = PlayerSettings {
+            volume: 37,
+            playback_mode: PlaybackMode::Shuffle,
+            selection: Some(GameSelection {
+                path: PathBuf::from("東方/thbgm.dat"),
+                index_path: Some(PathBuf::from("曲目/thbgm.fmt")),
+                track: 5,
+            }),
+        };
+        let restored = PlayerSettings::decode(&settings.encode()).unwrap();
+        assert_eq!(restored.volume, 37);
+        assert_eq!(restored.selection, settings.selection);
+        assert_eq!(restored.playback_mode, PlaybackMode::Shuffle);
+        assert_eq!(
+            PlayerSettings::decode("25\n0\n0\n").unwrap().playback_mode,
+            PlaybackMode::Loop
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the THBGM_TEST_COLLECTION folder and an audio device"]
+    fn library_search_can_start_a_track_from_another_game() {
+        let root = PathBuf::from(std::env::var_os("THBGM_TEST_COLLECTION").unwrap());
+        let mut app = TouhouPlayerApp {
+            input_path: root
+                .join("Touhou 8 - Imperishable Night")
+                .to_string_lossy()
+                .into_owned(),
+            games: bgm::scan_library(&root).unwrap().games,
+            search_query: "th19_90.wav".to_owned(),
+            ..TouhouPlayerApp::default()
+        };
+        app.load().unwrap();
+        app.send_playback(Command::Start(Arc::clone(&app.playlist), 0))
+            .unwrap();
+        let ctx = egui::Context::default();
+        app.start_search_index(&ctx);
+        let SearchIndex::Loading(receiver) = &app.search_index else {
+            panic!("Could not start the search worker");
+        };
+        let index = receiver.recv_timeout(Duration::from_secs(15)).unwrap();
+        println!(
+            "Indexed {} WAV tracks from {} games.",
+            index.matches(".wav").len(),
+            app.games.len()
+        );
+        assert_eq!(index.unavailable_games, 0);
+        assert_eq!(index.matches("th19_90.wav").len(), 1);
+        assert!(!index.matches("永夜").is_empty());
+        app.search_index = SearchIndex::Ready(index);
+
+        let frame = |app: &mut TouhouPlayerApp, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(650.0, 240.0),
+                    )),
+                    events,
+                    ..egui::RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.search_panel(ui));
+                },
+            )
+        };
+        let current = app.playback.timeline.clone().unwrap();
+        let results = frame(&mut app, Vec::new());
+        assert!(current.shares_position_with(app.playback.timeline.as_ref().unwrap()));
+        let point = results
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text)
+                    if text
+                        .galley
+                        .text()
+                        .starts_with("Pre-Battle Conversation Theme 1\n") =>
+                {
+                    Some(text.pos + egui::vec2(10.0, 5.0))
+                }
+                _ => None,
+            })
+            .expect("The search result includes the track title");
+        for pressed in [true, false] {
+            let _ = frame(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(point),
+                    egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let playing = app.playback.playing.as_ref().unwrap();
+        assert_eq!(
+            playing.entries[playing.index].filename(),
+            Some("th19_90.wav")
+        );
+        assert_eq!(app.current_index, playing.index);
+        assert!(app
+            .loaded_game
+            .unwrap()
+            .ends_with("Touhou 19 ~ Unfinished Dream of All Living Ghost"));
+    }
+
+    #[test]
+    #[ignore = "requires the THBGM_TEST_COLLECTION folder and an audio device"]
+    fn browsing_another_game_keeps_the_current_track_and_timeline() {
+        let root = PathBuf::from(std::env::var_os("THBGM_TEST_COLLECTION").unwrap());
+        let mut app = TouhouPlayerApp {
+            input_path: root
+                .join("Touhou 8 - Imperishable Night")
+                .to_string_lossy()
+                .into_owned(),
+            ..TouhouPlayerApp::default()
+        };
+        app.load().unwrap();
+        let first_playlist = Arc::clone(&app.playlist);
+        app.send_playback(Command::Start(Arc::clone(&first_playlist), 1))
+            .unwrap();
+        assert!(app.playback.active);
+        app.send_playback(Command::Pause).unwrap();
+        app.send_playback(Command::Seek(10.0)).unwrap();
+
+        app.input_path = root
+            .join("Touhou 9 - Phantasmagoria of Flower View")
+            .to_string_lossy()
+            .into_owned();
+        app.load().unwrap();
+
+        assert!(app.playback.active);
+        assert!(app.playback.paused);
+        assert_eq!(app.playback.timeline.as_ref().unwrap().position(), 10.0);
+        let playing = app.playback.playing.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&playing.entries, &first_playlist));
+        assert_eq!(playing.index, 1);
+        assert!(!Arc::ptr_eq(&app.playlist, &first_playlist));
+        assert_eq!(app.current_index, 0);
+        app.send_playback(Command::Resume).unwrap();
+
+        let timeline = app.playback.timeline.clone().unwrap();
+        app.input_path = root
+            .join("Touhou 8 - Imperishable Night")
+            .to_string_lossy()
+            .into_owned();
+        app.load().unwrap();
+        assert!(app.playback.active);
+        assert!(!app.playback.paused);
+        assert!(timeline.shares_position_with(app.playback.timeline.as_ref().unwrap()));
+
+        let mut reopened = TouhouPlayerApp::default();
+        let selection = GameSelection {
+            path: root.join("Touhou 9 - Phantasmagoria of Flower View"),
+            index_path: None,
+            track: 5,
+        };
+        reopened.restore_selection(selection.clone());
+        assert_eq!(reopened.loaded_input, Some(selection));
+        assert_eq!(reopened.current_index, 5);
+        assert!(reopened.playback.playing.is_none());
+    }
 }

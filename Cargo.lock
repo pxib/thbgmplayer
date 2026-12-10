@@ -3444,12 +3444,18 @@ dependencies = [
 name = "touhou_bgm_player"
 version = "0.1.0"
 dependencies = [
+ "byteorder",
  "clap",
  "eframe",
  "egui",
+ "encoding_rs",
+ "hound",
  "parking_lot",
+ "pkg-config",
+ "raw-window-handle 0.6.2",
  "rodio",
  "walkdir",
+ "windows 0.54.0",
 ]
 
 [[package]]

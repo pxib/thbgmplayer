@@ -1,41 +1,59 @@
 # Touhou BGM Player
 
-A command-line music player for Touhou background music written in Rust.
+A Rust desktop and command-line player for Touhou ZWAV music archives. It streams tracks directly from the archive and uses the native loop points from the track index. The player also supports MP3, WAV, FLAC, and OGG files.
 
-## Features
+## Open a game
 
-- Play individual audio files (MP3, WAV, FLAC, OGG)
-- List all BGM files in a directory
-- Play all files in a directory sequentially
+Use **Choose Library Folder** in the sidebar and select the folder containing your games. Click a game to browse its tracks while the current song keeps playing. Use **Refresh** or press **F5** to rescan the library and reload the open game.
 
-## Installation
+Use the search box above the track list to find a track by title or filename across your library. Each result shows its game. Click a result to play it, or click **Clear** to return to the open game's track list.
 
-```bash
-cargo build --release
-```
+Right-click a track in a game or search result to add it to **Favourites** or a custom playlist. To create a playlist, click **+** beside **Playlists** and enter a name. Each playlist can include tracks from multiple games. Use the menu beside a saved track to remove it or change its position in a custom playlist.
 
-## Usage
+Saved tracks stay visible if their source goes missing. After moving a game, point the library at its new location and refresh. The player can reconnect when it finds a single folder with the original game folder name and the expected track files. Move any local track index override with the game. For a renamed installation, reopen the game and add its tracks from the new location.
 
-### List available BGM files
-```bash
-cargo run -- list /path/to/bgm/files
-```
+The player remembers your library folder, volume, playback mode, last opened game, and selected track.
 
-### Play a specific file
-```bash
-cargo run -- play /path/to/bgm/file.mp3
-```
+Run the desktop player, then click **Open Game Folder** or drop a Touhou game executable, game folder, or BGM archive onto the window. The player reads the track index from the game's data archive and shows Music Room titles when available. Click a track to play it.
 
-### Play all files in a directory
-```bash
-cargo run -- play-all /path/to/bgm/files
-```
+~~~powershell
+cargo run
+~~~
 
-## Controls
+Keep the game data archive (such as `th08.dat`) beside the BGM archive (such as `thbgm.dat`). The player reads the original files in place. Trial editions may use `thbgm_tr.dat`.
 
-- Press `Ctrl+C` to stop playback
+For a standalone BGM archive, you can still use a same-named `.fmt` file next to it, drop both files together, or use **Track index override**.
 
-## Requirements
+## Playback
 
-- Rust 1.70 or later
-- Audio output device
+Click a track or press **Play** to start. Previous and Next follow the game or saved playlist you started playing from. Use the seek bar during playback or while paused. The loop marker shows where playback returns at the end of the track.
+
+- **Loop track** repeats the track indefinitely. Archive tracks with native loop points play the intro once, then repeat the loop section. Other tracks repeat from the start.
+- **Play once** plays the selected track and stops.
+- **Sequential** plays from the selected track to the end of the queue.
+- **Shuffle** plays the selected track first, then plays the remaining tracks in random order once each. Previous follows that order in reverse.
+
+| Shortcut | Action |
+| --- | --- |
+| **Space** | Play or pause |
+| **Ctrl+Left / Ctrl+Right** | Previous or next track. Use **Command** on macOS. |
+| **S** | Stop |
+| **F5** | Refresh the library |
+
+On Windows, system media controls support play, pause, stop, previous, and next during a playback session, including when another window has focus. You can also control the player from the Windows media panel.
+
+## Command line
+
+~~~powershell
+cargo run -- gui "C:\Games\Touhou\th08.exe"
+cargo run -- list "C:\Games\Touhou"
+cargo run -- play "C:\Games\Touhou\thbgm.dat" --track 3
+cargo run -- play "C:\Games\Touhou\thbgm.dat" --track 3 --once
+cargo run -- list "C:\Games\Touhou\thbgm.dat" --fmt "C:\Indexes\thbgm.fmt"
+cargo run -- play "C:\Music\track.flac"
+cargo run -- play-all "C:\Music"
+~~~
+
+Track numbers start at 1. Omit `--track` to start with the first track. Press Ctrl+C to stop command-line playback.
+
+Archive support covers ZWAV files with a 52-byte-record index and 16-bit PCM audio. Embedded indices can be read from PBG4, PBGZ, and THA1 game archives. Playback requires an audio output device.

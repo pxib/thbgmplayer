@@ -1,0 +1,235 @@
+use crate::player::{archive_playlist, PlaylistEntry};
+use std::collections::HashMap;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Default)]
+pub struct Collections {
+    pub favourites: Vec<SavedTrack>,
+    pub playlists: Vec<CustomPlaylist>,
+}
+
+#[derive(Clone)]
+pub struct CustomPlaylist {
+    pub name: String,
+    pub tracks: Vec<SavedTrack>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedTrack {
+    pub title: String,
+    path: PathBuf,
+    archive_track: String,
+    index: Option<PathBuf>,
+    game: Option<PathBuf>,
+}
+
+impl SavedTrack {
+    pub fn new(entry: &PlaylistEntry, game: Option<&Path>, index: Option<&Path>) -> Self {
+        let (archive_track, index) = match entry {
+            PlaylistEntry::Archive { track, .. } => (track.name.clone(), index.map(Path::to_owned)),
+            PlaylistEntry::File { .. } => (String::new(), None),
+        };
+        Self {
+            title: entry.name().replace('\0', ""),
+            path: entry.path().to_owned(),
+            archive_track,
+            index,
+            game: game.map(Path::to_owned),
+        }
+    }
+
+    pub fn location(&self) -> &Path {
+        self.game.as_deref().unwrap_or(&self.path)
+    }
+
+    pub fn matches(&self, entry: &PlaylistEntry, games: &[PathBuf]) -> bool {
+        let same_path = self.path == entry.path()
+            || self.game.as_deref().is_some_and(|old| {
+                !self.path.exists()
+                    && relocated_game(old, games).is_some_and(|new| {
+                        self.path
+                            .strip_prefix(old)
+                            .is_ok_and(|relative| new.join(relative) == entry.path())
+                    })
+            });
+        same_path
+            && match entry {
+                PlaylistEntry::Archive { track, .. } => self.archive_track == track.name,
+                PlaylistEntry::File { .. } => self.archive_track.is_empty(),
+            }
+    }
+}
+
+// When an installation moves, preserve the path relative to the game directory.
+// Leave ambiguous matches unavailable until the user chooses a narrower library.
+pub fn relocated_game<'a>(old: &Path, games: &'a [PathBuf]) -> Option<&'a Path> {
+    let name = old.file_name()?;
+    let mut matches = games.iter().filter(|game| game.file_name() == Some(name));
+    let game = matches.next()?;
+    matches.next().is_none().then_some(game.as_path())
+}
+
+type ArchiveCache = HashMap<(PathBuf, Option<PathBuf>), Vec<PlaylistEntry>>;
+
+pub fn resolve_tracks(tracks: &[SavedTrack], games: &[PathBuf]) -> Vec<Option<PlaylistEntry>> {
+    let mut archives = HashMap::new();
+    tracks
+        .iter()
+        .map(|track| {
+            resolve_track(track, &track.path, track.index.as_deref(), &mut archives).or_else(|| {
+                let old = track.game.as_deref()?;
+                let new = relocated_game(old, games)?;
+                let path = new.join(track.path.strip_prefix(old).ok()?);
+                let index = track.index.as_ref().map(|index| {
+                    index
+                        .strip_prefix(old)
+                        .map_or_else(|_| index.clone(), |relative| new.join(relative))
+                });
+                resolve_track(track, &path, index.as_deref(), &mut archives)
+            })
+        })
+        .collect()
+}
+
+fn resolve_track(
+    track: &SavedTrack,
+    path: &Path,
+    index: Option<&Path>,
+    archives: &mut ArchiveCache,
+) -> Option<PlaylistEntry> {
+    if track.archive_track.is_empty() {
+        return path.is_file().then(|| PlaylistEntry::File {
+            path: path.to_owned(),
+            title: Some(track.title.clone()),
+        });
+    }
+    archives
+        .entry((path.to_owned(), index.map(Path::to_owned)))
+        .or_insert_with(|| archive_playlist(path, index).unwrap_or_default())
+        .iter()
+        .find(|entry| entry.filename() == Some(track.archive_track.as_str()))
+        .cloned()
+}
+
+impl Collections {
+    pub fn load(path: &Path) -> io::Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(contents) => Self::decode(&contents)
+                .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "Invalid saved playlists")),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::write(&temporary, self.encode())?;
+        std::fs::rename(temporary, path)
+    }
+
+    fn encode(&self) -> String {
+        // NUL delimits fields so filenames and playlist names can contain newlines.
+        let mut contents = String::from("THBGM collections 1\0");
+        let mut push = |field: &str| {
+            contents.push_str(field);
+            contents.push('\0');
+        };
+        let mut section = |name: Option<&str>, tracks: &[SavedTrack]| {
+            if let Some(name) = name {
+                push("playlist");
+                push(name);
+            }
+            for track in tracks {
+                push("track");
+                push(&track.title);
+                push(&track.path.to_string_lossy());
+                push(&track.archive_track);
+                for path in [&track.index, &track.game] {
+                    push(
+                        &path
+                            .as_deref()
+                            .map(Path::to_string_lossy)
+                            .unwrap_or_default(),
+                    );
+                }
+            }
+        };
+        section(None, &self.favourites);
+        for playlist in &self.playlists {
+            section(Some(&playlist.name), &playlist.tracks);
+        }
+        contents
+    }
+
+    fn decode(contents: &str) -> Option<Self> {
+        let mut fields = contents.strip_suffix('\0')?.split('\0');
+        if fields.next()? != "THBGM collections 1" {
+            return None;
+        }
+        let mut result = Self::default();
+        while let Some(tag) = fields.next() {
+            match tag {
+                "playlist" => result.playlists.push(CustomPlaylist {
+                    name: fields.next()?.to_owned(),
+                    tracks: Vec::new(),
+                }),
+                "track" => {
+                    let optional_path =
+                        |path: &str| (!path.is_empty()).then(|| PathBuf::from(path));
+                    let track = SavedTrack {
+                        title: fields.next()?.to_owned(),
+                        path: PathBuf::from(fields.next()?),
+                        archive_track: fields.next()?.to_owned(),
+                        index: optional_path(fields.next()?),
+                        game: optional_path(fields.next()?),
+                    };
+                    result
+                        .playlists
+                        .last_mut()
+                        .map_or(&mut result.favourites, |p| &mut p.tracks)
+                        .push(track);
+                }
+                _ => return None,
+            }
+        }
+        Some(result)
+    }
+}
+
+pub fn settings_path() -> io::Result<PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name("collections.dat"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_playlist_order_and_titles_across_reload() {
+        let a = SavedTrack::new(&PlaylistEntry::file("Game A/track.wav".into()), None, None);
+        let b = SavedTrack::new(&PlaylistEntry::file("Game B/track.wav".into()), None, None);
+        let collections = Collections {
+            favourites: vec![b.clone()],
+            playlists: vec![CustomPlaylist {
+                name: "夜\nMix".to_owned(),
+                tracks: vec![a.clone(), b.clone()],
+            }],
+        };
+        let encoded = collections.encode();
+        let decoded = Collections::decode(&encoded).unwrap();
+        assert_eq!(decoded.favourites, std::slice::from_ref(&b));
+        assert_eq!(decoded.playlists[0].name, "夜\nMix");
+        assert_eq!(decoded.playlists[0].tracks, [a, b]);
+        assert!(Collections::decode(&encoded[..encoded.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn only_relocates_unambiguous_game_directories() {
+        let old = Path::new("old/Game");
+        let games = ["new/Game".into(), "new/Other".into()];
+        assert_eq!(relocated_game(old, &games), Some(Path::new("new/Game")));
+        let games = ["new/Game".into(), "other/Game".into()];
+        assert_eq!(relocated_game(old, &games), None);
+    }
+}

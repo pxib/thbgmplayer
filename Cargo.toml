@@ -10,10 +10,14 @@ clap = { version = "4", features = ["derive"] }
 eframe = "0.27"
 egui = "0.27"
 parking_lot = "0.12"
-thpatch = "0.2"
+# thpatch - not on crates.io, disabled for now
 byteorder = "1.5"
 encoding_rs = "0.8"
 hound = "3.5"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.54", features = ["Foundation", "Media", "Win32_Foundation", "Win32_System_Com", "Win32_System_WinRT", "Win32_UI_Shell"] }
 
 [build-dependencies]
 pkg-config = "0.3"

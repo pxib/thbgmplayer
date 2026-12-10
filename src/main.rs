@@ -1,14 +1,21 @@
+mod bgm;
+mod collections;
+mod game_data;
 mod gui;
+#[cfg(windows)]
+mod media_controls;
+mod playback;
 mod player;
+mod search;
 
 use clap::{Parser, Subcommand};
-use player::Player;
+use player::{archive_playlist, directory_playlist, Player, PlaylistEntry};
+use std::error::Error;
+use std::io;
 use std::path::PathBuf;
-use walkdir::WalkDir;
 
 #[derive(Parser)]
-#[command(name = "Touhou BGM Player")]
-#[command(about = "Play Touhou background music files", long_about = None)]
+#[command(about = "Play Touhou BGM archives and audio files")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -16,101 +23,129 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Open the GUI player (default)
-    Gui,
-    /// List all available BGM files
+    /// Open the desktop player (default)
+    Gui {
+        /// Open a game folder, game executable, or BGM archive
+        path: Option<PathBuf>,
+        /// Scan and remember this Touhou collection folder
+        #[arg(long)]
+        library: Option<PathBuf>,
+    },
+    /// List the tracks in an archive or audio files in a directory
     List {
         #[arg(default_value = ".")]
         path: PathBuf,
+        /// Override the .fmt file next to the archive
+        #[arg(long)]
+        fmt: Option<PathBuf>,
     },
-    /// Play a single BGM file
+    /// Play one audio file or one track from an archive
     Play {
         file: PathBuf,
+        /// Track number within an archive, starting at 1
+        #[arg(long)]
+        track: Option<usize>,
+        /// Override the .fmt file next to the archive
+        #[arg(long)]
+        fmt: Option<PathBuf>,
+        /// Play the archive track once instead of looping
+        #[arg(long)]
+        once: bool,
     },
-    /// Play all BGM files in a directory
+    /// Play all audio files in a directory sequentially
     PlayAll {
         #[arg(default_value = ".")]
         path: PathBuf,
     },
 }
 
-fn list_bgm_files(path: &PathBuf) {
-    let mut files: Vec<_> = WalkDir::new(path)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.path()
-                .extension()
-                .map(|ext| matches!(ext.to_str().unwrap_or(""), "mp3" | "wav" | "flac" | "ogg"))
-                .unwrap_or(false)
-        })
-        .collect();
-
-    files.sort_by_key(|e| e.path().to_path_buf());
-
-    if files.is_empty() {
-        println!("No BGM files found in {}", path.display());
-        return;
-    }
-
-    println!("Found {} BGM files:\n", files.len());
-    for (i, entry) in files.iter().enumerate() {
-        println!("{}. {}", i + 1, entry.path().display());
-    }
+fn input_error(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-fn play_file(path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
-    if !path.exists() {
-        eprintln!("File not found: {}", path.display());
-        return Ok(());
-    }
-    println!("Playing: {}", path.display());
-    let mut player = Player::new()?;
-    player.play(path)?;
-    println!("Press Ctrl+C to stop...");
-    std::thread::sleep(std::time::Duration::from_secs(u64::MAX));
-    Ok(())
-}
-
-fn play_all_in_directory(path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
-    let mut player = Player::new()?;
-    player.load_directory(path);
-
-    let state = player.state.lock().unwrap();
-    if state.playlist.is_empty() {
-        println!("No BGM files found in {}", path.display());
-        return Ok(());
-    }
-    let count = state.playlist.len();
-    let first = state.playlist[0].clone();
-    drop(state);
-
-    println!("Playing {} files. Press Ctrl+C to stop...\n", count);
-    player.play(&first)?;
-
-    std::thread::sleep(std::time::Duration::from_secs(u64::MAX));
-    Ok(())
-}
-
-fn main() {
-    let cli = Cli::parse();
-
-    match cli.command.unwrap_or(Commands::Gui) {
-        Commands::Gui => {
-            if let Err(e) = gui::run_gui() {
-                eprintln!("GUI error: {}", e);
+fn run(command: Commands) -> Result<(), Box<dyn Error>> {
+    match command {
+        Commands::Gui { path, library } => gui::run_gui(path, library)?,
+        Commands::List { path, fmt } => {
+            let archive = bgm::find_bgm_archive(&path)?;
+            let entries = if archive.is_some() || fmt.is_some() {
+                archive_playlist(archive.as_deref().unwrap_or(&path), fmt.as_deref())?
+            } else {
+                directory_playlist(&path)
+            };
+            if entries.is_empty() {
+                println!("No audio files found in {}", path.display());
+            }
+            for (i, entry) in entries.iter().enumerate() {
+                match entry {
+                    PlaylistEntry::File { path, title: None } => {
+                        println!("{}. {}", i + 1, path.display())
+                    }
+                    archive => println!("{}. {}", i + 1, archive.name()),
+                }
             }
         }
-        Commands::List { path } => list_bgm_files(&path),
-        Commands::Play { file } => {
-            if let Err(e) = play_file(&file) {
-                eprintln!("Error: {}", e);
-            }
+        Commands::Play {
+            file,
+            track,
+            fmt,
+            once,
+        } => {
+            let archive = bgm::find_bgm_archive(&file)?;
+            let entry = if archive.is_some() || fmt.is_some() {
+                let entries =
+                    archive_playlist(archive.as_deref().unwrap_or(&file), fmt.as_deref())?;
+                let number = track.unwrap_or(1);
+                number
+                    .checked_sub(1)
+                    .and_then(|index| entries.get(index))
+                    .cloned()
+                    .ok_or_else(|| {
+                        input_error(&format!(
+                            "Track number must be between 1 and {}",
+                            entries.len()
+                        ))
+                    })?
+            } else {
+                if track.is_some() {
+                    return Err(input_error("--track requires a BGM archive").into());
+                }
+                PlaylistEntry::file(file)
+            };
+            let mut player = Player::new()?;
+            player.play(
+                &entry,
+                !once && matches!(entry, PlaylistEntry::Archive { .. }),
+            )?;
+            println!("Playing {}. Press Ctrl+C to stop.", entry.name());
+            player.wait();
         }
         Commands::PlayAll { path } => {
-            if let Err(e) = play_all_in_directory(&path) {
-                eprintln!("Error: {}", e);
+            let entries = directory_playlist(&path);
+            if entries.is_empty() {
+                println!("No audio files found in {}", path.display());
+                return Ok(());
             }
+            let mut player = Player::new()?;
+            for entry in entries {
+                player.play(&entry, false)?;
+                println!("Playing {}. Press Ctrl+C to stop.", entry.name());
+                player.wait();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() -> std::process::ExitCode {
+    match run(Cli::parse().command.unwrap_or(Commands::Gui {
+        path: None,
+        library: None,
+    })) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::ExitCode::FAILURE
         }
     }
 }
