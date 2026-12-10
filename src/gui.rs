@@ -1265,19 +1265,19 @@ impl eframe::App for TouhouPlayerApp {
                         }
                     });
                 self.change_playback_mode(mode);
-            });
 
-            let volume = ui.add(
-                egui::Slider::new(&mut self.volume_percent, 0..=100)
-                    .text("Volume")
-                    .suffix("%"),
-            );
-            if volume.changed() {
-                self.handle_playback(Command::Volume(self.volume_percent));
-            }
-            if (volume.changed() && !volume.dragged()) || volume.drag_stopped() {
-                self.save_settings();
-            }
+                let volume = ui.add(
+                    egui::Slider::new(&mut self.volume_percent, 0..=100)
+                        .text("Volume")
+                        .suffix("%"),
+                );
+                if volume.changed() {
+                    self.handle_playback(Command::Volume(self.volume_percent));
+                }
+                if (volume.changed() && !volume.dragged()) || volume.drag_stopped() {
+                    self.save_settings();
+                }
+            });
 
             if !self.status.is_empty() {
                 ui.label(&self.status);
