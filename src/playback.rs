@@ -169,6 +169,7 @@ pub enum Command {
     Mode(PlaybackMode),
     Settings(PlaybackSettings),
     SpiritWorld(bool),
+    OutputDevice(Option<String>),
     Shutdown,
 }
 
@@ -190,6 +191,7 @@ impl Transport {
         volume: u8,
         mode: PlaybackMode,
         settings: PlaybackSettings,
+        output_device: Option<String>,
         #[cfg(windows)] window: Option<windows::Win32::Foundation::HWND>,
     ) -> io::Result<Self> {
         let (requests, receiver) = mpsc::channel::<Request>();
@@ -208,6 +210,7 @@ impl Transport {
                     volume,
                     mode,
                     settings,
+                    output_device,
                     notice: None,
                 };
                 #[cfg(windows)]
@@ -342,6 +345,7 @@ struct Playback {
     volume: u8,
     mode: PlaybackMode,
     settings: PlaybackSettings,
+    output_device: Option<String>,
     notice: Option<String>,
 }
 
@@ -382,7 +386,8 @@ impl Playback {
         if let Some(player) = &mut self.player {
             player.play(entry, options).map_err(play_error)?;
         } else {
-            let mut player = Player::new().map_err(|error| error.to_string())?;
+            let mut player = Player::new_with_device(self.output_device.as_deref())
+                .map_err(|error| error.to_string())?;
             player.set_volume(f32::from(self.volume) / 100.0);
             player.play(entry, options).map_err(play_error)?;
             self.player = Some(player);
@@ -520,6 +525,25 @@ impl Playback {
                     player.set_spirit_world(enabled);
                 }
             }
+            Command::OutputDevice(device) => {
+                let previous = self.output_device.clone();
+                let position = self.player.as_ref().and_then(Player::timeline).map(|timeline| timeline.position()).unwrap_or(0.0);
+                let paused = self.paused();
+                self.output_device = device;
+                if let Some(queue) = &self.queue {
+                    let entry = queue.entries[queue.index].clone();
+                    self.player = None;
+                    if let Err(error) = self.start_track(&entry) {
+                        self.output_device = previous;
+                        self.player = None;
+                        return Err(error);
+                    }
+                    if position > 0.0 {
+                        self.player.as_mut().unwrap().seek(position).map_err(|error| error.to_string())?;
+                    }
+                    if paused { self.player.as_ref().unwrap().pause(); }
+                }
+            }
             Command::Shutdown => unreachable!("handled by the playback thread"),
         }
         Ok(())
@@ -570,6 +594,7 @@ mod tests {
             0,
             PlaybackMode::Loop,
             PlaybackSettings::default(),
+            None,
             #[cfg(windows)]
             None,
         )
@@ -626,6 +651,7 @@ mod tests {
             0,
             PlaybackMode::Once,
             PlaybackSettings::default(),
+            None,
             #[cfg(windows)]
             None,
         )

@@ -292,6 +292,8 @@ mod tests {
             PlaybackMode::Loop,
             crate::playback::PlaybackSettings::default(),
             None,
+            #[cfg(windows)]
+            None,
         )
         .unwrap();
         transport

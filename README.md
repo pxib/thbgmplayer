@@ -1,6 +1,6 @@
 # Touhou BGM Player
 
-A Rust desktop and command-line player for Touhou ZWAV music archives. It streams tracks directly from the archive and uses the native loop points from the track index. The player also supports MP3, WAV, FLAC, and OGG files.
+A Rust desktop and command-line player for Touhou music. It streams tracks directly from game archives and uses the native loop points when available. The player also supports MP3, WAV, FLAC, and OGG files.
 
 ## Open a game
 
@@ -25,6 +25,24 @@ cargo run
 Keep the game data archive (such as `th08.dat`) beside the BGM archive (such as `thbgm.dat`). The player reads the original files in place. Trial editions may use `thbgm_tr.dat`.
 
 For a standalone BGM archive, place a same-named `.fmt` file next to it, drop both files together, or set **Track index override** under **Open Game Folder… → Advanced**.
+
+## Twilight Frontier collaborations
+
+Open the game folder, executable, or music archive. Playback, seeking, and export read the original WAV or Vorbis members directly. Keep any companion PAK beside the main PAK to include its additional or updated tracks.
+
+| Game | Music archive |
+| --- | --- |
+| TH7.5 · Immaterial and Missing Power | `th075bgm.dat` |
+| TH10.5 · Scarlet Weather Rhapsody | `th105b.dat` |
+| TH12.3 · Hisoutensoku | `th123b.dat` |
+| TH13.5 · Hopeless Masquerade | `th135.pak`, `th135b.pak` |
+| TH14.5 · Urban Legend in Limbo | `th145.pak`, `th145b.pak` |
+| TH15.5 · Antinomy of Common Flowers | `th155.pak`, `th155b.pak` |
+| TH17.5 · Sunken Fossil World | `data.cga` |
+
+Hisoutensoku lists the tracks shipped in its own archive. Open Scarlet Weather Rhapsody for the tracks shared by the two games. The TH15.5 playlist omits the `_20.ogg` stage-select previews.
+
+Track lists show the Japanese Music Room titles. Titles and commentary from the game catalogs take precedence over the bundled title mappings.
 
 ## PC-98 music
 
@@ -112,4 +130,4 @@ cargo run -- play "C:\Games\PC98\GAMES\th04j.hdi" --track 1
 
 Track numbers start at 1. Omit `--track` to start with the first track. Both `play` and `play-all` accept `--loop-count` with a positive integer or `infinite`, and `--fade-out` with a duration in seconds. Use `--once` for a single pass in `play`. Press Ctrl+C to stop command-line playback.
 
-Archive support covers ZWAV files with a 52-byte-record index and 16-bit PCM audio. Embedded indices can be read from PBG4, PBGZ, and THA1 game archives. Playback requires an audio output device.
+ZWAV support covers files with a 52-byte-record index and 16-bit PCM audio. Embedded indices can be read from PBG4, PBGZ, and THA1 game archives. Playback requires an audio output device.

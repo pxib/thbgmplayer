@@ -1,6 +1,7 @@
-use crate::bgm::{self, ArchiveSource, SpiritSource, Track};
+use crate::bgm::{self, SpiritSource, Track};
 use crate::{pc98, pmd};
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
+use cpal::traits::{DeviceTrait, HostTrait};
 use std::fs::File;
 use std::io::BufReader;
 use std::num::NonZeroU32;
@@ -139,6 +140,16 @@ pub fn archive_playlist(path: &Path, index: Option<&Path>) -> std::io::Result<Ve
             .collect());
     }
     let tracks = bgm::load_tracks(path, index)?;
+    if crate::tasofro::Game::from_archive(path).is_some() {
+        return Ok(tracks
+            .into_iter()
+            .map(|track| PlaylistEntry::Archive {
+                path: path.to_owned(),
+                track,
+                alternate: None,
+            })
+            .collect());
+    }
     let names: std::collections::HashMap<_, _> = tracks
         .iter()
         .map(|track| (track.name.to_ascii_lowercase(), track))
@@ -222,7 +233,19 @@ pub struct Player {
 
 impl Player {
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let (stream, stream_handle) = OutputStream::try_default()?;
+        Self::new_with_device(None)
+    }
+
+    pub fn new_with_device(device_name: Option<&str>) -> Result<Self, Box<dyn std::error::Error>> {
+        let (stream, stream_handle) = if let Some(name) = device_name {
+            let device = cpal::default_host()
+                .output_devices()?
+                .find(|device| device.name().is_ok_and(|candidate| candidate == name))
+                .ok_or_else(|| format!("Output device '{name}' is unavailable"))?;
+            OutputStream::try_from_device(&device)?
+        } else {
+            OutputStream::try_default()?
+        };
         Ok(Self {
             sink: None,
             playback: None,
@@ -231,6 +254,18 @@ impl Player {
             stream_handle,
             _stream: stream,
         })
+    }
+
+    pub fn output_devices() -> Vec<String> {
+        let mut devices: Vec<_> = cpal::default_host()
+            .output_devices()
+            .into_iter()
+            .flatten()
+            .filter_map(|device| device.name().ok())
+            .collect();
+        devices.sort();
+        devices.dedup();
+        devices
     }
 
     pub fn play(
@@ -286,7 +321,7 @@ impl Player {
                     arrangement = Some(selected);
                     Timeline::append(&sink, source, frame, bounds, segment)
                 } else {
-                    let source = ArchiveSource::open_at(path, normal, looping, frame)?;
+                    let source = bgm::TrackSource::open_at(path, normal, looping, frame)?;
                     Timeline::append(&sink, source, frame, bounds, segment)
                 }
             }

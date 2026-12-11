@@ -10,6 +10,7 @@ pub struct ExportDialog {
     entries: Arc<[PlaylistEntry]>,
     folder: String,
     format: Format,
+    bitrate: u16,
     loops: String,
     fade: String,
     state: State,
@@ -40,6 +41,7 @@ impl Default for ExportDialog {
             entries: Arc::default(),
             folder: String::new(),
             format: Format::default(),
+            bitrate: 192,
             loops: "1".into(),
             fade: "0".into(),
             state: State::Closed,
@@ -191,11 +193,22 @@ impl ExportDialog {
             egui::ComboBox::from_id_source("audio_export_format")
                 .selected_text(self.format.label())
                 .show_ui(ui, |ui| {
-                    for format in [Format::Wav, Format::Flac] {
+                    for format in [Format::Wav, Format::Flac, Format::Mp3] {
                         ui.selectable_value(&mut self.format, format, format.label());
                     }
                 });
             ui.end_row();
+            if self.format == Format::Mp3 {
+                ui.label("MP3 bitrate");
+                egui::ComboBox::from_id_source("audio_export_bitrate")
+                    .selected_text(format!("{} kbps", self.bitrate))
+                    .show_ui(ui, |ui| {
+                        for bitrate in [128, 192, 256, 320] {
+                            ui.selectable_value(&mut self.bitrate, bitrate, format!("{bitrate} kbps"));
+                        }
+                    });
+                ui.end_row();
+            }
             ui.label("Loop count")
                 .on_hover_text("A count of 1 includes the intro and one loop pass.");
             ui.add(egui::TextEdit::singleline(&mut self.loops).desired_width(70.0));
@@ -239,6 +252,7 @@ impl ExportDialog {
             .zip(fade.ok())
             .map(|(passes, fade_seconds)| Options {
                 format: self.format,
+                bitrate: self.bitrate,
                 passes,
                 fade_seconds,
             });

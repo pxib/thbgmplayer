@@ -1,6 +1,7 @@
-//! Track indexing and PCM streaming for Touhou ZWAV archives.
+//! Track indexing and audio streaming for Touhou archives.
 
 use crate::game_data::GameData;
+use crate::{archive_vorbis, tasofro};
 use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
 use encoding_rs::SHIFT_JIS;
 use rodio::Source;
@@ -17,6 +18,13 @@ use std::time::Duration;
 const HEADER_SIZE: u64 = 16;
 const RECORD_SIZE: usize = 52;
 
+#[derive(Clone, Copy, Debug)]
+enum Storage {
+    Zwav,
+    Wave,
+    Vorbis(tasofro::Member, Option<&'static str>),
+}
+
 #[derive(Clone, Debug)]
 pub struct Track {
     pub name: String,
@@ -27,9 +35,79 @@ pub struct Track {
     total_bytes: u64,
     channels: u16,
     sample_rate: u32,
+    storage: Storage,
 }
 
 impl Track {
+    pub(crate) fn wave(
+        name: String,
+        offset: u64,
+        bytes: u64,
+        channels: u16,
+        rate: u32,
+        points: Option<(u64, u64)>,
+    ) -> io::Result<Self> {
+        let frame_bytes = u64::from(channels) * 2;
+        if bytes % frame_bytes != 0 {
+            return Err(invalid(format!("{name}: incomplete PCM frame")));
+        }
+        let mut track = Self::member(
+            name,
+            channels,
+            rate,
+            bytes / frame_bytes,
+            points,
+            Storage::Wave,
+        )?;
+        track.offset = offset;
+        Ok(track)
+    }
+
+    pub(crate) fn vorbis(
+        name: String,
+        member: tasofro::Member,
+        secondary: Option<&'static str>,
+        info: archive_vorbis::Info,
+        points: Option<(u64, u64)>,
+    ) -> io::Result<Self> {
+        Self::member(
+            name,
+            info.channels,
+            info.rate,
+            info.frames,
+            points,
+            Storage::Vorbis(member, secondary),
+        )
+    }
+
+    fn member(
+        name: String,
+        channels: u16,
+        sample_rate: u32,
+        frames: u64,
+        points: Option<(u64, u64)>,
+        storage: Storage,
+    ) -> io::Result<Self> {
+        let (intro, end) = points.unwrap_or((frames, frames));
+        let frame_bytes = u64::from(channels) * 2;
+        if end == 0 || frames > u64::MAX / frame_bytes || end > frames || intro > end {
+            return Err(invalid(format!(
+                "{name}: invalid audio or loop boundaries ({intro}..{end}, {frames} frames)"
+            )));
+        }
+        Ok(Self {
+            name,
+            title: None,
+            commentary: None,
+            offset: 0,
+            intro_bytes: intro * frame_bytes,
+            total_bytes: end * frame_bytes,
+            channels,
+            sample_rate,
+            storage,
+        })
+    }
+
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
@@ -52,6 +130,12 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 pub fn load_tracks(archive: &Path, index: Option<&Path>) -> io::Result<Vec<Track>> {
+    if let Some(game) = tasofro::Game::from_archive(archive) {
+        if index.is_some() {
+            return Err(invalid("Track index overrides apply to ZWAV archives"));
+        }
+        return tasofro::load_tracks(archive, game);
+    }
     let mut file = File::open(archive)?;
     let archive_len = file.metadata()?.len();
     if archive_len < HEADER_SIZE {
@@ -64,7 +148,10 @@ pub fn load_tracks(archive: &Path, index: Option<&Path>) -> io::Result<Vec<Track
     }
 
     let mut external_tracks = if let Some(index) = index {
-        Some(parse_index(BufReader::new(File::open(index)?), archive_len)?)
+        Some(parse_index(
+            BufReader::new(File::open(index)?),
+            archive_len,
+        )?)
     } else {
         match File::open(archive.with_extension("fmt")) {
             Ok(file) => Some(parse_index(BufReader::new(file), archive_len)?),
@@ -91,12 +178,14 @@ pub fn load_tracks(archive: &Path, index: Option<&Path>) -> io::Result<Vec<Track
     while game_stem.len() > 4 && game_stem.ends_with('0') {
         game_stem.pop();
     }
-    let mut archives = match dat_files(folder) {
+    let mut archives = match archive_files(folder) {
         Ok(archives) => archives,
         Err(_) if external_tracks.is_some() => Vec::new(),
         Err(error) => return Err(error),
     };
-    archives.retain(|path| !is_bgm_filename(path) && path != archive);
+    archives.retain(|path| {
+        !is_bgm_filename(path) && path != archive && tasofro::Game::from_archive(path).is_none()
+    });
     let candidate_name = |path: &Path| {
         path.file_stem()
             .and_then(|stem| stem.to_str())
@@ -142,7 +231,7 @@ pub fn load_tracks(archive: &Path, index: Option<&Path>) -> io::Result<Vec<Track
     }))
 }
 
-fn dat_files(folder: &Path) -> io::Result<Vec<PathBuf>> {
+fn archive_files(folder: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(std::fs::read_dir(folder)?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
@@ -165,6 +254,12 @@ pub fn find_bgm_archive(path: &Path) -> io::Result<Option<PathBuf>> {
         return crate::pc98::japanese_source(path).map(Some);
     }
     if is_archive_path(path) {
+        if let Some(game) = tasofro::Game::from_archive(path) {
+            let folder = path.parent().unwrap_or(Path::new("."));
+            return Ok(Some(
+                game.primary(folder).unwrap_or_else(|| path.to_owned()),
+            ));
+        }
         if is_bgm_filename(path) {
             return Ok(Some(path.to_owned()));
         }
@@ -190,7 +285,7 @@ pub fn find_bgm_archive(path: &Path) -> io::Result<Option<PathBuf>> {
             .filter(|dir| !dir.as_os_str().is_empty())
             .unwrap_or(Path::new("."))
     };
-    let files = dat_files(folder)?;
+    let files = archive_files(folder)?;
     let mut names = ["thbgm.dat", "thbgm_tr.dat", "albgm.dat"];
     if path
         .file_stem()
@@ -209,6 +304,7 @@ pub fn find_bgm_archive(path: &Path) -> io::Result<Option<PathBuf>> {
                 })
                 .cloned()
         })
+        .or_else(|| tasofro::find_archive(&files, path))
         .or_else(|| is_archive_path(path).then(|| path.to_owned())))
 }
 
@@ -255,6 +351,11 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
         let Some(archive) = find_bgm_archive(directory).ok().flatten() else {
             continue;
         };
+        if let Some(game) = tasofro::Game::from_archive(&archive) {
+            games.push((game.number(), directory.to_owned()));
+            directories.skip_current_dir();
+            continue;
+        }
         let mut header = [0; HEADER_SIZE as usize];
         if File::open(archive)
             .and_then(|mut file| file.read_exact(&mut header))
@@ -321,7 +422,7 @@ pub fn classic_music_room(folder: &Path) -> HashMap<String, MusicRoomTrack> {
     } else {
         return HashMap::new();
     };
-    for path in dat_files(folder).unwrap_or_default() {
+    for path in archive_files(folder).unwrap_or_default() {
         if let Ok(mut data) = GameData::open(&path) {
             for member in data.music_member("musiccmt.txt").unwrap_or_default() {
                 let tracks = music_room_tracks(&member);
@@ -370,7 +471,7 @@ pub fn classic_loop(path: &Path) -> io::Result<Option<(u64, u64)>> {
             .file_name()
             .is_some_and(|name| name.eq_ignore_ascii_case("bgm"))
     })) {
-        for archive in dat_files(folder).unwrap_or_default() {
+        for archive in archive_files(folder).unwrap_or_default() {
             if let Ok(mut data) = GameData::open(&archive) {
                 if let Some(member) = data.music_member(&name)?.first() {
                     return parse(member);
@@ -523,6 +624,7 @@ fn parse_index(mut reader: impl Read, archive_len: u64) -> io::Result<Vec<Track>
             total_bytes,
             channels,
             sample_rate,
+            storage: Storage::Zwav,
         });
     }
     if tracks.is_empty() {
@@ -534,6 +636,68 @@ fn parse_index(mut reader: impl Read, archive_len: u64) -> io::Result<Vec<Track>
 pub fn is_archive_path(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("dat"))
+        || tasofro::Game::from_archive(path).is_some()
+}
+
+pub enum TrackSource {
+    Pcm(ArchiveSource),
+    Vorbis(Box<archive_vorbis::VorbisSource>),
+}
+
+impl TrackSource {
+    pub fn open_at(path: &Path, track: &Track, looping: bool, frame: u64) -> io::Result<Self> {
+        if let Storage::Vorbis(member, secondary) = track.storage {
+            let repeat = looping.then(|| track.loop_frame().unwrap_or(0));
+            Ok(Self::Vorbis(Box::new(archive_vorbis::VorbisSource::open(
+                path,
+                member,
+                secondary,
+                track.frames(),
+                repeat,
+                frame,
+            )?)))
+        } else {
+            ArchiveSource::open_at(path, track, looping, frame).map(Self::Pcm)
+        }
+    }
+}
+
+impl Iterator for TrackSource {
+    type Item = i16;
+
+    fn next(&mut self) -> Option<i16> {
+        match self {
+            Self::Pcm(source) => source.next(),
+            Self::Vorbis(source) => source.next(),
+        }
+    }
+}
+
+impl Source for TrackSource {
+    fn current_frame_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> u16 {
+        match self {
+            Self::Pcm(source) => source.channels(),
+            Self::Vorbis(source) => source.channels(),
+        }
+    }
+
+    fn sample_rate(&self) -> u32 {
+        match self {
+            Self::Pcm(source) => source.sample_rate(),
+            Self::Vorbis(source) => source.sample_rate(),
+        }
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        match self {
+            Self::Pcm(source) => source.total_duration(),
+            Self::Vorbis(source) => source.total_duration(),
+        }
+    }
 }
 
 pub struct ArchiveSource<R = BufReader<File>> {
@@ -547,10 +711,12 @@ impl ArchiveSource {
     pub fn open_at(path: &Path, track: &Track, looping: bool, frame: u64) -> io::Result<Self> {
         let mut reader = BufReader::new(File::open(path)?);
         let mut magic = [0; 4];
-        reader.read_exact(&mut magic)?;
-        if &magic != b"ZWAV"
-            || reader.get_ref().metadata()?.len() < track.offset + track.total_bytes
-        {
+        let mut valid = true;
+        if matches!(track.storage, Storage::Zwav) {
+            reader.read_exact(&mut magic)?;
+            valid = &magic == b"ZWAV";
+        }
+        if !valid || reader.get_ref().metadata()?.len() < track.offset + track.total_bytes {
             return Err(invalid(
                 "The BGM archive changed since the tracks were loaded. Refresh the library.",
             ));
@@ -790,6 +956,7 @@ mod tests {
             sample_rate,
             intro_bytes,
             total_bytes,
+            storage: Storage::Zwav,
         };
         let pcm = |samples: &[i16]| {
             Cursor::new(

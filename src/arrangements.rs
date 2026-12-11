@@ -114,6 +114,11 @@ fn original_key(entry: &PlaylistEntry) -> Option<(String, String)> {
     if let PlaylistEntry::Pc98 { path, .. } = entry {
         return Some((format!("th{:02}", pc98::game_number(path)?), stem));
     }
+    if let PlaylistEntry::Archive { path, .. } = entry {
+        if let Some(game) = crate::tasofro::Game::from_archive(path) {
+            return Some((game.code().to_owned(), stem));
+        }
+    }
     // Use one composition ID for the normal and Spirit World versions.
     if matches!(
         entry,

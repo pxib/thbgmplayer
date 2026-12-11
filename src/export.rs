@@ -1,4 +1,4 @@
-use crate::bgm::{self, ArchiveSource};
+use crate::bgm::{self, TrackSource};
 use crate::player::{fade_sample, frame_at, PlaylistEntry};
 use crate::pmd;
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
@@ -20,6 +20,7 @@ pub enum Format {
     #[default]
     Wav,
     Flac,
+    Mp3,
 }
 
 impl Format {
@@ -27,6 +28,7 @@ impl Format {
         match self {
             Self::Wav => "WAV",
             Self::Flac => "FLAC",
+            Self::Mp3 => "MP3",
         }
     }
 }
@@ -34,6 +36,7 @@ impl Format {
 #[derive(Clone, Copy)]
 pub struct Options {
     pub format: Format,
+    pub bitrate: u16,
     pub passes: NonZeroU32,
     pub fade_seconds: f64,
 }
@@ -282,7 +285,7 @@ fn export_one(
         .and_then(|frames| frames.checked_add(audio.loop_frame))
         .ok_or_else(|| io::Error::other("Export duration is too long"))?;
     let fade = frame_at(options.fade_seconds, audio.rate).min(frames);
-    let mut encoder = Encoder::new(&scratch, options.format, &audio, frames)?;
+    let mut encoder = Encoder::new(&scratch, options.format, options.bitrate, &audio, frames)?;
     let mut position = 0;
     let mut last_update = Instant::now();
     progress(Some(0.0));
@@ -420,7 +423,7 @@ impl<'a> Audio<'a> {
         check_cancel(cancel)?;
         let audio = match entry {
             PlaylistEntry::Archive { path, track, .. } => {
-                let source = ArchiveSource::open_at(path, track, false, 0)?;
+                let source = TrackSource::open_at(path, track, false, 0)?;
                 Self {
                     input: Input::Archive(path, track),
                     channels: source.channels(),
@@ -487,7 +490,7 @@ impl<'a> Audio<'a> {
     fn open(&self, frame: u64) -> io::Result<Box<dyn FnMut() -> io::Result<i16>>> {
         match &self.input {
             Input::Archive(path, track) => {
-                let mut source = ArchiveSource::open_at(path, track, false, frame)?;
+                let mut source = TrackSource::open_at(path, track, false, frame)?;
                 Ok(Box::new(move || {
                     source
                         .next()
@@ -573,10 +576,11 @@ fn decode(
 enum Encoder {
     Wav(hound::WavWriter<BufWriter<File>>),
     Flac(Flac),
+    Mp3(Flac),
 }
 
 impl Encoder {
-    fn new(scratch: &Scratch, format: Format, audio: &Audio<'_>, frames: u64) -> io::Result<Self> {
+    fn new(scratch: &Scratch, format: Format, bitrate: u16, audio: &Audio<'_>, frames: u64) -> io::Result<Self> {
         let output = scratch.path.join("output");
         match format {
             Format::Wav => {
@@ -604,6 +608,7 @@ impl Encoder {
                 }
                 Flac::new(scratch, output, audio.channels, audio.rate).map(Self::Flac)
             }
+            Format::Mp3 => Flac::new_mp3(scratch, output, audio.channels, audio.rate, bitrate).map(Self::Mp3),
         }
     }
 
@@ -627,6 +632,11 @@ impl Encoder {
                     .write_all(&flac.bytes)
                     .map_err(|error| flac.error(error))
             }
+            Self::Mp3(flac) => {
+                flac.bytes.clear();
+                for &sample in samples { flac.bytes.extend_from_slice(&sample.to_le_bytes()); }
+                flac.child.stdin.as_mut().unwrap().write_all(&flac.bytes).map_err(|error| flac.error(error))
+            }
         }
     }
 
@@ -634,6 +644,7 @@ impl Encoder {
         match self {
             Self::Wav(writer) => writer.finalize().map_err(io::Error::other),
             Self::Flac(mut flac) => flac.finish(cancel),
+            Self::Mp3(mut flac) => flac.finish(cancel),
         }
     }
 }
@@ -646,6 +657,14 @@ struct Flac {
 
 impl Flac {
     fn new(scratch: &Scratch, output: PathBuf, channels: u16, rate: u32) -> io::Result<Self> {
+        Self::new_encoded(scratch, output, channels, rate, "flac", None)
+    }
+
+    fn new_mp3(scratch: &Scratch, output: PathBuf, channels: u16, rate: u32, bitrate: u16) -> io::Result<Self> {
+        Self::new_encoded(scratch, output, channels, rate, "libmp3lame", Some(bitrate))
+    }
+
+    fn new_encoded(scratch: &Scratch, output: PathBuf, channels: u16, rate: u32, codec: &str, bitrate: Option<u16>) -> io::Result<Self> {
         let log = scratch.path.join("ffmpeg.log");
         let mut command = Command::new("ffmpeg");
         command
@@ -662,7 +681,9 @@ impl Flac {
             .arg(rate.to_string())
             .arg("-ac")
             .arg(channels.to_string())
-            .args(["-i", "pipe:0", "-c:a", "flac", "-f", "flac"])
+            .args(["-i", "pipe:0", "-c:a", codec]);
+        if let Some(bitrate) = bitrate { command.args(["-b:a", &format!("{bitrate}k")]); }
+        command.args(["-f", if codec == "flac" { "flac" } else { "mp3" }])
             .arg(output)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -773,6 +794,7 @@ mod tests {
     fn options(format: Format) -> Options {
         Options {
             format,
+            bitrate: 192,
             passes: NonZeroU32::new(2).unwrap(),
             fade_seconds: 3.0 / 8000.0,
         }

@@ -1,3 +1,4 @@
+mod archive_vorbis;
 mod arrangements;
 mod bgm;
 mod collections;
@@ -12,6 +13,7 @@ mod playback;
 mod player;
 mod pmd;
 mod search;
+mod tasofro;
 
 use clap::{Args, Parser, Subcommand};
 use player::{archive_playlist, directory_playlist, PlayOptions, Player, PlaylistEntry};

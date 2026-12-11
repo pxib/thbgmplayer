@@ -49,6 +49,8 @@ struct TouhouPlayerApp {
     current_index: usize,
     playback_mode: PlaybackMode,
     playback_settings: PlaybackSettings,
+    output_device: Option<String>,
+    saved_output_device: Option<String>,
     reveal_selection: bool,
     seek_preview: Option<f64>,
     status: String,
@@ -258,6 +260,7 @@ impl TouhouPlayerApp {
                     self.volume_percent,
                     self.playback_mode,
                     self.playback_settings,
+                    self.output_device.clone(),
                     #[cfg(windows)]
                     None,
                 )
@@ -531,6 +534,7 @@ impl TouhouPlayerApp {
             selection: self.loaded_input.clone(),
             playback_mode: self.playback_mode,
             playback_settings: self.playback_settings,
+            output_device: self.output_device.clone(),
         };
         if let Err(error) = player_settings_path().and_then(|path| settings.save(&path)) {
             self.status = format!("Could not save player settings: {error}");
@@ -795,6 +799,22 @@ impl TouhouPlayerApp {
                 }
                 ui.separator();
                 ui.heading("Playback");
+                let devices = crate::player::Player::output_devices();
+                let selected = self.output_device.as_deref().unwrap_or("System default");
+                egui::ComboBox::from_label("Audio output device")
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.output_device, None, "System default");
+                        for device in devices {
+                            ui.selectable_value(&mut self.output_device, Some(device.clone()), device);
+                        }
+                    });
+                if self.output_device != self.saved_output_device {
+                    match self.send_playback(Command::OutputDevice(self.output_device.clone())) {
+                        Ok(()) => { self.saved_output_device = self.output_device.clone(); self.save_settings(); }
+                        Err(error) => { self.status = error; self.output_device = self.saved_output_device.clone(); }
+                    }
+                }
                 self.playback_options(ui);
             });
         self.settings_open = open;
@@ -1910,11 +1930,12 @@ struct PlayerSettings {
     selection: Option<GameSelection>,
     playback_mode: PlaybackMode,
     playback_settings: PlaybackSettings,
+    output_device: Option<String>,
 }
 
 impl PlayerSettings {
     fn decode(contents: &str) -> Option<Self> {
-        let mut fields = contents.splitn(4, '\n');
+        let mut fields = contents.splitn(5, '\n');
         let mut header = fields.next()?.split('\t');
         let volume_and_mode = header.next()?;
         let (volume, mode) = volume_and_mode
@@ -1938,6 +1959,7 @@ impl PlayerSettings {
                 .map_or(FadeOut::Disabled, FadeOut::Preset),
             None => FadeOut::Disabled,
         };
+        let output_device = header.next().filter(|name| !name.is_empty()).map(str::to_owned);
         let volume = volume.parse::<u8>().ok()?.min(100);
         let playback_mode = PlaybackMode::ALL
             .into_iter()
@@ -1958,6 +1980,7 @@ impl PlayerSettings {
             selection,
             playback_mode,
             playback_settings: PlaybackSettings { loops, fade },
+            output_device,
         })
     }
 
@@ -1987,9 +2010,10 @@ impl PlayerSettings {
         };
         // The byte length keeps the path fields unambiguous, even with embedded newlines.
         format!(
-            "{} {}\t{loops}\t{fade}\n{track}\n{}\n{index}{path}",
+            "{} {}\t{loops}\t{fade}\t{}\n{track}\n{}\n{index}{path}",
             self.volume,
             self.playback_mode.label(),
+            self.output_device.as_deref().unwrap_or(""),
             index.len()
         )
     }
@@ -2031,6 +2055,8 @@ pub fn run_gui(path: Option<PathBuf>, library: Option<PathBuf>) -> Result<(), ef
                     .map_or_else(PlaybackSettings::default, |settings| {
                         settings.playback_settings
                     }),
+                output_device: settings.as_ref().and_then(|settings| settings.output_device.clone()),
+                saved_output_device: settings.as_ref().and_then(|settings| settings.output_device.clone()),
                 ..TouhouPlayerApp::default()
             };
             match collections::settings_path().and_then(|path| Collections::load(&path)) {
@@ -2057,6 +2083,7 @@ pub fn run_gui(path: Option<PathBuf>, library: Option<PathBuf>) -> Result<(), ef
                 app.volume_percent,
                 app.playback_mode,
                 app.playback_settings,
+                app.output_device.clone(),
                 #[cfg(windows)]
                 hwnd(cc),
             ) {
@@ -2426,6 +2453,7 @@ mod tests {
                 loops: LoopCount::Finite(NonZeroU32::new(3).unwrap()),
                 fade: FadeOut::Custom(2.5),
             },
+            output_device: Some("Speakers".to_owned()),
             selection: Some(GameSelection {
                 path: PathBuf::from("東方/thbgm.dat"),
                 index_path: Some(PathBuf::from("曲目/thbgm.fmt")),
@@ -2437,6 +2465,7 @@ mod tests {
         assert_eq!(restored.selection, settings.selection);
         assert_eq!(restored.playback_mode, PlaybackMode::Shuffle);
         assert_eq!(restored.playback_settings, settings.playback_settings);
+        assert_eq!(restored.output_device, settings.output_device);
         assert_eq!(
             PlayerSettings::decode("25\n0\n0\n").unwrap().playback_mode,
             PlaybackMode::Loop
