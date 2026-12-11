@@ -26,6 +26,8 @@ struct TouhouPlayerApp {
     ctx: egui::Context,
     #[cfg(windows)]
     window: Option<windows::Win32::Foundation::HWND>,
+    #[cfg(windows)]
+    minimize_to_tray: bool,
     transport: Option<Transport>,
     playback: PlaybackSnapshot,
     #[cfg(windows)]
@@ -470,6 +472,18 @@ impl TouhouPlayerApp {
         }
     }
 
+    fn play_button_label(&self) -> &'static str {
+        match (self.playback.active, self.playback.paused) {
+            (true, true) => "Resume",
+            (true, false) => "Pause",
+            (false, _) => "Play",
+        }
+    }
+
+    fn can_toggle_play(&self) -> bool {
+        self.playback.active || !self.browsed_queue().0.is_empty()
+    }
+
     fn toggle_play(&mut self) {
         if self.playback.active {
             let command = if self.playback.paused {
@@ -685,6 +699,8 @@ impl TouhouPlayerApp {
             playback_mode: self.playback_mode,
             playback_settings: self.playback_settings,
             output_device: self.output_device.clone(),
+            #[cfg(windows)]
+            minimize_to_tray: self.minimize_to_tray,
             #[cfg(windows)]
             discord_enabled: self.discord_enabled,
         };
@@ -1059,6 +1075,17 @@ impl TouhouPlayerApp {
                 {
                     self.sync_discord_presence();
                     self.save_settings();
+                }
+                #[cfg(windows)]
+                {
+                    ui.separator();
+                    ui.heading("Window");
+                    if ui
+                        .checkbox(&mut self.minimize_to_tray, "Minimize to system tray")
+                        .changed()
+                    {
+                        self.save_settings();
+                    }
                 }
             });
         self.settings_open = open;
@@ -2118,15 +2145,10 @@ impl TouhouPlayerApp {
                     self.step(false);
                 }
 
-                let play_label = match (active, paused) {
-                    (true, true) => "Resume",
-                    (true, false) => "Pause",
-                    (false, _) => "Play",
-                };
                 if ui
                     .add_enabled(
-                        active || !self.browsed_queue().0.is_empty(),
-                        egui::Button::new(play_label),
+                        self.can_toggle_play(),
+                        egui::Button::new(self.play_button_label()),
                     )
                     .on_hover_text("Space")
                     .clicked()
@@ -2316,6 +2338,8 @@ struct PlayerSettings {
     playback_settings: PlaybackSettings,
     output_device: Option<String>,
     #[cfg(windows)]
+    minimize_to_tray: bool,
+    #[cfg(windows)]
     discord_enabled: bool,
 }
 
@@ -2350,7 +2374,9 @@ impl PlayerSettings {
             .filter(|name| !name.is_empty())
             .map(str::to_owned);
         #[cfg(windows)]
-        let discord_enabled = header.next() == Some("discord");
+        let (discord_enabled, minimize_to_tray) = header.fold((false, false), |flags, field| {
+            (flags.0 || field == "discord", flags.1 || field == "tray")
+        });
         let volume = volume.parse::<u8>().ok()?.min(100);
         let playback_mode = PlaybackMode::ALL
             .into_iter()
@@ -2374,6 +2400,8 @@ impl PlayerSettings {
             output_device,
             #[cfg(windows)]
             discord_enabled,
+            #[cfg(windows)]
+            minimize_to_tray,
         })
     }
 
@@ -2410,8 +2438,12 @@ impl PlayerSettings {
         };
         #[cfg(not(windows))]
         let discord = "";
+        #[cfg(windows)]
+        let tray = if self.minimize_to_tray { "\ttray" } else { "" };
+        #[cfg(not(windows))]
+        let tray = "";
         format!(
-            "{} {}\t{loops}\t{fade}\t{}{discord}\n{track}\n{}\n{index}{path}",
+            "{} {}\t{loops}\t{fade}\t{}{discord}{tray}\n{track}\n{}\n{index}{path}",
             self.volume,
             self.playback_mode.label(),
             self.output_device.as_deref().unwrap_or(""),
@@ -2500,6 +2532,10 @@ impl TouhouPlayerApp {
             ctx: ctx.clone(),
             #[cfg(windows)]
             window,
+            #[cfg(windows)]
+            minimize_to_tray: settings
+                .as_ref()
+                .is_some_and(|settings| settings.minimize_to_tray),
             #[cfg(windows)]
             discord_enabled: settings
                 .as_ref()
@@ -2909,6 +2945,8 @@ mod tests {
             output_device: Some("Speakers".to_owned()),
             #[cfg(windows)]
             discord_enabled: true,
+            #[cfg(windows)]
+            minimize_to_tray: true,
             selection: Some(GameSelection {
                 path: PathBuf::from("東方/thbgm.dat"),
                 index_path: Some(PathBuf::from("曲目/thbgm.fmt")),
@@ -2924,6 +2962,11 @@ mod tests {
         #[cfg(windows)]
         {
             assert!(restored.discord_enabled);
+            assert!(restored.minimize_to_tray);
+            let legacy =
+                PlayerSettings::decode(&settings.encode().replace("\ttray\n", "\n")).unwrap();
+            assert!(legacy.discord_enabled);
+            assert!(!legacy.minimize_to_tray);
             assert!(
                 !PlayerSettings::decode("25\n0\n0\n")
                     .unwrap()

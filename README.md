@@ -82,6 +82,8 @@ The **Spirit World** checkbox appears while playing a paired track from Touhou 1
 
 On Windows, system media controls support play, pause, stop, previous, and next during a playback session, including when another window has focus. You can also control the player from the Windows media panel.
 
+On Windows, enable **Minimize to system tray** under **Settings → Window** to hide the player when you minimize it and keep playback running. Click the tray icon to restore the window. Right-click it for **Play**, **Pause**, or **Resume**, as well as **Previous**, **Next**, **Stop**, **Restore**, and **Quit**. If Windows puts the icon in the overflow area, open the **Show hidden icons** arrow on the taskbar.
+
 ### Discord Rich Presence (Windows)
 
 Enable **Discord Rich Presence** under **Settings → Playback** to share the current track title and game name, when available, through the Discord desktop app. Pausing, stopping, or closing the player clears the activity.

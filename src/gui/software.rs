@@ -16,10 +16,12 @@ use winit::event_loop::{ControlFlow, EventLoopBuilder};
 use winit::window::{Theme, Window};
 
 mod renderer;
+mod tray;
 
 enum WindowMessage {
     Repaint(Instant),
     Accessibility(ActionRequestEvent),
+    Tray(tray::Event),
 }
 
 impl From<ActionRequestEvent> for WindowMessage {
@@ -44,6 +46,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
 
     let proxy = event_loop.create_proxy();
+    let mut tray = tray::Tray::new(handle, proxy.clone());
     let repaint = proxy.clone();
     ctx.set_request_repaint_callback(move |request| {
         if let Some(at) = Instant::now().checked_add(request.delay) {
@@ -59,6 +62,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     add_japanese_font(&ctx);
     let mut app = TouhouPlayerApp::new(&ctx, Some(handle));
+    if let Err(error) = &tray {
+        app.status = error.to_string();
+    }
     let mut painter = renderer::Painter::default();
     let mut pixels = Vec::new();
     let mut repaint_at: Option<Instant> = None;
@@ -101,6 +107,65 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 window.request_redraw();
                 return;
             }
+            Event::UserEvent(WindowMessage::Tray(event)) => {
+                let Ok(tray) = &mut tray else { return };
+                match event {
+                    tray::Event::Minimized
+                        if app.minimize_to_tray
+                            && !tray.is_active()
+                            && window.is_minimized() == Some(true) =>
+                    {
+                        match tray.add_icon() {
+                            Ok(()) => window.set_visible(false),
+                            Err(error) => app.status = error.to_string(),
+                        }
+                    }
+                    tray::Event::Activate if tray.is_active() => restore_from_tray(&window, tray),
+                    tray::Event::Menu { x, y } if tray.is_active() => {
+                        app.sync_playback();
+                        let play_label = app.play_button_label();
+                        let action = tray.menu(
+                            x,
+                            y,
+                            tray::PlaybackMenu {
+                                play_label,
+                                can_toggle_play: app.can_toggle_play(),
+                                can_go_previous: app.neighbor_available(false),
+                                can_go_next: app.neighbor_available(true),
+                                can_stop: app.playback.playing.is_some(),
+                            },
+                        );
+                        app.sync_playback();
+                        use tray::MenuAction::*;
+                        match action {
+                            Ok(Some(Restore)) => restore_from_tray(&window, tray),
+                            Ok(Some(TogglePlay)) if app.play_button_label() == play_label => {
+                                app.toggle_play();
+                            }
+                            Ok(Some(Previous)) => app.step(false),
+                            Ok(Some(Next)) => app.step(true),
+                            Ok(Some(Stop)) => app.stop(),
+                            Ok(Some(Quit)) => closing = true,
+                            Ok(_) => {}
+                            Err(error) => {
+                                app.status = format!("Could not open the tray menu: {error}");
+                                restore_from_tray(&window, tray);
+                            }
+                        }
+                    }
+                    tray::Event::TaskbarCreated if tray.is_active() => {
+                        tray.remove_icon();
+                        if let Err(error) = tray.add_icon() {
+                            app.status = error.to_string();
+                            restore_from_tray(&window, tray);
+                        }
+                    }
+                    _ => {}
+                }
+                if !closing {
+                    return;
+                }
+            }
             Event::AboutToWait => {
                 let due = repaint_at.is_some_and(|at| at <= Instant::now());
                 if due {
@@ -111,7 +176,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 if !due {
                     return;
                 }
-                if window.is_minimized() != Some(true) {
+                if window.is_visible() == Some(true) && window.is_minimized() != Some(true) {
                     window.request_redraw();
                     return;
                 }
@@ -158,6 +223,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
     })?;
     render_error.map_or(Ok(()), |error| Err(error.into()))
+}
+
+fn restore_from_tray(window: &Window, tray: &mut tray::Tray) {
+    window.set_visible(true);
+    window.set_minimized(false);
+    window.focus_window();
+    window.request_redraw();
+    tray.remove_icon();
 }
 
 fn open_link(window: HWND, url: &str) -> io::Result<()> {
@@ -210,7 +283,11 @@ fn paint(
         painter.update_texture(id, delta);
     }
     let size = window.inner_size();
-    if size.width != 0 && size.height != 0 && window.is_minimized() != Some(true) {
+    if size.width != 0
+        && size.height != 0
+        && window.is_visible() == Some(true)
+        && window.is_minimized() != Some(true)
+    {
         pixels.resize(size.width as usize * size.height as usize, 0);
         let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
         painter.paint(
