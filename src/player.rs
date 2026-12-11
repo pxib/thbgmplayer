@@ -1,7 +1,7 @@
 use crate::bgm::{self, SpiritSource, Track};
 use crate::{pc98, pmd};
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use cpal::traits::{DeviceTrait, HostTrait};
+use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use std::fs::File;
 use std::io::BufReader;
 use std::num::NonZeroU32;
@@ -38,7 +38,9 @@ impl PlaylistEntry {
             .and_then(|stem| stem.to_str())
             .unwrap_or("");
         let metadata = if track.to_ascii_lowercase().starts_with("th06_") {
-            path.parent().map(bgm::classic_music_room).unwrap_or_default()
+            path.parent()
+                .map(bgm::classic_music_room)
+                .unwrap_or_default()
         } else {
             Default::default()
         };
@@ -238,10 +240,6 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        Self::new_with_device(None)
-    }
-
     pub fn new_with_device(device_name: Option<&str>) -> Result<Self, Box<dyn std::error::Error>> {
         let (stream, stream_handle) = if let Some(name) = device_name {
             let device = cpal::default_host()
@@ -482,16 +480,6 @@ impl Player {
         self.playback = None;
         self.rendered_pmd = None;
     }
-
-    pub fn wait(&self) -> std::io::Result<()> {
-        if let Some(sink) = &self.sink {
-            sink.sleep_until_end();
-        }
-        match self.timeline().and_then(Timeline::render_error) {
-            Some(error) => Err(std::io::Error::new(error.kind(), error.to_string())),
-            None => Ok(()),
-        }
-    }
 }
 
 struct Playback {
@@ -629,6 +617,14 @@ impl Timeline {
             .0
             .map(|frame| self.seconds(frame))
             .or_else(|| self.pmd.as_ref()?.preview().map(|timing| timing.seconds()))
+    }
+
+    /// Elapsed and total playback time for finite playback, including repeated passes.
+    pub fn finite_progress(&self) -> Option<(f64, f64)> {
+        let (total, offset) = self.schedule()?;
+        let elapsed_frames = offset
+            .saturating_add(self.samples_read.load(Ordering::Relaxed) / u64::from(self.channels));
+        Some((self.seconds(elapsed_frames.min(total)), self.seconds(total)))
     }
 
     pub fn loop_start(&self) -> Option<f64> {

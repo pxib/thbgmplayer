@@ -48,7 +48,7 @@ impl Track {
         points: Option<(u64, u64)>,
     ) -> io::Result<Self> {
         let frame_bytes = u64::from(channels) * 2;
-        if bytes % frame_bytes != 0 {
+        if !bytes.is_multiple_of(frame_bytes) {
             return Err(invalid(format!("{name}: incomplete PCM frame")));
         }
         let mut track = Self::member(
@@ -663,6 +663,9 @@ pub fn is_archive_path(path: &Path) -> bool {
         || tasofro::Game::from_archive(path).is_some()
 }
 
+// Playback creates a source per stream. Keeping PCM inline avoids a heap
+// allocation on open and an extra pointer indirection on each sample read.
+#[allow(clippy::large_enum_variant)]
 pub enum TrackSource {
     Pcm(ArchiveSource),
     Vorbis(Box<archive_vorbis::VorbisSource>),

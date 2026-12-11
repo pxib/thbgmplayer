@@ -24,11 +24,31 @@ const DEFAULT_APPLICATION_ID: &str = "1580876129378635839";
 pub struct Activity {
     title: String,
     game: Option<String>,
+    image_key: String,
+    timestamps: Option<(i64, i64)>,
 }
 
 impl Activity {
-    pub fn new(title: &str, game: Option<&str>) -> Self {
+    pub fn new(
+        title: &str,
+        game: Option<&str>,
+        image_key: Option<&str>,
+        progress: Option<(f64, f64)>,
+    ) -> Self {
         let title = title.trim();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_secs() as i64);
+        let timestamps = progress.and_then(|(elapsed, total)| {
+            let now = now?;
+            (total.is_finite() && total > 0.0 && elapsed.is_finite())
+                .then(|| {
+                    let end = now.saturating_add((total - elapsed).max(0.0) as i64);
+                    (end > now).then_some((now.saturating_sub(elapsed.max(0.0) as i64), end))
+                })
+                .flatten()
+        });
         Self {
             title: if title.is_empty() {
                 "Audio track".to_owned()
@@ -39,6 +59,8 @@ impl Activity {
                 .map(str::trim)
                 .filter(|game| !game.is_empty())
                 .map(|game| game.chars().take(128).collect()),
+            image_key: image_key.unwrap_or("thbgmplayer").to_owned(),
+            timestamps,
         }
     }
 
@@ -46,6 +68,10 @@ impl Activity {
         let mut payload = json!({ "type": 2, "details": self.title });
         if let Some(game) = &self.game {
             payload["state"] = json!(game);
+        }
+        payload["assets"] = json!({ "large_image": self.image_key });
+        if let Some((start, end)) = self.timestamps {
+            payload["timestamps"] = json!({ "start": start, "end": end });
         }
         payload
     }

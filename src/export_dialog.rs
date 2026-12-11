@@ -215,7 +215,11 @@ impl ExportDialog {
                     .selected_text(format!("{} kbps", self.bitrate))
                     .show_ui(ui, |ui| {
                         for bitrate in [128, 192, 256, 320] {
-                            ui.selectable_value(&mut self.bitrate, bitrate, format!("{bitrate} kbps"));
+                            ui.selectable_value(
+                                &mut self.bitrate,
+                                bitrate,
+                                format!("{bitrate} kbps"),
+                            );
                         }
                     });
                 ui.end_row();
@@ -251,11 +255,17 @@ impl ExportDialog {
             return;
         }
         let passes = self.loops.trim().parse::<NonZeroU32>();
-        let fade = crate::parse_fade(self.fade.trim());
+        let fade = self
+            .fade
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+            .ok_or("Enter a finite duration of zero seconds or more.");
         if passes.is_err() {
             ui.label("Enter a positive whole number for the loop count.");
         }
-        if let Err(error) = &fade {
+        if let Err(error) = fade {
             ui.label(error);
         }
         let options = passes

@@ -192,7 +192,7 @@ impl Volume {
         let mut partitions = [0; 16 * 32];
         let partitions = &mut partitions[..sector_size.min(16 * 32)];
         read_at(image, disk_start + sector_size as u64, partitions)?;
-        for entry in partitions.chunks_exact(32) {
+        for entry in partitions.as_chunks::<32>().0 {
             if entry[0] == 0
                 || entry[1] == 0
                 || u64::from(entry[9]) >= heads
@@ -320,10 +320,10 @@ impl Volume {
         files: &mut MusicFiles,
         depth: usize,
     ) -> io::Result<()> {
-        for record in directory
-            .chunks_exact(32)
-            .take_while(|record| record[0] != 0)
-        {
+        for record in directory.as_chunks::<32>().0 {
+            if record[0] == 0 {
+                break;
+            }
             if matches!(record[0], 0xe5 | b'.') || record[11] & 8 != 0 {
                 continue;
             }
@@ -555,7 +555,7 @@ fn archive_index(header: &[u8; 32]) -> Option<Range<usize>> {
     let older = matches!(word(header, 0), 0xf388 | 0x9595);
     let (start, count) = if older {
         let first_offset = dword(header, 24);
-        if first_offset % 32 != 0 || first_offset < 64 {
+        if !first_offset.is_multiple_of(32) || first_offset < 64 {
             return None;
         }
         (0, first_offset / 32 - 1)
@@ -569,11 +569,12 @@ fn archive_index(header: &[u8; 32]) -> Option<Range<usize>> {
     Some(start..start + count * 32)
 }
 
+#[cold]
 fn collect_archive(data: &[u8], index: Range<usize>, files: &mut MusicFiles) {
     let older = matches!(word(data, 0), 0xf388 | 0x9595);
     let mut key = data[6];
-    for raw in data[index].chunks_exact(32) {
-        let mut record: [u8; 32] = raw.try_into().unwrap();
+    let (records, _) = data[index].as_chunks::<32>();
+    for mut record in records.iter().copied() {
         if !older {
             for byte in &mut record {
                 *byte ^= key;

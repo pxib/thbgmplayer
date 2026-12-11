@@ -117,6 +117,8 @@ pub(super) fn members(
     Ok(members)
 }
 
+// Keep the slice iteration here to avoid release executable growth.
+#[allow(clippy::chunks_exact_to_as_chunks)]
 fn read_member(
     index: &Directory,
     record: &[u8; 192],
@@ -310,6 +312,8 @@ impl Directory {
         self.decode(&block)
     }
 
+    // Keep the slice iteration here to avoid release executable growth.
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     fn decode<const N: usize>(&self, block: &[u8; 64]) -> io::Result<[u8; N]> {
         // Some translation patches store the directory blocks in plaintext.
         if block[32..] == [0; 32] {

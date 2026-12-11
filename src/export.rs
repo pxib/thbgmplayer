@@ -582,7 +582,13 @@ enum Encoder {
 }
 
 impl Encoder {
-    fn new(scratch: &Scratch, format: Format, bitrate: u16, audio: &Audio<'_>, frames: u64) -> io::Result<Self> {
+    fn new(
+        scratch: &Scratch,
+        format: Format,
+        bitrate: u16,
+        audio: &Audio<'_>,
+        frames: u64,
+    ) -> io::Result<Self> {
         let output = scratch.path.join("output");
         match format {
             Format::Wav => {
@@ -610,7 +616,9 @@ impl Encoder {
                 }
                 Flac::new(scratch, output, audio.channels, audio.rate).map(Self::Flac)
             }
-            Format::Mp3 => Flac::new_mp3(scratch, output, audio.channels, audio.rate, bitrate).map(Self::Mp3),
+            Format::Mp3 => {
+                Flac::new_mp3(scratch, output, audio.channels, audio.rate, bitrate).map(Self::Mp3)
+            }
         }
     }
 
@@ -656,11 +664,24 @@ impl Flac {
         Self::new_encoded(scratch, output, channels, rate, "flac", None)
     }
 
-    fn new_mp3(scratch: &Scratch, output: PathBuf, channels: u16, rate: u32, bitrate: u16) -> io::Result<Self> {
+    fn new_mp3(
+        scratch: &Scratch,
+        output: PathBuf,
+        channels: u16,
+        rate: u32,
+        bitrate: u16,
+    ) -> io::Result<Self> {
         Self::new_encoded(scratch, output, channels, rate, "libmp3lame", Some(bitrate))
     }
 
-    fn new_encoded(scratch: &Scratch, output: PathBuf, channels: u16, rate: u32, codec: &str, bitrate: Option<u16>) -> io::Result<Self> {
+    fn new_encoded(
+        scratch: &Scratch,
+        output: PathBuf,
+        channels: u16,
+        rate: u32,
+        codec: &str,
+        bitrate: Option<u16>,
+    ) -> io::Result<Self> {
         let log = scratch.path.join("ffmpeg.log");
         let mut command = Command::new("ffmpeg");
         command
@@ -678,8 +699,11 @@ impl Flac {
             .arg("-ac")
             .arg(channels.to_string())
             .args(["-i", "pipe:0", "-c:a", codec]);
-        if let Some(bitrate) = bitrate { command.args(["-b:a", &format!("{bitrate}k")]); }
-        command.args(["-f", if codec == "flac" { "flac" } else { "mp3" }])
+        if let Some(bitrate) = bitrate {
+            command.args(["-b:a", &format!("{bitrate}k")]);
+        }
+        command
+            .args(["-f", if codec == "flac" { "flac" } else { "mp3" }])
             .arg(output)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

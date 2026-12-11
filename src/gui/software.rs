@@ -3,7 +3,6 @@ use egui::ViewportId;
 use egui_winit::accesskit_winit::ActionRequestEvent;
 use std::error::Error;
 use std::io;
-use std::path::PathBuf;
 use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
@@ -29,7 +28,7 @@ impl From<ActionRequestEvent> for WindowMessage {
     }
 }
 
-pub fn run(path: Option<PathBuf>, library: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
+pub fn run() -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoopBuilder::<WindowMessage>::with_user_event().build()?;
     let ctx = egui::Context::default();
     let window = egui_winit::create_window(&ctx, &event_loop, &viewport())?;
@@ -59,7 +58,7 @@ pub fn run(path: Option<PathBuf>, library: Option<PathBuf>) -> Result<(), Box<dy
     });
 
     add_japanese_font(&ctx);
-    let mut app = TouhouPlayerApp::new(&ctx, path, library, Some(handle));
+    let mut app = TouhouPlayerApp::new(&ctx, Some(handle));
     let mut painter = renderer::Painter::default();
     let mut pixels = Vec::new();
     let mut repaint_at: Option<Instant> = None;

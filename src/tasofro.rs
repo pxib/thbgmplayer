@@ -610,10 +610,9 @@ fn riff(mut reader: impl Read + Seek, kind: &[u8; 4]) -> io::Result<Riff> {
     Ok(riff)
 }
 
-fn riff_chunk(
-    reader: &mut (impl Read + Seek),
-    end: u64,
-) -> io::Result<Option<([u8; 4], u64, u64, u64)>> {
+type RiffChunk = ([u8; 4], u64, u64, u64);
+
+fn riff_chunk(reader: &mut (impl Read + Seek), end: u64) -> io::Result<Option<RiffChunk>> {
     let offset = reader.stream_position()? + 8;
     if offset > end {
         return Ok(None);

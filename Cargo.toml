@@ -7,7 +7,6 @@ edition = "2021"
 rodio = "0.17"
 cpal = "0.15"
 walkdir = "2"
-clap = { version = "4", features = ["derive"] }
 egui = "0.27"
 parking_lot = "0.12"
 # thpatch - not on crates.io, disabled for now
@@ -37,9 +36,6 @@ strip = "symbols"
 
 # Leave playback and rendering at the default release optimization level.
 [profile.release.package.accesskit_windows]
-opt-level = "s"
-
-[profile.release.package.clap_builder]
 opt-level = "s"
 
 [profile.release.package.winit]

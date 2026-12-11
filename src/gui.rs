@@ -19,6 +19,8 @@ use std::time::Duration;
 #[cfg(windows)]
 mod software;
 
+type DurationUpdate = Result<(usize, Option<f64>), String>;
+
 #[derive(Default)]
 struct TouhouPlayerApp {
     ctx: egui::Context,
@@ -62,7 +64,7 @@ struct TouhouPlayerApp {
     selected_tracks: HashSet<usize>,
     track_selection_anchor: Option<usize>,
     track_durations: Vec<String>,
-    duration_updates: Option<mpsc::Receiver<Result<(usize, Option<f64>), String>>>,
+    duration_updates: Option<mpsc::Receiver<DurationUpdate>>,
     current_index: usize,
     playback_mode: PlaybackMode,
     playback_settings: PlaybackSettings,
@@ -395,17 +397,57 @@ impl TouhouPlayerApp {
                         .max_by_key(|game| game.as_os_str().len())
                         .map(|game| bgm::game_label(game).into_owned()),
                 };
-                Activity::new(entry.name(), game.as_deref())
+                let image_key = Self::discord_image_key(entry);
+                let progress = self
+                    .playback
+                    .timeline
+                    .as_ref()
+                    .and_then(crate::player::Timeline::finite_progress);
+                Activity::new(
+                    entry.name(),
+                    game.as_deref(),
+                    image_key.as_deref(),
+                    progress,
+                )
             });
         if self.discord_presence.is_none() && activity.is_some() {
             match DiscordPresence::start() {
                 Ok(presence) => self.discord_presence = Some(presence),
-                Err(error) => self.status = format!("Could not start Discord Rich Presence: {error}"),
+                Err(error) => {
+                    self.status = format!("Could not start Discord Rich Presence: {error}")
+                }
             }
         }
         if let Some(presence) = &self.discord_presence {
             presence.update(activity);
         }
+    }
+
+    #[cfg(windows)]
+    fn discord_image_key(entry: &PlaylistEntry) -> Option<String> {
+        if let PlaylistEntry::Pc98 { path, .. } = entry {
+            return crate::pc98::game_number(path).map(|number| format!("th{number:02}"));
+        }
+        let candidates = entry.filename().into_iter().chain(
+            entry
+                .path()
+                .components()
+                .filter_map(|part| part.as_os_str().to_str()),
+        );
+        for candidate in candidates {
+            let lower = candidate.to_ascii_lowercase();
+            let Some(digits) = lower.strip_prefix("th").map(|rest| {
+                rest.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+            }) else {
+                continue;
+            };
+            if !digits.is_empty() {
+                return Some(format!("th{digits}"));
+            }
+        }
+        None
     }
 
     fn play_track(&mut self, entries: Arc<[PlaylistEntry]>, index: usize) {
@@ -620,6 +662,8 @@ impl TouhouPlayerApp {
                 Ok(()) => {
                     self.playback_settings = settings;
                     self.save_settings();
+                    #[cfg(windows)]
+                    self.sync_discord_presence();
                 }
                 Err(error) => self.status = error,
             }
@@ -1372,9 +1416,11 @@ impl TouhouPlayerApp {
             .default_width(480.0)
             .show(ctx, |ui| {
                 ui.heading(title);
-                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                    ui.add(egui::Label::new(text.as_ref()).wrap(true).selectable(true));
-                });
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(text.as_ref()).wrap(true).selectable(true));
+                    });
             });
         if !open {
             self.music_commentary = None;
@@ -1562,11 +1608,22 @@ impl TouhouPlayerApp {
             |ui| {
                 ui.menu_button("…", |ui| {
                     if self.selected_tracks.len() > 1
-                        && ui.add_enabled(!self.export_dialog.busy(), egui::Button::new(format!("Export {} selected tracks…", self.selected_tracks.len()))).clicked()
+                        && ui
+                            .add_enabled(
+                                !self.export_dialog.busy(),
+                                egui::Button::new(format!(
+                                    "Export {} selected tracks…",
+                                    self.selected_tracks.len()
+                                )),
+                            )
+                            .clicked()
                     {
                         let mut indices: Vec<_> = self.selected_tracks.iter().copied().collect();
                         indices.sort_unstable();
-                        let entries: Vec<_> = indices.into_iter().filter_map(|i| self.playlist.get(i).cloned()).collect();
+                        let entries: Vec<_> = indices
+                            .into_iter()
+                            .filter_map(|i| self.playlist.get(i).cloned())
+                            .collect();
                         self.export_dialog.open(Arc::from(entries));
                         ui.close_menu();
                     }
@@ -1673,7 +1730,8 @@ impl TouhouPlayerApp {
                         if response.clicked() {
                             let modifiers = ui.input(|input| input.modifiers);
                             if modifiers.shift {
-                                let anchor = self.track_selection_anchor.unwrap_or(self.current_index);
+                                let anchor =
+                                    self.track_selection_anchor.unwrap_or(self.current_index);
                                 self.selected_tracks.clear();
                                 for selected_index in anchor.min(index)..=anchor.max(index) {
                                     self.selected_tracks.insert(selected_index);
@@ -2287,7 +2345,10 @@ impl PlayerSettings {
                 .map_or(FadeOut::Disabled, FadeOut::Preset),
             None => FadeOut::Disabled,
         };
-        let output_device = header.next().filter(|name| !name.is_empty()).map(str::to_owned);
+        let output_device = header
+            .next()
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
         #[cfg(windows)]
         let discord_enabled = header.next() == Some("discord");
         let volume = volume.parse::<u8>().ok()?.min(100);
@@ -2342,7 +2403,11 @@ impl PlayerSettings {
         };
         // The byte length keeps the path fields unambiguous, even with embedded newlines.
         #[cfg(windows)]
-        let discord = if self.discord_enabled { "\tdiscord" } else { "" };
+        let discord = if self.discord_enabled {
+            "\tdiscord"
+        } else {
+            ""
+        };
         #[cfg(not(windows))]
         let discord = "";
         format!(
@@ -2369,9 +2434,14 @@ fn viewport() -> egui::ViewportBuilder {
     let largest = (0..entry_count)
         .map(|index| {
             let entry = 6 + index * 16;
-            let width = if ico[entry] == 0 { 256 } else { ico[entry] as u32 };
+            let width = if ico[entry] == 0 {
+                256
+            } else {
+                ico[entry] as u32
+            };
             let size = u32::from_le_bytes(ico[entry + 8..entry + 12].try_into().unwrap()) as usize;
-            let offset = u32::from_le_bytes(ico[entry + 12..entry + 16].try_into().unwrap()) as usize;
+            let offset =
+                u32::from_le_bytes(ico[entry + 12..entry + 16].try_into().unwrap()) as usize;
             (width, offset, size)
         })
         .max_by_key(|(width, _, _)| *width)
@@ -2401,7 +2471,7 @@ impl eframe::App for TouhouPlayerApp {
 }
 
 #[cfg(not(windows))]
-pub fn run_gui(path: Option<PathBuf>, library: Option<PathBuf>) -> Result<(), eframe::Error> {
+pub fn run_gui() -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: viewport(),
         ..Default::default()
@@ -2409,15 +2479,13 @@ pub fn run_gui(path: Option<PathBuf>, library: Option<PathBuf>) -> Result<(), ef
     eframe::run_native(
         "Touhou BGM Player",
         options,
-        Box::new(move |cc| Box::new(TouhouPlayerApp::new(&cc.egui_ctx, path, library))),
+        Box::new(|cc| Box::new(TouhouPlayerApp::new(&cc.egui_ctx))),
     )
 }
 
 impl TouhouPlayerApp {
     fn new(
         ctx: &egui::Context,
-        path: Option<PathBuf>,
-        library: Option<PathBuf>,
         #[cfg(windows)] window: Option<windows::Win32::Foundation::HWND>,
     ) -> Self {
         let settings = player_settings_path()
@@ -2433,7 +2501,9 @@ impl TouhouPlayerApp {
             #[cfg(windows)]
             window,
             #[cfg(windows)]
-            discord_enabled: settings.as_ref().is_some_and(|settings| settings.discord_enabled),
+            discord_enabled: settings
+                .as_ref()
+                .is_some_and(|settings| settings.discord_enabled),
             arrangements,
             arrangement_warning,
             volume_percent: settings.as_ref().map_or(25, |settings| settings.volume),
@@ -2442,7 +2512,9 @@ impl TouhouPlayerApp {
                 .map_or_else(PlaybackMode::default, |settings| settings.playback_mode),
             playback_settings: settings
                 .as_ref()
-                .map_or_else(PlaybackSettings::default, |settings| settings.playback_settings),
+                .map_or_else(PlaybackSettings::default, |settings| {
+                    settings.playback_settings
+                }),
             output_device,
             ..Self::default()
         };
@@ -2450,17 +2522,11 @@ impl TouhouPlayerApp {
             Ok(collections) => app.collections = collections,
             Err(error) => app.collection_error = Some(format!("Could not load playlists: {error}")),
         }
-        if let Some(library) = library {
-            app.library_input = library.to_string_lossy().into_owned();
-            app.scan_library(true);
-        } else if let Ok(saved) = library_settings_path().and_then(std::fs::read_to_string) {
+        if let Ok(saved) = library_settings_path().and_then(std::fs::read_to_string) {
             app.library_input = saved;
             app.scan_library(false);
         }
-        if let Some(path) = path {
-            app.input_path = path.to_string_lossy().into_owned();
-            app.load_input();
-        } else if let Some(selection) = settings.and_then(|settings| settings.selection) {
+        if let Some(selection) = settings.and_then(|settings| settings.selection) {
             app.restore_selection(selection);
         }
         app
@@ -2858,7 +2924,11 @@ mod tests {
         #[cfg(windows)]
         {
             assert!(restored.discord_enabled);
-            assert!(!PlayerSettings::decode("25\n0\n0\n").unwrap().discord_enabled);
+            assert!(
+                !PlayerSettings::decode("25\n0\n0\n")
+                    .unwrap()
+                    .discord_enabled
+            );
         }
         assert_eq!(
             PlayerSettings::decode("25\n0\n0\n").unwrap().playback_mode,
