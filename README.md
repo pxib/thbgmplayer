@@ -46,13 +46,13 @@ Track lists show the Japanese Music Room titles. Titles and commentary from the 
 
 ## PC-98 music
 
-THBGM reads the FM tracks directly from Touhou 2–5 `.hdi` images. The library lists the original Japanese editions from collections with separate English and Japanese images. Opening an English image from such a collection opens the matching Japanese image in the same folder. The track list uses the Music Room titles stored in the image and labels alternate FM versions. Hover over a title to see the score filename.
+THBGM reads the FM tracks directly from Touhou 1–5 `.hdi` images. The library lists the original Japanese editions from collections with separate English and Japanese images. Opening an English image from such a collection opens the matching Japanese image in the same folder. The track list shows Music Room titles and labels alternate FM versions. Hover over a title to see the score filename.
 
 The track list fills in durations in the background when you open an image. For looping tracks, the duration covers the intro and one pass through the loop.
 
-Playback on Windows requires C60’s [PMDWin 0.52](https://c60.la.coocan.jp/download.html). Put the matching `PMDWin.dll` next to the THBGM executable (`target\debug` for `cargo run`), or set `THBGM_PMDWIN_DLL` to its full path. Keep the collection’s `2608_*.WAV` rhythm samples beside the images. Playback starts as soon as the first audio buffer is ready. The seek bar and loop marker use PMDWin’s timing estimate while the audio renders. You can seek within the buffered portion as it grows.
+Touhou 2–5 playback on Windows requires C60’s [PMDWin 0.52](https://c60.la.coocan.jp/download.html). Put the matching `PMDWin.dll` next to the THBGM executable (`target\debug` for `cargo run`), or set `THBGM_PMDWIN_DLL` to its full path. Keep the collection’s `2608_*.WAV` rhythm samples beside the images. Playback starts as soon as the first audio buffer is ready. You can seek within the buffered portion as it grows.
 
-Touhou 1 uses MDRV98. To play it in THBGM, open a folder of WAV recordings.
+Touhou 1 uses a built-in MDRV98 score decoder and software synthesizer. Open `th01j.hdi` to play or export its MDT scores. The synthesizer approximates the PC-98 sound and uses the collection’s `2608_*.WAV` rhythm samples when present.
 
 ## Playback
 

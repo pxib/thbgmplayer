@@ -1,9 +1,11 @@
+use crate::pc98::Score;
 use rodio::Source;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
 };
 use std::time::Duration;
+use std::{io, path::Path, sync::mpsc};
 
 pub const RATE: u32 = 44_100;
 const CHUNK_FRAMES: usize = 2048;
@@ -25,6 +27,16 @@ impl Timing {
 pub struct Rendered {
     chunks: Mutex<Vec<Arc<[i16]>>>,
     pub progress: Arc<Progress>,
+}
+
+impl Rendered {
+    fn push(&self, chunk: Arc<[i16]>) {
+        let frames = chunk.len() / 2;
+        self.chunks.lock().unwrap().push(chunk);
+        self.progress
+            .buffered_frames
+            .fetch_add(frames as u64, Ordering::Release);
+    }
 }
 
 #[derive(Default)]
@@ -365,30 +377,88 @@ impl Source for PmdSource {
     }
 }
 
-#[cfg(not(windows))]
-pub fn start(
-    _score: &crate::pc98::Score,
-    _samples_dir: &std::path::Path,
-) -> std::io::Result<Arc<Rendered>> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "PMD playback requires PMDWin on Windows",
-    ))
+pub fn start(score: &Score, samples_dir: &Path) -> io::Result<Arc<Rendered>> {
+    if score.is_mdt() {
+        return start_mdt(score, samples_dir);
+    }
+    #[cfg(windows)]
+    return windows_backend::start(score, samples_dir);
+    #[cfg(not(windows))]
+    {
+        let _ = samples_dir;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "PMD playback requires PMDWin on Windows",
+        ))
+    }
 }
 
 #[cfg(windows)]
-pub use windows_backend::{start, stream, DurationReader};
+pub use windows_backend::DurationReader;
 
-#[cfg(not(windows))]
 pub fn stream(
-    _score: &crate::pc98::Score,
-    _samples_dir: &std::path::Path,
-    _write: impl FnMut(&[i16]) -> std::io::Result<()>,
-) -> std::io::Result<Timing> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "PMD export requires PMDWin on Windows",
-    ))
+    score: &Score,
+    samples_dir: &Path,
+    write: impl FnMut(&[i16]) -> io::Result<()>,
+) -> io::Result<Timing> {
+    if score.is_mdt() {
+        let song = crate::mdrv::Song::load(&score.data)?;
+        song.render(samples_dir, CHUNK_FRAMES, write)?;
+        return Ok(song.timing());
+    }
+    #[cfg(windows)]
+    return windows_backend::stream(score, samples_dir, write);
+    #[cfg(not(windows))]
+    {
+        let _ = samples_dir;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "PMD export requires PMDWin on Windows",
+        ))
+    }
+}
+
+fn start_mdt(score: &Score, samples_dir: &Path) -> io::Result<Arc<Rendered>> {
+    let rendered = Arc::new(Rendered {
+        chunks: Default::default(),
+        progress: Arc::new(Progress {
+            preview: Arc::clone(&score.preview),
+            ..Progress::default()
+        }),
+    });
+    let score = score.clone();
+    let samples_dir = samples_dir.to_owned();
+    let target = Arc::downgrade(&rendered);
+    let (ready, started) = mpsc::sync_channel::<io::Result<()>>(1);
+    std::thread::Builder::new()
+        .name("mdt-render".into())
+        .spawn(move || {
+            let mut ready = Some(ready);
+            let result = (|| {
+                let song = crate::mdrv::Song::load(&score.data)?;
+                let timing = song.timing();
+                let _ = score.preview.set(timing);
+                song.render(&samples_dir, CHUNK_FRAMES, |samples| {
+                    let target = target.upgrade().ok_or(io::ErrorKind::Interrupted)?;
+                    target.push(samples.into());
+                    if let Some(ready) = ready.take() {
+                        let _ = ready.send(Ok(()));
+                    }
+                    Ok(())
+                })?;
+                if let Some(target) = target.upgrade() {
+                    let _ = target.progress.timing.set(timing);
+                }
+                Ok(())
+            })();
+            if let Some(ready) = ready {
+                let _ = ready.send(result);
+            }
+        })?;
+    started
+        .recv()
+        .map_err(|_| io::Error::other("MDT renderer stopped"))??;
+    Ok(rendered)
 }
 
 #[cfg(windows)]
@@ -708,12 +778,7 @@ mod windows_backend {
                 if !chunk.is_empty() {
                     let completed =
                         std::mem::replace(&mut chunk, Vec::with_capacity(CHUNK_FRAMES * 2));
-                    let frames = completed.len() / 2;
-                    target.chunks.lock().unwrap().push(completed.into());
-                    target
-                        .progress
-                        .buffered_frames
-                        .fetch_add(frames as u64, Ordering::Release);
+                    target.push(completed.into());
                 }
                 if let Some(timing) = timing {
                     let _ = target.progress.timing.set(timing);

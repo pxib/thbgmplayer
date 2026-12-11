@@ -6,6 +6,7 @@ mod export;
 mod export_dialog;
 mod game_data;
 mod gui;
+mod mdrv;
 #[cfg(windows)]
 mod media_controls;
 mod pc98;

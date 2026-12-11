@@ -180,21 +180,29 @@ impl TouhouPlayerApp {
             String::new()
         };
         self.duration_updates = None;
-        #[cfg(windows)]
-        if let Some(PlaylistEntry::Pc98 { path, .. }) = self.playlist.first() {
+        if let Some(PlaylistEntry::Pc98 { path, score }) = self.playlist.first() {
+            let mdt = score.is_mdt();
+            if !mdt && !cfg!(windows) {
+                return;
+            }
             let source = path.clone();
             let entries = Arc::clone(&self.playlist);
             let (sender, receiver) = mpsc::channel();
             match std::thread::Builder::new()
-                .name("pmd-durations".to_owned())
+                .name("pc98-durations".to_owned())
                 .spawn(move || {
-                    let samples = std::path::absolute(source).and_then(|path| {
-                        let folder = path
-                            .parent()
-                            .ok_or_else(|| std::io::Error::other("Missing disk image folder"))?;
-                        crate::pmd::DurationReader::new(folder)
-                    });
-                    let mut reader = match samples {
+                    #[cfg(windows)]
+                    let mut reader = match (!mdt)
+                        .then(|| {
+                            std::path::absolute(source).and_then(|path| {
+                                let folder = path.parent().ok_or_else(|| {
+                                    std::io::Error::other("Missing disk image folder")
+                                })?;
+                                crate::pmd::DurationReader::new(folder)
+                            })
+                        })
+                        .transpose()
+                    {
                         Ok(reader) => reader,
                         Err(error) => {
                             let _ = sender.send(Err(error.to_string()));
@@ -203,11 +211,25 @@ impl TouhouPlayerApp {
                     };
                     for (index, entry) in entries.iter().enumerate() {
                         if let PlaylistEntry::Pc98 { score, .. } = entry {
+                            let timing = if score.is_mdt() {
+                                score.preview.get().copied().or_else(|| {
+                                    let timing =
+                                        crate::mdrv::Song::load(&score.data).ok()?.timing();
+                                    let _ = score.preview.set(timing);
+                                    Some(timing)
+                                })
+                            } else {
+                                #[cfg(windows)]
+                                {
+                                    reader.as_mut().and_then(|reader| reader.timing(score))
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    None
+                                }
+                            };
                             if sender
-                                .send(Ok((
-                                    index,
-                                    reader.timing(score).map(|timing| timing.seconds()),
-                                )))
+                                .send(Ok((index, timing.map(|timing| timing.seconds()))))
                                 .is_err()
                             {
                                 break;
@@ -2146,8 +2168,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = TouhouPlayerApp::default();
         let games = bgm::scan_library(&root).unwrap().games;
-        assert_eq!(games.len(), 4);
-        for (game, path) in (2..=5).zip(games) {
+        assert_eq!(games.len(), 5);
+        for (game, path) in (1..=5).zip(games) {
             assert!(
                 path.ends_with(format!("th0{game}j.hdi")),
                 "{}",

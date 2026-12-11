@@ -1,4 +1,4 @@
-//! Read the PMD scores from Touhou PC-98 hard disk images.
+//! Read music scores from Touhou PC-98 hard disk images.
 
 use encoding_rs::SHIFT_JIS;
 use std::collections::{BTreeMap, HashSet};
@@ -15,6 +15,14 @@ pub struct Score {
     pub commentary: Option<Arc<str>>,
     pub data: Arc<[u8]>,
     pub preview: Arc<OnceLock<crate::pmd::Timing>>,
+}
+
+impl Score {
+    pub fn is_mdt(&self) -> bool {
+        self.name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("mdt"))
+    }
 }
 
 #[derive(Default)]
@@ -79,7 +87,7 @@ pub fn japanese_counterpart_name(path: &Path) -> Option<String> {
         return None;
     }
     let game = game_number(path)?;
-    (2..=5).contains(&game).then(|| format!("th0{game}j.hdi"))
+    Some(format!("th0{game}j.hdi"))
 }
 
 pub fn japanese_source(path: &Path) -> io::Result<std::path::PathBuf> {
@@ -117,6 +125,7 @@ pub fn image_label(path: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_str()?;
     let game = game_number(path)?;
     let title = match game {
+        1 => "Highly Responsive to Prayers",
         2 => "Story of Eastern Wonderland",
         3 => "Phantasmagoria of Dim.Dream",
         4 => "Lotus Land Story",
@@ -332,7 +341,10 @@ impl Volume {
                 continue;
             }
             let extension = &record[8..11];
-            if matches!(extension, b"M  " | b"M2 " | b"M26" | b"M86" | b"TXT") {
+            if matches!(
+                extension,
+                b"M  " | b"M2 " | b"M26" | b"M86" | b"MDT" | b"TXT"
+            ) {
                 let (stem, _, _) = SHIFT_JIS.decode(&record[..8]);
                 let (ext, _, _) = SHIFT_JIS.decode(extension);
                 let name = format!("{}.{}", stem.trim_end(), ext.trim_end());
@@ -360,21 +372,57 @@ impl Volume {
 }
 
 pub fn load_scores(path: &Path) -> io::Result<Vec<Score>> {
-    if game_number(path) == Some(1) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "TH01 uses the MDRV98 driver. Open a WAV recording to play its music.",
-        ));
-    }
     let mut image = fs::File::open(path)?;
     let volume = Volume::open(&mut image)?;
     let mut files = MusicFiles::default();
     volume.collect_scores(&mut image, &volume.root, &mut HashSet::new(), &mut files, 0)?;
+    let th01 = game_number(path) == Some(1) || files.scores.contains_key("reimu.mdt");
+    if th01 {
+        let scores = th01_tracks(&mut files.scores);
+        if !scores.is_empty() {
+            return Ok(scores);
+        }
+    }
+    files.scores.retain(|_, score| !score.is_mdt());
     if files.scores.is_empty() {
-        return Err(invalid("No Touhou PMD tracks found in the disk image"));
+        return Err(invalid("No Touhou music tracks found in the disk image"));
     }
     apply_music_room(&mut files);
     Ok(files.scores.into_values().collect())
+}
+
+fn th01_tracks(scores: &mut BTreeMap<String, Score>) -> Vec<Score> {
+    // Original Music Room order. ST6 duplicates ST0, ST7 duplicates ZIPANGU,
+    // and INIT initializes the driver. KAMI2 is used in-game outside the Music Room.
+    [
+        ("reimu.mdt", "A Sacred Lot"),
+        ("zipangu.mdt", "風の神社"),
+        ("st0.mdt", "永遠の巫女"),
+        ("st1.mdt", "Highly Responsive to Prayers"),
+        ("st2.mdt", "東方怪奇談"),
+        ("st3.mdt", "Oriental Magician"),
+        ("st4.mdt", "破邪の小太刀"),
+        ("st5.mdt", "The Legend of KAGE"),
+        ("positive.mdt", "The Positive and Negative"),
+        ("legend.mdt", "天使伝説"),
+        ("kami.mdt", "魔鏡"),
+        ("tensi.mdt", "いざ、倒れ逝くその時まで"),
+        ("syugen.mdt", "死なばもろとも"),
+        ("alice.mdt", "星幽剣士"),
+        ("iris.mdt", "アイリス"),
+        ("kami2.mdt", "魔鏡 [Makai]"),
+    ]
+    .into_iter()
+    .filter_map(|(name, title)| {
+        let mut score = scores.remove(name).or_else(|| {
+            (name == "syugen.mdt")
+                .then(|| scores.remove("shugen.mdt"))
+                .flatten()
+        })?;
+        score.title = Some(title.to_owned());
+        Some(score)
+    })
+    .collect()
 }
 
 fn apply_music_room(files: &mut MusicFiles) {
@@ -548,18 +596,19 @@ fn collect_archive(data: &[u8], index: Range<usize>, files: &mut MusicFiles) {
             && !name.rsplit_once('.').is_some_and(|(_, ext)| {
                 matches!(
                     ext.to_ascii_lowercase().as_str(),
-                    "m" | "m2" | "m26" | "m86"
+                    "m" | "m2" | "m26" | "m86" | "mdt"
                 )
             })
         {
             continue;
         }
+        let mdt = name.to_ascii_lowercase().ends_with(".mdt");
         let (stored, size, offset, key) = if older {
             (
                 dword(&record, 16),
                 dword(&record, 20),
                 dword(&record, 24),
-                0x12,
+                if mdt { 0x76 } else { 0x12 },
             )
         } else {
             (
@@ -576,23 +625,30 @@ fn collect_archive(data: &[u8], index: Range<usize>, files: &mut MusicFiles) {
             continue;
         };
         let decoded: Vec<_> = bytes.iter().map(|byte| byte ^ key).collect();
-        if stored == size {
+        if stored == size && (!mdt || word(&record, 0) == 0xf388) {
             files.insert(name.into_owned(), decoded);
-        } else if let Some(score) = expand_runs(&decoded, size) {
+        } else if let Some(score) = expand_runs(&decoded, size, mdt) {
             files.insert(name.into_owned(), score);
         }
     }
 }
 
-fn expand_runs(data: &[u8], size: usize) -> Option<Vec<u8>> {
+fn expand_runs(data: &[u8], size: usize, stop_at_size: bool) -> Option<Vec<u8>> {
     let mut output = Vec::with_capacity(size);
     let mut previous = None;
     let mut input = data.iter().copied();
     while let Some(byte) = input.next() {
         output.push(byte);
+        if stop_at_size && output.len() == size {
+            break;
+        }
         if previous == Some(byte) {
             let count = usize::from(input.next()?);
             output.resize(output.len() + count, byte);
+        }
+        if stop_at_size && output.len() >= size {
+            output.truncate(size);
+            break;
         }
         if output.len() > size {
             return None;

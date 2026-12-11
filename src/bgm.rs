@@ -327,7 +327,7 @@ pub fn game_label(path: &Path) -> std::borrow::Cow<'_, str> {
 /// Whether a library entry is a numbered main series game rather than a spinoff.
 pub fn is_main_game(path: &Path) -> bool {
     if crate::pc98::is_image(path) {
-        return crate::pc98::game_number(path).is_some_and(|number| (2..=5).contains(&number));
+        return crate::pc98::game_number(path).is_some();
     }
     let Ok(Some(archive)) = find_bgm_archive(path) else {
         return true;
@@ -351,7 +351,7 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
         let Ok(entry) = entry else { continue };
         if entry.file_type().is_file() && crate::pc98::is_image(entry.path()) {
             if crate::pc98::japanese_counterpart_name(entry.path()).is_none() {
-                if let Some(game @ 2..=5) = crate::pc98::game_number(entry.path()) {
+                if let Some(game) = crate::pc98::game_number(entry.path()) {
                     games.push(([game, 0], entry.into_path()));
                 }
             }

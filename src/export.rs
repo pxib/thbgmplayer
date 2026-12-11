@@ -995,6 +995,60 @@ mod tests {
         assert!(start > 0 && end <= u64::from(reader.duration()));
     }
 
+    #[test]
+    #[ignore = "requires the original Touhou 1 HDI image"]
+    fn exports_touhou_1_looped_audio() {
+        let root = PathBuf::from(std::env::var_os("THBGM_TEST_PC98").unwrap());
+        let entries = archive_playlist(&root.join("GAMES/th01j.hdi"), None).unwrap();
+        assert_eq!(entries.len(), 16);
+        for entry in &entries {
+            let PlaylistEntry::Pc98 { score, .. } = entry else {
+                unreachable!()
+            };
+            let song = crate::mdrv::Song::load(&score.data)
+                .unwrap_or_else(|error| panic!("{}: {error}", score.name));
+            assert!(
+                song.timing().frames > u64::from(pmd::RATE),
+                "{}",
+                score.name
+            );
+        }
+        let entry = entries[0].clone();
+        let PlaylistEntry::Pc98 { score, .. } = &entry else {
+            unreachable!()
+        };
+        let timing = crate::mdrv::Song::load(&score.data).unwrap().timing();
+        let folder = Fixture::new();
+        let report = run(
+            &[entry],
+            folder.path(),
+            Options {
+                fade_seconds: 0.5,
+                ..options(Format::Wav)
+            },
+            &AtomicBool::new(false),
+            &|_| {},
+        );
+        assert_eq!(report.written, 1, "{:?}", report.errors);
+        let mut reader = hound::WavReader::open(folder.path().join("REIMU.wav")).unwrap();
+        assert_eq!(
+            u64::from(reader.duration()),
+            timing.frames * 2 - timing.loop_frame.unwrap()
+        );
+        assert!(reader
+            .samples::<i16>()
+            .take(pmd::RATE as usize)
+            .any(|sample| sample.unwrap().unsigned_abs() > 500));
+        reader.seek(reader.duration() - 1).unwrap();
+        assert_eq!(
+            reader
+                .samples::<i16>()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            [0, 0]
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "requires the PC-98 collection and the official PMDWin DLL"]
