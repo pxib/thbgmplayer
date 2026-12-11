@@ -53,6 +53,8 @@ struct TouhouPlayerApp {
     input_path: String,
     index_path: String,
     playlist: Arc<[PlaylistEntry]>,
+    selected_tracks: HashSet<usize>,
+    track_selection_anchor: Option<usize>,
     track_durations: Vec<String>,
     duration_updates: Option<mpsc::Receiver<Result<(usize, Option<f64>), String>>>,
     current_index: usize,
@@ -1494,6 +1496,15 @@ impl TouhouPlayerApp {
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
                 ui.menu_button("…", |ui| {
+                    if self.selected_tracks.len() > 1
+                        && ui.add_enabled(!self.export_dialog.busy(), egui::Button::new(format!("Export {} selected tracks…", self.selected_tracks.len()))).clicked()
+                    {
+                        let mut indices: Vec<_> = self.selected_tracks.iter().copied().collect();
+                        indices.sort_unstable();
+                        let entries: Vec<_> = indices.into_iter().filter_map(|i| self.playlist.get(i).cloned()).collect();
+                        self.export_dialog.open(Arc::from(entries));
+                        ui.close_menu();
+                    }
                     if ui
                         .add_enabled(
                             !self.export_dialog.busy(),
@@ -1567,7 +1578,8 @@ impl TouhouPlayerApp {
                             &font,
                             title_width,
                         );
-                        let selected = index == self.current_index;
+                        let selected = self.selected_tracks.contains(&index)
+                            || (self.selected_tracks.is_empty() && index == self.current_index);
                         let mut response = ui.selectable_label(selected, Arc::clone(&title));
                         let color = ui
                             .style()
@@ -1594,7 +1606,24 @@ impl TouhouPlayerApp {
                             _ => {}
                         }
                         if response.clicked() {
-                            clicked_track = Some(index);
+                            let modifiers = ui.input(|input| input.modifiers);
+                            if modifiers.shift {
+                                let anchor = self.track_selection_anchor.unwrap_or(self.current_index);
+                                self.selected_tracks.clear();
+                                for selected_index in anchor.min(index)..=anchor.max(index) {
+                                    self.selected_tracks.insert(selected_index);
+                                }
+                                self.track_selection_anchor = Some(anchor);
+                            } else if modifiers.command || modifiers.ctrl {
+                                if !self.selected_tracks.remove(&index) {
+                                    self.selected_tracks.insert(index);
+                                }
+                                self.track_selection_anchor = Some(index);
+                            } else {
+                                self.selected_tracks.clear();
+                                self.track_selection_anchor = Some(index);
+                                clicked_track = Some(index);
+                            }
                         }
                         if let Some(action) = self.track_menu(&response, entry) {
                             edit = Some((entry.clone(), action));

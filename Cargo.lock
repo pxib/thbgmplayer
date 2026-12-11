@@ -3476,7 +3476,6 @@ dependencies = [
  "memmap2",
  "ogg",
  "parking_lot",
- "pkg-config",
  "raw-window-handle 0.6.2",
  "rodio",
  "serde",
