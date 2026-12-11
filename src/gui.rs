@@ -2287,9 +2287,32 @@ impl PlayerSettings {
 }
 
 fn viewport() -> egui::ViewportBuilder {
+    // Keep a single compact multi-resolution ICO in the executable and decode
+    // its largest entry for egui's window icon.
+    let ico = include_bytes!("icon/app.ico");
+    let entry_count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    let largest = (0..entry_count)
+        .map(|index| {
+            let entry = 6 + index * 16;
+            let width = if ico[entry] == 0 { 256 } else { ico[entry] as u32 };
+            let size = u32::from_le_bytes(ico[entry + 8..entry + 12].try_into().unwrap()) as usize;
+            let offset = u32::from_le_bytes(ico[entry + 12..entry + 16].try_into().unwrap()) as usize;
+            (width, offset, size)
+        })
+        .max_by_key(|(width, _, _)| *width)
+        .expect("application ICO must contain at least one image");
+    let icon = image::load_from_memory(&ico[largest.1..largest.1 + largest.2])
+        .expect("application ICO's largest image must be valid")
+        .into_rgba8();
+    let (width, height) = icon.dimensions();
     egui::ViewportBuilder::default()
         .with_inner_size([900.0, 620.0])
         .with_title("Touhou BGM Player")
+        .with_icon(egui::IconData {
+            rgba: icon.into_raw(),
+            width,
+            height,
+        })
 }
 
 #[cfg(windows)]
