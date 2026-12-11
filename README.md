@@ -68,6 +68,7 @@ Click a track or press **Play** to start. Previous and Next follow the game or s
 - **Play once** plays the selected track and stops.
 - **Sequential** plays from the selected track to the end of the queue.
 - **Shuffle** plays the selected track first, then plays the remaining tracks in random order once each. Previous follows that order in reverse.
+- **Shuffle library** starts with the selected track, then shuffles tracks from across the configured game library once each. Previous follows that order in reverse. The library queue is prepared in the background.
 
 In **Settings → Playback**, set **Loop count** to **Infinite**, enter a positive count under **Custom**, or choose **By playback mode** to use each mode’s default. A count of 1 plays one pass. Tracks with native loop points play the intro once and repeat the loop section. Other tracks repeat from the beginning. **Play once** always plays a single pass.
 

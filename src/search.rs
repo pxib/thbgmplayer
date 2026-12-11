@@ -73,6 +73,13 @@ impl TrackIndex {
         &self.games[index]
     }
 
+    pub fn into_entries(self) -> Vec<PlaylistEntry> {
+        self.games
+            .into_iter()
+            .flat_map(|game| game.entries.iter().cloned().collect::<Vec<_>>())
+            .collect()
+    }
+
     pub fn matches(&self, query: &str) -> Vec<(usize, usize)> {
         let query = query.to_lowercase();
         let terms: Vec<_> = query.split_whitespace().collect();

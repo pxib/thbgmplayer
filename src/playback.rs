@@ -17,10 +17,17 @@ pub enum PlaybackMode {
     Once,
     Sequential,
     Shuffle,
+    ShuffleLibrary,
 }
 
 impl PlaybackMode {
-    pub const ALL: [Self; 4] = [Self::Loop, Self::Once, Self::Sequential, Self::Shuffle];
+    pub const ALL: [Self; 5] = [
+        Self::Loop,
+        Self::Once,
+        Self::Sequential,
+        Self::Shuffle,
+        Self::ShuffleLibrary,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -28,11 +35,15 @@ impl PlaybackMode {
             Self::Once => "Play once",
             Self::Sequential => "Sequential",
             Self::Shuffle => "Shuffle",
+            Self::ShuffleLibrary => "Shuffle library",
         }
     }
 
     fn advances(self) -> bool {
-        matches!(self, Self::Sequential | Self::Shuffle)
+        matches!(
+            self,
+            Self::Sequential | Self::Shuffle | Self::ShuffleLibrary
+        )
     }
 }
 
@@ -110,7 +121,7 @@ impl PlayingPlaylist {
 
     fn set_mode(&mut self, mode: PlaybackMode) {
         self.shuffle_order.clear();
-        if mode == PlaybackMode::Shuffle {
+        if matches!(mode, PlaybackMode::Shuffle | PlaybackMode::ShuffleLibrary) {
             let random = RandomState::new();
             self.shuffle_order.extend(0..self.entries.len());
             self.shuffle_order

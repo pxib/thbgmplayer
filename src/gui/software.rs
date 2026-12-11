@@ -1,9 +1,9 @@
 use super::{add_japanese_font, hwnd, viewport, TouhouPlayerApp};
-use egui::ViewportId;
+use egui::{epaint::ClippedShape, ViewportId};
 use egui_winit::accesskit_winit::ActionRequestEvent;
 use std::error::Error;
 use std::io;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
@@ -11,12 +11,28 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use winit::event::{Event, WindowEvent};
+use winit::dpi::PhysicalSize;
+use winit::event::{Event, StartCause, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoopBuilder};
 use winit::window::{Theme, Window};
 
 mod renderer;
 mod tray;
+
+const SOFTWARE_REPAINT_INTERVAL: Duration = Duration::from_millis(33);
+
+#[derive(Default)]
+struct Frame {
+    pixels: Vec<u32>,
+    scene: Option<Scene>,
+}
+
+#[derive(PartialEq)]
+struct Scene {
+    size: PhysicalSize<u32>,
+    pixels_per_point: f32,
+    shapes: Vec<ClippedShape>,
+}
 
 enum WindowMessage {
     Repaint(Instant),
@@ -33,7 +49,7 @@ impl From<ActionRequestEvent> for WindowMessage {
 pub fn run() -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoopBuilder::<WindowMessage>::with_user_event().build()?;
     let ctx = egui::Context::default();
-    let window = egui_winit::create_window(&ctx, &event_loop, &viewport())?;
+    let window = egui_winit::create_window(&ctx, &event_loop, &viewport().with_visible(false))?;
     let handle =
         hwnd(&window).ok_or_else(|| io::Error::other("Could not get the player window"))?;
     apply_theme(&ctx, window.theme().unwrap_or(Theme::Dark));
@@ -66,14 +82,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         app.status = error.to_string();
     }
     let mut painter = renderer::Painter::default();
-    let mut pixels = Vec::new();
+    let mut frame = Frame::default();
     let mut repaint_at: Option<Instant> = None;
+    let mut next_scheduled_frame = Instant::now();
     let mut render_error = None;
-    window.request_redraw();
-
     event_loop.run(|event, target| {
+        let show_window = matches!(event, Event::NewEvents(StartCause::Init));
         let mut closing = false;
         match event {
+            Event::NewEvents(StartCause::Init) => {}
             Event::WindowEvent { window_id, event } if window_id == window.id() => {
                 let response = input.on_window_event(&window, &event);
                 match event {
@@ -86,6 +103,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     WindowEvent::ThemeChanged(theme) => {
                         apply_theme(&ctx, theme);
                         window.request_redraw();
+                        return;
+                    }
+                    WindowEvent::CursorMoved { .. }
+                        if !response.consumed && !ctx.input(|i| i.pointer.any_down()) =>
+                    {
+                        use egui::Event::PointerMoved;
+
+                        // Keep the latest hover position without merging across clicks or scrolls.
+                        let events = &mut input.egui_input_mut().events;
+                        if matches!(events.as_slice(), [.., PointerMoved(_), PointerMoved(_)]) {
+                            events.remove(events.len() - 2);
+                        }
+                        let now = Instant::now();
+                        repaint_at = Some(repaint_at.map_or(now, |current| current.min(now)));
                         return;
                     }
                     _ => {
@@ -111,7 +142,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 let Ok(tray) = &mut tray else { return };
                 match event {
                     tray::Event::Minimized if window.is_minimized() == Some(true) => {
-                        pixels = Vec::new();
+                        frame = Frame::default();
                         if app.minimize_to_tray && !tray.is_active() {
                             match tray.add_icon() {
                                 Ok(()) => window.set_visible(false),
@@ -166,12 +197,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             Event::AboutToWait => {
-                let due = repaint_at.is_some_and(|at| at <= Instant::now());
+                // Hover and egui's follow-up repaints share the same frame budget.
+                let scheduled = repaint_at.map(|at| at.max(next_scheduled_frame));
+                let due = scheduled.is_some_and(|at| at <= Instant::now());
                 if due {
                     repaint_at = None;
                 }
-                target
-                    .set_control_flow(repaint_at.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+                target.set_control_flow(match scheduled {
+                    Some(at) if !due => ControlFlow::WaitUntil(at),
+                    _ => ControlFlow::Wait,
+                });
                 if !due {
                     return;
                 }
@@ -185,6 +220,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             _ => return,
         }
 
+        next_scheduled_frame = Instant::now() + SOFTWARE_REPAINT_INTERVAL;
         let mut raw = input.take_egui_input(&window);
         let viewport = raw.viewports.entry(ViewportId::ROOT).or_default();
         egui_winit::update_viewport_info(viewport, &ctx, &window);
@@ -216,7 +252,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 &mut screenshot_requested,
             );
         }
-        if let Err(error) = paint(&window, handle, &mut pixels, &mut painter, &ctx, output) {
+        if let Err(error) = paint(
+            &window,
+            handle,
+            &mut frame,
+            &mut painter,
+            &ctx,
+            output,
+            show_window,
+        ) {
             render_error = Some(error);
             target.exit();
         }
@@ -273,36 +317,57 @@ fn apply_theme(ctx: &egui::Context, theme: Theme) {
 fn paint(
     window: &Window,
     handle: HWND,
-    pixels: &mut Vec<u32>,
+    frame: &mut Frame,
     painter: &mut renderer::Painter,
     ctx: &egui::Context,
     output: egui::FullOutput,
+    show_window: bool,
 ) -> io::Result<()> {
+    let textures_changed = !output.textures_delta.set.is_empty();
     for (id, delta) in output.textures_delta.set {
         painter.update_texture(id, delta);
     }
     let size = window.inner_size();
-    if size.width != 0
+    let drawable = size.width != 0
         && size.height != 0
-        && window.is_visible() == Some(true)
-        && window.is_minimized() != Some(true)
-    {
-        let area = size.width as usize * size.height as usize;
-        if pixels.capacity() / 2 > area {
-            *pixels = Vec::new();
+        && (show_window
+            || (window.is_visible() == Some(true) && window.is_minimized() != Some(true)));
+    if drawable {
+        let scene = Scene {
+            size,
+            pixels_per_point: output.pixels_per_point,
+            shapes: output.shapes,
+        };
+        if textures_changed || frame.scene.as_ref() != Some(&scene) {
+            let area = size.width as usize * size.height as usize;
+            if frame.pixels.capacity() / 2 > area {
+                frame.pixels = Vec::new();
+            }
+            frame.pixels.resize(area, 0);
+            let meshes = ctx.tessellate(scene.shapes.clone(), scene.pixels_per_point);
+            painter.paint(
+                &meshes,
+                scene.pixels_per_point,
+                size.width as usize,
+                &mut frame.pixels,
+            );
+            frame.scene = Some(scene);
         }
-        pixels.resize(area, 0);
-        let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
-        painter.paint(
-            &meshes,
-            output.pixels_per_point,
-            size.width as usize,
-            pixels,
-        );
-        window.pre_present_notify();
-        present(handle, size.width as i32, size.height as i32, pixels)?;
     } else {
-        *pixels = Vec::new();
+        *frame = Frame::default();
+    }
+    if show_window {
+        // Prepare the first frame offscreen, then show the window for the GDI blit.
+        window.set_visible(true);
+        window.request_redraw();
+    }
+    if drawable {
+        // Windows may be asking us to restore exposed pixels from the cached frame.
+        window.pre_present_notify();
+        present(handle, size.width as i32, size.height as i32, &frame.pixels)?;
+    }
+    if !output.textures_delta.free.is_empty() {
+        frame.scene = None;
     }
     for id in output.textures_delta.free {
         painter.free_texture(id);

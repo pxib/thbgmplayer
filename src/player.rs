@@ -1,6 +1,7 @@
 use crate::bgm::{self, SpiritSource, Track};
 use crate::{pc98, pmd};
 use cpal::traits::{DeviceTrait, HostTrait};
+use parking_lot::Mutex;
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use std::fs::File;
 use std::io::BufReader;
@@ -8,7 +9,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc,
+    Arc, Weak,
 };
 use std::time::Duration;
 use walkdir::WalkDir;
@@ -346,13 +347,16 @@ impl Player {
         spirit_world: Option<Arc<AtomicBool>>,
         paused: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let sink = Sink::try_new(&self.stream_handle)?;
+        let (sink, output) = Sink::new_idle();
         sink.set_volume(self.volume);
         sink.pause();
         let mut rendered_pmd = None;
         let mut arrangement = None;
         let looping = segment.options.repeats();
-        let timeline = match entry {
+        let PreparedTrack {
+            timeline,
+            queued_source,
+        } = match entry {
             PlaylistEntry::File { path, .. } => append_file(&sink, path, seconds, segment)?,
             PlaylistEntry::Archive {
                 path,
@@ -401,6 +405,7 @@ impl Player {
                 Timeline::append_pmd(&sink, audio, frame, segment)
             }
         };
+        self.stream_handle.play_raw(output)?;
         self.stop();
         self.rendered_pmd = rendered_pmd;
         if !paused {
@@ -411,6 +416,7 @@ impl Player {
             entry: entry.clone(),
             timeline,
             spirit_world: arrangement,
+            _queued_source: queued_source,
         });
         Ok(())
     }
@@ -514,6 +520,12 @@ struct Playback {
     entry: PlaylistEntry,
     timeline: Timeline,
     spirit_world: Option<Arc<AtomicBool>>,
+    _queued_source: Arc<dyn Send + Sync>,
+}
+
+struct PreparedTrack {
+    timeline: Timeline,
+    queued_source: Arc<dyn Send + Sync>,
 }
 
 #[derive(Clone)]
@@ -540,7 +552,7 @@ impl Timeline {
         start_frame: u64,
         bounds: (Option<u64>, Option<u64>),
         segment: Segment,
-    ) -> Self {
+    ) -> PreparedTrack {
         let timeline = Self {
             samples_read: Arc::new(AtomicU64::new(0)),
             channels: source.channels(),
@@ -551,11 +563,15 @@ impl Timeline {
             pmd: None,
             segment,
         };
-        timeline.attach(sink, source);
-        timeline
+        timeline.attach(sink, source)
     }
 
-    fn append_pmd(sink: &Sink, audio: Arc<pmd::Rendered>, frame: u64, segment: Segment) -> Self {
+    fn append_pmd(
+        sink: &Sink,
+        audio: Arc<pmd::Rendered>,
+        frame: u64,
+        segment: Segment,
+    ) -> PreparedTrack {
         let timeline = Self {
             samples_read: Arc::new(AtomicU64::new(0)),
             channels: 2,
@@ -578,18 +594,31 @@ impl Timeline {
             Arc::clone(&timeline.samples_read),
         )
         .with_lookahead(lookahead);
-        timeline.attach(sink, source);
-        timeline
+        timeline.attach(sink, source)
     }
 
-    fn attach(&self, sink: &Sink, source: impl Source<Item = i16> + Send + 'static) {
+    fn attach(
+        self,
+        sink: &Sink,
+        source: impl Source<Item = i16> + Send + 'static,
+    ) -> PreparedTrack {
+        let initial_frame_len = source.current_frame_len();
+        // The player can drop the queued decoder until the mixer pulls its first
+        // sample. The mixer then owns the decoder and needs no lock for sampling.
+        let queued_source = Arc::new(Mutex::new(Some(Box::new(source))));
         sink.append(TrackSource {
             timeline: self.clone(),
-            source,
+            source: None,
+            queued_source: Some(Arc::downgrade(&queued_source)),
+            initial_frame_len,
             count: 0,
             fade_frames: frame_at(self.segment.options.fade_seconds, self.sample_rate),
             schedule: self.schedule(),
         });
+        PreparedTrack {
+            timeline: self,
+            queued_source,
+        }
     }
 
     fn boundaries(&self) -> (Option<u64>, Option<u64>) {
@@ -691,8 +720,12 @@ impl Timeline {
     }
 }
 
+type QueuedSource<S> = Mutex<Option<Box<S>>>;
+
 struct TrackSource<S> {
-    source: S,
+    source: Option<Box<S>>,
+    queued_source: Option<Weak<QueuedSource<S>>>,
+    initial_frame_len: Option<usize>,
     timeline: Timeline,
     count: u64,
     fade_frames: u64,
@@ -715,7 +748,10 @@ impl<S: Iterator<Item = i16>> Iterator for TrackSource<S> {
             let remaining = total.checked_sub(frame)?.checked_sub(1)?;
             fade = Some((remaining, self.fade_frames.min(total)));
         }
-        let sample = self.source.next()?;
+        if let Some(queued_source) = self.queued_source.take() {
+            self.source = queued_source.upgrade()?.lock().take();
+        }
+        let sample = self.source.as_mut()?.next()?;
         if self.timeline.pmd.is_some() {
             // Temporary PMD underruns emit silence without advancing the score.
             self.count = self.timeline.samples_read.load(Ordering::Relaxed);
@@ -733,15 +769,21 @@ impl<S: Iterator<Item = i16>> Iterator for TrackSource<S> {
 
 impl<S: Source<Item = i16>> Source for TrackSource<S> {
     fn current_frame_len(&self) -> Option<usize> {
-        self.source.current_frame_len()
+        self.source
+            .as_deref()
+            .map_or(self.initial_frame_len, Source::current_frame_len)
     }
 
     fn channels(&self) -> u16 {
-        self.source.channels()
+        self.source
+            .as_deref()
+            .map_or(self.timeline.channels, Source::channels)
     }
 
     fn sample_rate(&self) -> u32 {
-        self.source.sample_rate()
+        self.source
+            .as_deref()
+            .map_or(self.timeline.sample_rate, Source::sample_rate)
     }
 
     fn total_duration(&self) -> Option<Duration> {
@@ -769,7 +811,7 @@ fn append_file(
     path: &Path,
     seconds: f64,
     segment: Segment,
-) -> Result<Timeline, Box<dyn std::error::Error>> {
+) -> Result<PreparedTrack, Box<dyn std::error::Error>> {
     let looping = segment.options.repeats();
     // Touhou 6 uses PCM WAV files, which can jump directly to the requested frame.
     if path
@@ -898,6 +940,34 @@ mod tests {
     use rodio::buffer::SamplesBuffer;
 
     #[test]
+    fn dropping_a_queued_track_releases_its_decoder_before_the_mixer_runs() {
+        let (sink, mut output) = Sink::new_idle();
+        let decoder = Arc::new(());
+        let decoder_ref = Arc::downgrade(&decoder);
+        let source = SamplesBuffer::new(1, 44100, vec![900i16; 8]).periodic_access(
+            Duration::from_millis(10),
+            move |_| {
+                assert_eq!(Arc::strong_count(&decoder), 1);
+            },
+        );
+        let prepared = Timeline::append(
+            &sink,
+            source,
+            0,
+            (Some(8), None),
+            Segment {
+                options: PlayOptions::ONCE,
+                pass: 0,
+            },
+        );
+        assert!(decoder_ref.upgrade().is_some());
+        drop(prepared);
+        assert!(decoder_ref.upgrade().is_none());
+        assert_eq!(output.next(), Some(0.0));
+        assert!(sink.empty());
+    }
+
+    #[test]
     fn pcm_wav_repeats_from_the_start_after_seeking() {
         let spec = hound::WavSpec {
             channels: 2,
@@ -926,7 +996,10 @@ mod tests {
     fn finite_repeats_fade_to_silence_on_the_last_stereo_frame() {
         let (sink, mut output) = Sink::new_idle();
         let source = SamplesBuffer::new(2, 4, vec![900i16; 8]).repeat_infinite();
-        let timeline = Timeline::append(
+        let PreparedTrack {
+            timeline,
+            queued_source: _queued_source,
+        } = Timeline::append(
             &sink,
             source,
             0,
@@ -957,7 +1030,10 @@ mod tests {
     fn seeking_in_the_final_pass_preserves_the_fade_and_repeat_budget() {
         let (sink, mut output) = Sink::new_idle();
         let source = SamplesBuffer::new(1, 4, vec![900i16; 4]).repeat_infinite();
-        let timeline = Timeline::append(
+        let PreparedTrack {
+            timeline,
+            queued_source: _queued_source,
+        } = Timeline::append(
             &sink,
             source,
             2,
@@ -983,7 +1059,10 @@ mod tests {
     fn timeline_starts_at_the_seek_position_and_wraps_at_the_loop_end() {
         let (sink, mut output) = Sink::new_idle();
         let source = SamplesBuffer::new(2, 100, vec![1i16; 200]);
-        let timeline = Timeline::append(
+        let PreparedTrack {
+            timeline,
+            queued_source: _queued_source,
+        } = Timeline::append(
             &sink,
             source,
             80,

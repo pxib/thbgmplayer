@@ -21,6 +21,17 @@ use std::time::Duration;
 mod software;
 
 type DurationUpdate = Result<(usize, Option<f64>), String>;
+type LibraryShuffleResult = Result<(Vec<PlaylistEntry>, usize), String>;
+
+struct PendingDurations {
+    receiver: mpsc::Receiver<DurationUpdate>,
+    _keep_alive: Arc<()>,
+}
+
+struct PendingLibraryShuffle {
+    receiver: mpsc::Receiver<LibraryShuffleResult>,
+    _keep_alive: Arc<()>,
+}
 
 #[derive(Default)]
 struct TouhouPlayerApp {
@@ -67,9 +78,11 @@ struct TouhouPlayerApp {
     selected_tracks: HashSet<usize>,
     track_selection_anchor: Option<usize>,
     track_durations: Vec<String>,
-    duration_updates: Option<mpsc::Receiver<DurationUpdate>>,
+    duration_updates: Option<PendingDurations>,
+    duration_scan_lock: Arc<parking_lot::Mutex<()>>,
     current_index: usize,
     playback_mode: PlaybackMode,
+    library_shuffle_pending: Option<PendingLibraryShuffle>,
     playback_settings: PlaybackSettings,
     output_device: Option<String>,
     output_devices: Vec<String>,
@@ -191,6 +204,7 @@ impl TouhouPlayerApp {
         loaded_game: Option<PathBuf>,
         playlist: Arc<[PlaylistEntry]>,
     ) {
+        self.duration_updates = None;
         self.loaded_game = loaded_game;
         self.current_index = selection.track;
         self.reveal_selection = true;
@@ -209,19 +223,29 @@ impl TouhouPlayerApp {
         } else {
             String::new()
         };
-        self.duration_updates = None;
         if let Some(PlaylistEntry::Pc98 { path, score }) = self.playlist.first() {
             let mdt = score.is_mdt();
             if !mdt && !cfg!(windows) {
                 return;
             }
             let source = path.clone();
-            let entries = Arc::clone(&self.playlist);
+            let entries = Arc::downgrade(&self.playlist);
+            let scan_lock = Arc::clone(&self.duration_scan_lock);
+            let keep_alive = Arc::new(());
+            let pending = Arc::downgrade(&keep_alive);
             let (sender, receiver) = mpsc::channel();
             let ctx = self.ctx.clone();
             match std::thread::Builder::new()
                 .name("pc98-durations".to_owned())
                 .spawn(move || {
+                    // A replaced scan can finish its current probe before the next opens PMDWin.
+                    let _scan = scan_lock.lock();
+                    if pending.strong_count() == 0 {
+                        return;
+                    }
+                    let Some(entries) = entries.upgrade() else {
+                        return;
+                    };
                     #[cfg(windows)]
                     let mut reader = match (!mdt)
                         .then(|| {
@@ -243,6 +267,9 @@ impl TouhouPlayerApp {
                         }
                     };
                     for (index, entry) in entries.iter().enumerate() {
+                        if pending.strong_count() == 0 {
+                            break;
+                        }
                         if let PlaylistEntry::Pc98 { score, .. } = entry {
                             let timing = if score.is_mdt() {
                                 score.preview.get().copied().or_else(|| {
@@ -273,7 +300,12 @@ impl TouhouPlayerApp {
                     drop(sender);
                     ctx.request_repaint();
                 }) {
-                Ok(_) => self.duration_updates = Some(receiver),
+                Ok(_) => {
+                    self.duration_updates = Some(PendingDurations {
+                        receiver,
+                        _keep_alive: keep_alive,
+                    });
+                }
                 Err(error) => self.status = format!("Could not read PC-98 durations: {error}"),
             }
         }
@@ -284,7 +316,7 @@ impl TouhouPlayerApp {
             return;
         };
         loop {
-            match updates.try_recv() {
+            match updates.receiver.try_recv() {
                 Ok(Ok((index, Some(seconds)))) => self.track_durations[index] = track_time(seconds),
                 Ok(Ok((_, None))) => {}
                 Ok(Err(error)) => self.status = format!("Could not read PC-98 durations: {error}"),
@@ -456,7 +488,71 @@ impl TouhouPlayerApp {
     fn play_track(&mut self, entries: Arc<[PlaylistEntry]>, index: usize) {
         self.seek_preview = None;
         self.status.clear();
+        if self.playback_mode == PlaybackMode::ShuffleLibrary && !self.games.is_empty() {
+            let selected = entries[index].clone();
+            let folders = self.games.clone();
+            let ctx = self.ctx.clone();
+            let (sender, receiver) = mpsc::channel();
+            let keep_alive = Arc::new(());
+            let pending = Arc::downgrade(&keep_alive);
+            let launched = std::thread::Builder::new()
+                .name("library-shuffle".to_owned())
+                .spawn(move || {
+                    let result = TrackIndex::build(folders, || pending.strong_count() != 0)
+                        .map(TrackIndex::into_entries)
+                        .filter(|entries| !entries.is_empty())
+                        .ok_or_else(|| "No playable tracks were found in the library.".to_owned())
+                        .and_then(|entries| {
+                            let index = entries
+                                .iter()
+                                .position(|entry| {
+                                    entry.path() == selected.path()
+                                        && entry.filename() == selected.filename()
+                                })
+                                .ok_or_else(|| {
+                                    "The selected track is not part of the configured library."
+                                        .to_owned()
+                                })?;
+                            Ok((entries, index))
+                        });
+                    let _ = sender.send(result);
+                    ctx.request_repaint();
+                });
+            match launched {
+                Ok(_) => {
+                    self.library_shuffle_pending = Some(PendingLibraryShuffle {
+                        receiver,
+                        _keep_alive: keep_alive,
+                    });
+                    self.status = "Preparing shuffle across your library…".to_owned();
+                }
+                Err(error) => self.status = format!("Could not start library shuffle: {error}"),
+            }
+            return;
+        }
         self.handle_playback(Command::Start(entries, index));
+    }
+
+    fn update_library_shuffle(&mut self) {
+        let Some(pending) = &self.library_shuffle_pending else {
+            return;
+        };
+        match pending.receiver.try_recv() {
+            Ok(Ok((entries, index))) => {
+                self.library_shuffle_pending = None;
+                self.status.clear();
+                self.handle_playback(Command::Start(entries.into(), index));
+            }
+            Ok(Err(error)) => {
+                self.library_shuffle_pending = None;
+                self.status = error;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.library_shuffle_pending = None;
+                self.status = "The library shuffle worker stopped.".to_owned();
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
     }
 
     fn handle_playback(&mut self, command: Command) {
@@ -573,6 +669,7 @@ impl TouhouPlayerApp {
             return;
         }
         self.playback_mode = mode;
+        self.library_shuffle_pending = None;
         self.save_settings();
     }
 
@@ -2088,6 +2185,7 @@ impl TouhouPlayerApp {
 impl TouhouPlayerApp {
     fn update(&mut self, ctx: &egui::Context) {
         self.update_output_devices();
+        self.update_library_shuffle();
         self.sync_playback();
         self.update_track_durations();
         self.keyboard_shortcuts(ctx);
@@ -2245,10 +2343,13 @@ impl TouhouPlayerApp {
                     .is_some_and(|timeline| timeline.is_measuring()))
         {
             let viewport = ctx.input(|input| (input.viewport().minimized, input.focused));
+            // Playback advances independently. The Windows CPU renderer only needs
+            // periodic updates for the seek bar and elapsed time.
+            let focused_interval = if cfg!(windows) { 125 } else { 50 };
             match viewport {
                 (Some(true), _) => {}
                 (_, false) => ctx.request_repaint_after(Duration::from_millis(250)),
-                (_, true) => ctx.request_repaint_after(Duration::from_millis(50)),
+                (_, true) => ctx.request_repaint_after(Duration::from_millis(focused_interval)),
             }
         }
     }
@@ -2647,6 +2748,46 @@ fn add_japanese_font(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_a_queued_duration_scan_releases_its_playlist() {
+        let mut app = TouhouPlayerApp::default();
+        let scan_lock = Arc::clone(&app.duration_scan_lock);
+        let scan = scan_lock.lock();
+        for seconds in [10, 20] {
+            let path = PathBuf::from(format!("{seconds}.hdi"));
+            let previous = (!app.playlist.is_empty()).then(|| Arc::downgrade(&app.playlist));
+            let score = crate::pc98::Score {
+                name: "song.mdt".into(),
+                title: None,
+                commentary: None,
+                data: Arc::default(),
+                preview: Arc::new(std::sync::OnceLock::from(crate::pmd::Timing {
+                    frames: u64::from(crate::pmd::RATE) * seconds,
+                    loop_frame: None,
+                })),
+            };
+            app.set_playlist(
+                GameSelection {
+                    path: path.clone(),
+                    index_path: None,
+                    track: 0,
+                },
+                Some(path.clone()),
+                Arc::from([PlaylistEntry::Pc98 { path, score }]),
+            );
+            assert!(previous.is_none_or(|playlist| playlist.upgrade().is_none()));
+        }
+        drop(scan);
+        let updates = app.duration_updates.as_ref().unwrap();
+        assert_eq!(
+            updates
+                .receiver
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap(),
+            Ok((0, Some(20.0)))
+        );
+    }
 
     #[cfg(windows)]
     #[test]
