@@ -78,6 +78,12 @@ The **Spirit World** checkbox appears while playing a paired track from Touhou 1
 
 On Windows, system media controls support play, pause, stop, previous, and next during a playback session, including when another window has focus. You can also control the player from the Windows media panel.
 
+### Discord Rich Presence (Windows)
+
+Enable **Discord Rich Presence** under **Settings → Playback** to share the current track title and game name, when available, through the Discord desktop app. Pausing, stopping, or closing the player clears the activity.
+
+The player comes with a Discord Application ID. To use a custom application, set `THBGM_DISCORD_APP_ID` to its Application ID before launching the player or building a release.
+
 ## Audio export
 
 Right-click any available track and choose **Export track…**. To export a whole game or audio folder, open the **…** menu beside its title and choose **Export all tracks…**. In Favourites and custom playlists, choose **Export available tracks…** from the same menu.

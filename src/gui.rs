@@ -1,6 +1,8 @@
 use crate::arrangements::Catalog;
 use crate::bgm;
 use crate::collections::{self, Collections, CustomPlaylist, SavedTrack};
+#[cfg(windows)]
+use crate::discord_presence::{Activity, DiscordPresence};
 use crate::export_dialog::ExportDialog;
 use crate::playback::{
     Command, FadeOut, LoopCount, PlaybackMode, PlaybackSettings, PlaybackSnapshot, Transport,
@@ -24,6 +26,10 @@ struct TouhouPlayerApp {
     window: Option<windows::Win32::Foundation::HWND>,
     transport: Option<Transport>,
     playback: PlaybackSnapshot,
+    #[cfg(windows)]
+    discord_enabled: bool,
+    #[cfg(windows)]
+    discord_presence: Option<DiscordPresence>,
     volume_percent: u8,
     library_input: String,
     library_status: String,
@@ -326,32 +332,80 @@ impl TouhouPlayerApp {
         else {
             return;
         };
-        if let Some(playing) = &state.playing {
-            let changed = self.playback.playing.as_ref().is_none_or(|previous| {
+        let changed_track = state.playing.as_ref().is_some_and(|playing| {
+            self.playback.playing.as_ref().is_none_or(|previous| {
                 previous.index != playing.index || !Arc::ptr_eq(&previous.entries, &playing.entries)
-            });
-            if changed {
-                self.seek_preview = None;
-                let entry = &playing.entries[playing.index];
-                let selected = if Arc::ptr_eq(&self.playlist, &playing.entries) {
-                    Some(playing.index)
-                } else {
-                    self.playlist.iter().position(|candidate| {
-                        candidate.path() == entry.path() && candidate.filename() == entry.filename()
-                    })
-                };
-                if let Some(selected) = selected {
-                    if selected != self.current_index {
-                        self.select_track(selected);
-                        self.save_settings();
-                    }
+            })
+        });
+        if let Some(playing) = state.playing.as_ref().filter(|_| changed_track) {
+            self.seek_preview = None;
+            let entry = &playing.entries[playing.index];
+            let selected = if Arc::ptr_eq(&self.playlist, &playing.entries) {
+                Some(playing.index)
+            } else {
+                self.playlist.iter().position(|candidate| {
+                    candidate.path() == entry.path() && candidate.filename() == entry.filename()
+                })
+            };
+            if let Some(selected) = selected {
+                if selected != self.current_index {
+                    self.select_track(selected);
+                    self.save_settings();
                 }
             }
         }
         if let Some(notice) = &state.notice {
             self.status.clone_from(notice);
         }
+        #[cfg(windows)]
+        let presence_changed = changed_track
+            || self.playback.active != state.active
+            || self.playback.paused != state.paused;
         self.playback = state;
+        #[cfg(windows)]
+        if presence_changed {
+            self.sync_discord_presence();
+        }
+    }
+
+    #[cfg(windows)]
+    fn sync_discord_presence(&mut self) {
+        if !self.discord_enabled {
+            self.discord_presence = None;
+            return;
+        }
+        let activity = self
+            .playback
+            .playing
+            .as_ref()
+            .filter(|_| self.playback.active && !self.playback.paused)
+            .map(|playing| {
+                let entry = &playing.entries[playing.index];
+                let game = match entry {
+                    PlaylistEntry::Pc98 { .. } => crate::pc98::image_label(entry.path()),
+                    PlaylistEntry::Archive { .. } => entry
+                        .path()
+                        .parent()
+                        .and_then(Path::file_name)
+                        .map(|name| name.to_string_lossy().into_owned()),
+                    PlaylistEntry::File { .. } => self
+                        .games
+                        .iter()
+                        .filter(|game| entry.path().starts_with(game))
+                        .max_by_key(|game| game.as_os_str().len())
+                        .map(|game| bgm::game_label(game).into_owned()),
+                };
+                Activity::new(entry.name(), game.as_deref())
+            });
+        if self.discord_presence.is_none() && activity.is_some() {
+            match DiscordPresence::start() {
+                Ok(presence) => self.discord_presence = Some(presence),
+                Err(error) => self.status = format!("Could not start Discord Rich Presence: {error}"),
+            }
+        }
+        if let Some(presence) = &self.discord_presence {
+            presence.update(activity);
+        }
     }
 
     fn play_track(&mut self, entries: Arc<[PlaylistEntry]>, index: usize) {
@@ -587,6 +641,8 @@ impl TouhouPlayerApp {
             playback_mode: self.playback_mode,
             playback_settings: self.playback_settings,
             output_device: self.output_device.clone(),
+            #[cfg(windows)]
+            discord_enabled: self.discord_enabled,
         };
         if let Err(error) = player_settings_path().and_then(|path| settings.save(&path)) {
             self.status = format!("Could not save player settings: {error}");
@@ -951,6 +1007,15 @@ impl TouhouPlayerApp {
                 ui.heading("Playback");
                 self.output_device_dropdown(ui);
                 self.playback_options(ui);
+                #[cfg(windows)]
+                if ui
+                    .checkbox(&mut self.discord_enabled, "Discord Rich Presence")
+                    .on_hover_text("Share the playing track and game with the Discord desktop app")
+                    .changed()
+                {
+                    self.sync_discord_presence();
+                    self.save_settings();
+                }
             });
         self.settings_open = open;
     }
@@ -2192,6 +2257,8 @@ struct PlayerSettings {
     playback_mode: PlaybackMode,
     playback_settings: PlaybackSettings,
     output_device: Option<String>,
+    #[cfg(windows)]
+    discord_enabled: bool,
 }
 
 impl PlayerSettings {
@@ -2221,6 +2288,8 @@ impl PlayerSettings {
             None => FadeOut::Disabled,
         };
         let output_device = header.next().filter(|name| !name.is_empty()).map(str::to_owned);
+        #[cfg(windows)]
+        let discord_enabled = header.next() == Some("discord");
         let volume = volume.parse::<u8>().ok()?.min(100);
         let playback_mode = PlaybackMode::ALL
             .into_iter()
@@ -2242,6 +2311,8 @@ impl PlayerSettings {
             playback_mode,
             playback_settings: PlaybackSettings { loops, fade },
             output_device,
+            #[cfg(windows)]
+            discord_enabled,
         })
     }
 
@@ -2270,8 +2341,12 @@ impl PlayerSettings {
             FadeOut::Custom(seconds) => format!("custom={seconds}"),
         };
         // The byte length keeps the path fields unambiguous, even with embedded newlines.
+        #[cfg(windows)]
+        let discord = if self.discord_enabled { "\tdiscord" } else { "" };
+        #[cfg(not(windows))]
+        let discord = "";
         format!(
-            "{} {}\t{loops}\t{fade}\t{}\n{track}\n{}\n{index}{path}",
+            "{} {}\t{loops}\t{fade}\t{}{discord}\n{track}\n{}\n{index}{path}",
             self.volume,
             self.playback_mode.label(),
             self.output_device.as_deref().unwrap_or(""),
@@ -2357,6 +2432,8 @@ impl TouhouPlayerApp {
             ctx: ctx.clone(),
             #[cfg(windows)]
             window,
+            #[cfg(windows)]
+            discord_enabled: settings.as_ref().is_some_and(|settings| settings.discord_enabled),
             arrangements,
             arrangement_warning,
             volume_percent: settings.as_ref().map_or(25, |settings| settings.volume),
@@ -2764,6 +2841,8 @@ mod tests {
                 fade: FadeOut::Custom(2.5),
             },
             output_device: Some("Speakers".to_owned()),
+            #[cfg(windows)]
+            discord_enabled: true,
             selection: Some(GameSelection {
                 path: PathBuf::from("東方/thbgm.dat"),
                 index_path: Some(PathBuf::from("曲目/thbgm.fmt")),
@@ -2776,6 +2855,11 @@ mod tests {
         assert_eq!(restored.playback_mode, PlaybackMode::Shuffle);
         assert_eq!(restored.playback_settings, settings.playback_settings);
         assert_eq!(restored.output_device, settings.output_device);
+        #[cfg(windows)]
+        {
+            assert!(restored.discord_enabled);
+            assert!(!PlayerSettings::decode("25\n0\n0\n").unwrap().discord_enabled);
+        }
         assert_eq!(
             PlayerSettings::decode("25\n0\n0\n").unwrap().playback_mode,
             PlaybackMode::Loop

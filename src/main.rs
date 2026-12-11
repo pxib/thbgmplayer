@@ -2,6 +2,8 @@ mod archive_vorbis;
 mod arrangements;
 mod bgm;
 mod collections;
+#[cfg(windows)]
+mod discord_presence;
 mod export;
 mod export_dialog;
 mod game_data;
