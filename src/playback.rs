@@ -311,15 +311,23 @@ impl Transport {
     }
 
     pub fn send(&self, command: Command) -> Result<(), String> {
+        self.send_async(command)?
+            .recv()
+            .map_err(|_| "The playback thread stopped.".to_owned())?
+    }
+
+    pub fn send_async(
+        &self,
+        command: Command,
+    ) -> Result<mpsc::Receiver<Result<(), String>>, String> {
         let (sender, receiver) = mpsc::sync_channel(1);
-        let stopped = "The playback thread stopped.";
         self.requests
             .send(Request {
                 command,
                 reply: Some(sender),
             })
-            .map_err(|_| stopped.to_owned())?;
-        receiver.recv().map_err(|_| stopped.to_owned())?
+            .map_err(|_| "The playback thread stopped.".to_owned())?;
+        Ok(receiver)
     }
 
     pub fn snapshot_after(&self, revision: u64) -> Option<PlaybackSnapshot> {
@@ -539,23 +547,18 @@ impl Playback {
                 }
             }
             Command::OutputDevice(device) => {
-                let previous = self.output_device.clone();
-                let position = self.player.as_ref().and_then(Player::timeline).map(|timeline| timeline.position()).unwrap_or(0.0);
-                let paused = self.paused();
-                self.output_device = device;
-                if let Some(queue) = &self.queue {
-                    let entry = queue.entries[queue.index].clone();
-                    self.player = None;
-                    if let Err(error) = self.start_track(&entry) {
-                        self.output_device = previous;
-                        self.player = None;
-                        return Err(error);
-                    }
-                    if position > 0.0 {
-                        self.player.as_mut().unwrap().seek(position).map_err(|error| error.to_string())?;
-                    }
-                    if paused { self.player.as_ref().unwrap().pause(); }
+                if device == self.output_device {
+                    return Ok(());
                 }
+                if let Some(player) = self.player.as_mut().filter(|player| player.is_active()) {
+                    player
+                        .switch_output_device(device.as_deref())
+                        .map_err(|error| error.to_string())?;
+                } else {
+                    self.player = None;
+                    self.release_audio_at = None;
+                }
+                self.output_device = device;
             }
             Command::Shutdown => unreachable!("handled by the playback thread"),
         }

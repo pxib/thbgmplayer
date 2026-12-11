@@ -59,10 +59,17 @@ struct TouhouPlayerApp {
     playback_mode: PlaybackMode,
     playback_settings: PlaybackSettings,
     output_device: Option<String>,
-    saved_output_device: Option<String>,
+    output_devices: Vec<String>,
+    output_devices_refresh: Option<mpsc::Receiver<Vec<String>>>,
+    output_device_change: Option<OutputDeviceChange>,
     reveal_selection: bool,
     seek_preview: Option<f64>,
     status: String,
+}
+
+struct OutputDeviceChange {
+    device: Option<String>,
+    result: mpsc::Receiver<Result<(), String>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -799,6 +806,102 @@ impl TouhouPlayerApp {
         }
     }
 
+    fn refresh_output_devices(&mut self, ctx: &egui::Context) {
+        if self.output_devices_refresh.is_some() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let repaint = ctx.clone();
+        match std::thread::Builder::new()
+            .name("output-devices".to_owned())
+            .spawn(move || {
+                let _ = sender.send(crate::player::Player::output_devices());
+                repaint.request_repaint();
+            }) {
+            Ok(_) => {
+                self.output_devices_refresh = Some(receiver);
+                ctx.request_repaint();
+            }
+            Err(error) => self.status = format!("Could not refresh audio output devices: {error}"),
+        }
+    }
+
+    fn update_output_devices(&mut self) {
+        if let Some(receiver) = &self.output_devices_refresh {
+            match receiver.try_recv() {
+                Ok(devices) => {
+                    self.output_devices = devices;
+                    self.output_devices_refresh = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.status = "Could not refresh audio output devices.".to_owned();
+                    self.output_devices_refresh = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(change) = &self.output_device_change {
+            let result = match change.result.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Disconnected) => Err("The playback thread stopped.".into()),
+                Err(mpsc::TryRecvError::Empty) => return,
+            };
+            let change = self.output_device_change.take().unwrap();
+            match result {
+                Ok(()) => {
+                    self.output_device = change.device;
+                    self.save_settings();
+                }
+                Err(error) => self.status = error,
+            }
+        }
+    }
+
+    fn select_output_device(&mut self, device: Option<String>) {
+        if let Some(transport) = &self.transport {
+            match transport.send_async(Command::OutputDevice(device.clone())) {
+                Ok(result) => {
+                    self.output_device_change = Some(OutputDeviceChange { device, result })
+                }
+                Err(error) => self.status = error,
+            }
+        } else {
+            self.output_device = device;
+            self.save_settings();
+        }
+    }
+
+    fn output_device_dropdown(&mut self, ui: &mut egui::Ui) {
+        let changing = self.output_device_change.is_some();
+        let mut selected = self.output_device.as_deref();
+        let dropdown = ui
+            .add_enabled_ui(!changing, |ui| {
+                egui::ComboBox::from_label("Audio output device")
+                    .selected_text(if changing {
+                        "Switching device…"
+                    } else {
+                        selected.unwrap_or("System default")
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut selected, None, "System default");
+                        for device in &self.output_devices {
+                            ui.selectable_value(&mut selected, Some(device.as_str()), device);
+                        }
+                        if self.output_devices_refresh.is_some() {
+                            ui.label("Refreshing devices…");
+                        }
+                    })
+            })
+            .inner;
+        if selected != self.output_device.as_deref() {
+            self.select_output_device(selected.map(str::to_owned));
+        }
+        if dropdown.response.clicked() && dropdown.inner.is_some() {
+            self.refresh_output_devices(ui.ctx());
+        }
+    }
+
     fn settings_window(&mut self, ctx: &egui::Context) {
         let mut open = self.settings_open;
         egui::Window::new("Settings")
@@ -844,25 +947,7 @@ impl TouhouPlayerApp {
                 }
                 ui.separator();
                 ui.heading("Playback");
-                let selected = self.output_device.as_deref().unwrap_or("System default");
-                egui::ComboBox::from_label("Audio output device")
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.output_device, None, "System default");
-                        for device in crate::player::Player::output_devices() {
-                            ui.selectable_value(
-                                &mut self.output_device,
-                                Some(device.clone()),
-                                device,
-                            );
-                        }
-                    });
-                if self.output_device != self.saved_output_device {
-                    match self.send_playback(Command::OutputDevice(self.output_device.clone())) {
-                        Ok(()) => { self.saved_output_device = self.output_device.clone(); self.save_settings(); }
-                        Err(error) => { self.status = error; self.output_device = self.saved_output_device.clone(); }
-                    }
-                }
+                self.output_device_dropdown(ui);
                 self.playback_options(ui);
             });
         self.settings_open = open;
@@ -1806,6 +1891,7 @@ impl TouhouPlayerApp {
 
 impl TouhouPlayerApp {
     fn update(&mut self, ctx: &egui::Context) {
+        self.update_output_devices();
         self.sync_playback();
         self.update_track_durations();
         self.keyboard_shortcuts(ctx);
@@ -2228,8 +2314,7 @@ impl TouhouPlayerApp {
             playback_settings: settings
                 .as_ref()
                 .map_or_else(PlaybackSettings::default, |settings| settings.playback_settings),
-            output_device: output_device.clone(),
-            saved_output_device: output_device,
+            output_device,
             ..Self::default()
         };
         match collections::settings_path().and_then(|path| Collections::load(&path)) {

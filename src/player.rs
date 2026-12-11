@@ -274,6 +274,36 @@ impl Player {
         devices
     }
 
+    pub fn switch_output_device(
+        &mut self,
+        device_name: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(playback) = &self.playback else {
+            return Ok(());
+        };
+        let mut replacement = Self::new_with_device(device_name)?;
+        replacement.volume = self.volume;
+        replacement.rendered_pmd = self.rendered_pmd.clone();
+        let paused = self.is_paused();
+        let (frame, pass) = playback.timeline.cursor();
+        replacement.start(
+            &playback.entry,
+            Segment {
+                pass,
+                ..playback.timeline.segment
+            },
+            playback.timeline.seconds(frame),
+            playback.spirit_world.clone(),
+            true,
+        )?;
+        self.stop();
+        *self = replacement;
+        if !paused {
+            self.resume();
+        }
+        Ok(())
+    }
+
     pub fn play(
         &mut self,
         entry: &PlaylistEntry,
