@@ -42,9 +42,12 @@ pub struct TrackIndex {
 }
 
 impl TrackIndex {
-    pub fn build(folders: Vec<PathBuf>) -> Self {
+    pub fn build(folders: Vec<PathBuf>, keep_going: impl Fn() -> bool) -> Option<Self> {
         let mut index = Self::default();
         for folder in folders {
+            if !keep_going() {
+                return None;
+            }
             let playlist = find_bgm_archive(&folder).and_then(|archive| match archive {
                 Some(archive) => archive_playlist(&archive, None),
                 None => Ok(directory_playlist(&folder)),
@@ -56,7 +59,7 @@ impl TrackIndex {
                 _ => index.unavailable_games += 1,
             }
         }
-        index
+        Some(index)
     }
 
     pub fn game(&self, index: usize) -> &IndexedGame {
@@ -69,26 +72,24 @@ impl TrackIndex {
         if terms.is_empty() {
             return Vec::new();
         }
-        self.games
-            .iter()
-            .enumerate()
-            .flat_map(|(game_index, game)| {
-                let track_terms: Vec<_> = terms
+        let mut rows = Vec::new();
+        let mut track_terms = Vec::with_capacity(terms.len());
+        for (game_index, game) in self.games.iter().enumerate() {
+            track_terms.clear();
+            track_terms.extend(
+                terms
                     .iter()
                     .copied()
-                    .filter(|term| !game.game_key.contains(term))
-                    .collect();
-                game.keys
+                    .filter(|term| !game.game_key.contains(term)),
+            );
+            rows.extend(game.keys.iter().enumerate().filter_map(|(index, key)| {
+                track_terms
                     .iter()
-                    .enumerate()
-                    .filter_map(move |(index, key)| {
-                        track_terms
-                            .iter()
-                            .all(|term| key.contains(term))
-                            .then_some((game_index, index))
-                    })
-            })
-            .collect()
+                    .all(|term| key.contains(term))
+                    .then_some((game_index, index))
+            }));
+        }
+        rows
     }
 }
 

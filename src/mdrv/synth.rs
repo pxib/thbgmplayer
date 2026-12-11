@@ -23,21 +23,18 @@ fn db_gain(db: f32) -> f32 {
     10.0_f32.powf(-db / 20.0)
 }
 
-pub(super) struct Mix {
+pub(super) struct Mix<'a> {
     frames: Vec<[f32; 2]>,
-    rhythm: [Vec<f32>; 6],
+    samples_dir: &'a Path,
+    rhythm: [Option<Vec<f32>>; 6],
 }
 
-impl Mix {
-    pub fn new(samples_dir: &Path) -> Self {
-        const NAMES: [&str; 6] = ["BD", "SD", "TOP", "HH", "TOM", "RIM"];
-        let rhythm = std::array::from_fn(|index| {
-            let path = samples_dir.join(format!("2608_{}.WAV", NAMES[index]));
-            read_sample(&path).unwrap_or_else(|| drum(index))
-        });
+impl<'a> Mix<'a> {
+    pub fn new(samples_dir: &'a Path) -> Self {
         Self {
             frames: Vec::new(),
-            rhythm,
+            samples_dir,
+            rhythm: Default::default(),
         }
     }
 
@@ -183,6 +180,7 @@ impl Mix {
     }
 
     pub fn rhythm(&mut self, start: usize, note: Note, gate: usize) {
+        const NAMES: [&str; 6] = ["BD", "SD", "TOP", "HH", "TOM", "RIM"];
         for index in 0..self.rhythm.len() {
             if note.program & (1 << index) == 0 {
                 continue;
@@ -192,9 +190,15 @@ impl Mix {
                     f32::from(63 - note.volume.min(63)) * 0.75
                         + f32::from(31 - note.rhythm_levels[index].min(31)) * 0.75,
                 );
-            let len = self.rhythm[index].len().min(gate + 220);
+            let sample = self.rhythm[index].get_or_insert_with(|| {
+                let path = self.samples_dir.join(format!("2608_{}.WAV", NAMES[index]));
+                read_sample(&path).unwrap_or_else(|| drum(index))
+            });
+            let len = sample.len().min(gate + 220);
             self.extend(start + len);
             for (i, (&value, frame)) in self.rhythm[index]
+                .as_ref()
+                .unwrap()
                 .iter()
                 .zip(&mut self.frames[start..start + len])
                 .enumerate()
@@ -225,6 +229,9 @@ fn read_sample(path: &Path) -> Option<Vec<f32>> {
         .ok()?;
     if input.is_empty() {
         return None;
+    }
+    if spec.sample_rate == RATE {
+        return Some(input);
     }
     let step = f64::from(spec.sample_rate) / f64::from(RATE);
     let frames = (input.len() as f64 / step).ceil() as usize;

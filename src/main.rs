@@ -185,7 +185,7 @@ fn run(command: Commands) -> Result<(), Box<dyn Error>> {
             };
             player.play(&entry, playback.options(default_passes))?;
             print_now_playing(&entry, &catalog);
-            player.wait();
+            player.wait()?;
         }
         Commands::PlayAll { path, playback } => {
             let entries = if pc98::is_image(&path) {
@@ -202,7 +202,7 @@ fn run(command: Commands) -> Result<(), Box<dyn Error>> {
             for entry in entries {
                 player.play(&entry, playback.options(PlayOptions::ONCE.passes))?;
                 print_now_playing(&entry, &catalog);
-                player.wait();
+                player.wait()?;
             }
         }
     }

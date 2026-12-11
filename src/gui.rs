@@ -7,15 +7,21 @@ use crate::playback::{
 };
 use crate::player::{archive_playlist, directory_playlist, PlaylistEntry};
 use crate::search::TrackIndex;
-use eframe::egui;
+use std::collections::HashSet;
 use std::error::Error;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
+#[cfg(windows)]
+mod software;
+
 #[derive(Default)]
 struct TouhouPlayerApp {
+    ctx: egui::Context,
+    #[cfg(windows)]
+    window: Option<windows::Win32::Foundation::HWND>,
     transport: Option<Transport>,
     playback: PlaybackSnapshot,
     volume_percent: u8,
@@ -24,6 +30,7 @@ struct TouhouPlayerApp {
     settings_open: bool,
     settings_library_input: String,
     games: Vec<PathBuf>,
+    spinoffs: HashSet<PathBuf>,
     hide_main_games: bool,
     hide_spinoffs: bool,
     search_query: String,
@@ -31,7 +38,7 @@ struct TouhouPlayerApp {
     search_results: SearchResults,
     collections: Collections,
     collection_view: Option<CollectionView>,
-    collection_entries: Vec<Option<PlaylistEntry>>,
+    collection_entries: Vec<Option<usize>>,
     collection_queue: Arc<[PlaylistEntry]>,
     collection_name: Option<String>,
     collection_error: Option<String>,
@@ -76,7 +83,10 @@ enum TrackAction {
 enum SearchIndex {
     #[default]
     Idle,
-    Loading(mpsc::Receiver<TrackIndex>),
+    Loading {
+        receiver: mpsc::Receiver<TrackIndex>,
+        _keep_alive: Arc<()>,
+    },
     Ready(TrackIndex),
     Failed(String),
 }
@@ -188,6 +198,7 @@ impl TouhouPlayerApp {
             let source = path.clone();
             let entries = Arc::clone(&self.playlist);
             let (sender, receiver) = mpsc::channel();
+            let ctx = self.ctx.clone();
             match std::thread::Builder::new()
                 .name("pc98-durations".to_owned())
                 .spawn(move || {
@@ -206,6 +217,8 @@ impl TouhouPlayerApp {
                         Ok(reader) => reader,
                         Err(error) => {
                             let _ = sender.send(Err(error.to_string()));
+                            drop(sender);
+                            ctx.request_repaint();
                             return;
                         }
                     };
@@ -234,8 +247,11 @@ impl TouhouPlayerApp {
                             {
                                 break;
                             }
+                            ctx.request_repaint();
                         }
                     }
+                    drop(sender);
+                    ctx.request_repaint();
                 }) {
                 Ok(_) => self.duration_updates = Some(receiver),
                 Err(error) => self.status = format!("Could not read PC-98 durations: {error}"),
@@ -243,7 +259,7 @@ impl TouhouPlayerApp {
         }
     }
 
-    fn update_track_durations(&mut self, ctx: &egui::Context) {
+    fn update_track_durations(&mut self) {
         let Some(updates) = &self.duration_updates else {
             return;
         };
@@ -252,10 +268,7 @@ impl TouhouPlayerApp {
                 Ok(Ok((index, Some(seconds)))) => self.track_durations[index] = track_time(seconds),
                 Ok(Ok((_, None))) => {}
                 Ok(Err(error)) => self.status = format!("Could not read PC-98 durations: {error}"),
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(Duration::from_millis(50));
-                    return;
-                }
+                Err(mpsc::TryRecvError::Empty) => return,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.duration_updates = None;
                     return;
@@ -268,7 +281,7 @@ impl TouhouPlayerApp {
         match self.load() {
             Ok(()) => {
                 self.open_game_dialog = false;
-                self.collection_view = None;
+                self.close_collection();
                 self.search_query.clear();
                 self.save_settings();
             }
@@ -280,13 +293,13 @@ impl TouhouPlayerApp {
         if self.transport.is_none() {
             self.transport = Some(
                 Transport::new(
-                    egui::Context::default(),
+                    self.ctx.clone(),
                     self.volume_percent,
                     self.playback_mode,
                     self.playback_settings,
                     self.output_device.clone(),
                     #[cfg(windows)]
-                    None,
+                    self.window,
                 )
                 .map_err(|error| error.to_string())?,
             );
@@ -297,12 +310,13 @@ impl TouhouPlayerApp {
     }
 
     fn sync_playback(&mut self) {
-        let Some(state) = self.transport.as_ref().map(Transport::snapshot) else {
+        let Some(state) = self
+            .transport
+            .as_ref()
+            .and_then(|transport| transport.snapshot_after(self.playback.revision))
+        else {
             return;
         };
-        if state.revision == self.playback.revision {
-            return;
-        }
         if let Some(playing) = &state.playing {
             let changed = self.playback.playing.as_ref().is_none_or(|previous| {
                 previous.index != playing.index || !Arc::ptr_eq(&previous.entries, &playing.entries)
@@ -310,9 +324,14 @@ impl TouhouPlayerApp {
             if changed {
                 self.seek_preview = None;
                 let entry = &playing.entries[playing.index];
-                if let Some(selected) = self.playlist.iter().position(|candidate| {
-                    candidate.path() == entry.path() && candidate.filename() == entry.filename()
-                }) {
+                let selected = if Arc::ptr_eq(&self.playlist, &playing.entries) {
+                    Some(playing.index)
+                } else {
+                    self.playlist.iter().position(|candidate| {
+                        candidate.path() == entry.path() && candidate.filename() == entry.filename()
+                    })
+                };
+                if let Some(selected) = selected {
                     if selected != self.current_index {
                         self.select_track(selected);
                         self.save_settings();
@@ -742,6 +761,7 @@ impl TouhouPlayerApp {
 
     fn scan_library(&mut self, remember: bool) {
         self.games.clear();
+        self.spinoffs.clear();
         self.search_index = SearchIndex::Idle;
         self.search_results = SearchResults::default();
         let input = self.library_input.trim();
@@ -754,6 +774,7 @@ impl TouhouPlayerApp {
         {
             Ok((folder, scan)) => {
                 self.games = scan.games;
+                self.spinoffs = scan.spinoffs;
                 self.library_status = if scan.unavailable > 0 {
                     format!(
                         "Skipped {} unreadable or unsupported BGM archives.",
@@ -778,7 +799,7 @@ impl TouhouPlayerApp {
         }
     }
 
-    fn settings_window(&mut self, ctx: &egui::Context, _frame: &eframe::Frame) {
+    fn settings_window(&mut self, ctx: &egui::Context) {
         let mut open = self.settings_open;
         egui::Window::new("Settings")
             .open(&mut open)
@@ -796,7 +817,7 @@ impl TouhouPlayerApp {
                 ui.horizontal(|ui| {
                     #[cfg(windows)]
                     if ui.button("Choose Library Folder…").clicked() {
-                        match pick_folder(_frame) {
+                        match pick_folder(self.window) {
                             Ok(Some(path)) => {
                                 self.settings_library_input = path.to_string_lossy().into_owned();
                                 apply = true;
@@ -823,14 +844,17 @@ impl TouhouPlayerApp {
                 }
                 ui.separator();
                 ui.heading("Playback");
-                let devices = crate::player::Player::output_devices();
                 let selected = self.output_device.as_deref().unwrap_or("System default");
                 egui::ComboBox::from_label("Audio output device")
                     .selected_text(selected)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.output_device, None, "System default");
-                        for device in devices {
-                            ui.selectable_value(&mut self.output_device, Some(device.clone()), device);
+                        for device in crate::player::Player::output_devices() {
+                            ui.selectable_value(
+                                &mut self.output_device,
+                                Some(device.clone()),
+                                device,
+                            );
                         }
                     });
                 if self.output_device != self.saved_output_device {
@@ -874,22 +898,41 @@ impl TouhouPlayerApp {
                     ui.checkbox(&mut self.hide_spinoffs, "Hide spinoffs");
                 });
                 let mut selected = None;
+                let visible = |folder: &&PathBuf| match (self.hide_main_games, self.hide_spinoffs) {
+                    (false, false) => true,
+                    (true, false) => self.spinoffs.contains(*folder),
+                    (false, true) => !self.spinoffs.contains(*folder),
+                    (true, true) => false,
+                };
+                let row_height = ui.spacing().interact_size.y.max(
+                    ui.text_style_height(&egui::TextStyle::Button)
+                        + 2.0 * ui.spacing().button_padding.y,
+                );
+                let game_count = self.games.iter().filter(visible).count();
+                let font = egui::TextStyle::Button.resolve(ui.style());
                 egui::ScrollArea::vertical()
                     .id_source("library_games")
-                    .show(ui, |ui| {
-                        for folder in &self.games {
-                            let main_game = bgm::is_main_game(folder);
-                            if (main_game && self.hide_main_games)
-                                || (!main_game && self.hide_spinoffs)
-                            {
-                                continue;
-                            }
-                            let label = bgm::game_label(folder);
+                    .show_rows(ui, row_height, game_count, |ui, rows| {
+                        for folder in self
+                            .games
+                            .iter()
+                            .filter(visible)
+                            .skip(rows.start)
+                            .take(rows.len())
+                        {
+                            let label = single_line_galley(
+                                ui,
+                                bgm::game_label(folder).into_owned(),
+                                &font,
+                                ui.available_width() - 2.0 * ui.spacing().button_padding.x,
+                            );
                             let active = self.collection_view.is_none()
                                 && self.loaded_game.as_deref() == Some(folder.as_path());
                             if ui
                                 .selectable_label(active, label)
-                                .on_hover_text(folder.display().to_string())
+                                .on_hover_ui(|ui| {
+                                    ui.label(folder.to_string_lossy());
+                                })
                                 .clicked()
                             {
                                 selected = Some(folder.clone());
@@ -1003,6 +1046,13 @@ impl TouhouPlayerApp {
         self.resolve_collection();
     }
 
+    fn close_collection(&mut self) {
+        if self.collection_view.take().is_some() {
+            self.collection_entries = Vec::new();
+            self.collection_queue = Arc::from([]);
+        }
+    }
+
     fn collection_tracks(collections: &Collections, view: CollectionView) -> &[SavedTrack] {
         match view {
             CollectionView::Favourites => &collections.favourites,
@@ -1013,8 +1063,18 @@ impl TouhouPlayerApp {
     fn resolve_collection(&mut self) {
         if let Some(view) = self.collection_view {
             let tracks = Self::collection_tracks(&self.collections, view);
-            self.collection_entries = collections::resolve_tracks(tracks, &self.games);
-            self.collection_queue = self.collection_entries.iter().flatten().cloned().collect();
+            let mut queue = Vec::new();
+            self.collection_entries = collections::resolve_tracks(tracks, &self.games)
+                .into_iter()
+                .map(|entry| {
+                    entry.map(|entry| {
+                        let index = queue.len();
+                        queue.push(entry);
+                        index
+                    })
+                })
+                .collect();
+            self.collection_queue = queue.into();
         }
     }
 
@@ -1172,6 +1232,7 @@ impl TouhouPlayerApp {
     fn collection_panel(&mut self, ui: &mut egui::Ui, view: CollectionView) {
         let tracks = Self::collection_tracks(&self.collections, view);
         let mut remove_playlist = false;
+        let mut back_to_game = false;
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
             egui::Layout::right_to_left(egui::Align::Center),
@@ -1197,7 +1258,7 @@ impl TouhouPlayerApp {
                 .response
                 .on_hover_text("Playlist actions");
                 if self.loaded_input.is_some() && ui.button("Back to game").clicked() {
-                    self.collection_view = None;
+                    back_to_game = true;
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let name = match view {
@@ -1208,6 +1269,10 @@ impl TouhouPlayerApp {
                 });
             },
         );
+        if back_to_game {
+            self.close_collection();
+            return;
+        }
         if tracks.is_empty() {
             ui.label("Right-click a track in a game or search result to add it here.");
         }
@@ -1215,12 +1280,24 @@ impl TouhouPlayerApp {
         let mut remove_track = None;
         let mut reorder = None;
         let mut details = None;
-        let mut queue_index = 0;
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let actions_width = ui
+            .painter()
+            .layout_no_wrap("…".to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
+            .size()
+            .x
+            + 4.0 * ui.spacing().button_padding.x
+            + ui.spacing().item_spacing.x;
+        let row_height = ui.spacing().interact_size.y.max(
+            ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y,
+        );
         egui::ScrollArea::vertical()
             .id_source("collection_tracks")
-            .show(ui, |ui| {
-                for (row, (saved, entry)) in tracks.iter().zip(&self.collection_entries).enumerate()
-                {
+            .show_rows(ui, row_height, tracks.len(), |ui, rows| {
+                for row in rows {
+                    let saved = &tracks[row];
+                    let queue_index = self.collection_entries[row];
+                    let entry = queue_index.map(|index| &self.collection_queue[index]);
                     ui.horizontal(|ui| {
                         let game = match entry {
                             Some(PlaylistEntry::Pc98 { path, .. }) => path.as_path(),
@@ -1238,13 +1315,22 @@ impl TouhouPlayerApp {
                         } else {
                             format!("{} · {subtitle} (unavailable)", saved.title)
                         };
-                        let response = ui
-                            .add_enabled(entry.is_some(), egui::Button::new(label))
+                        let label = single_line_galley(
+                            ui,
+                            label,
+                            &font,
+                            ui.available_width() - actions_width,
+                        );
+                        let mut response = ui
+                            .add_enabled(entry.is_some(), egui::Button::new(Arc::clone(&label)))
                             .on_disabled_hover_text(
                                 "Restore the installation and refresh the library.",
                             );
+                        if label.elided {
+                            response = response.on_hover_text(label.text());
+                        }
                         if response.clicked() {
-                            clicked = Some(queue_index);
+                            clicked = queue_index;
                         }
                         if let Some(entry) = entry {
                             response.context_menu(|ui| {
@@ -1254,9 +1340,8 @@ impl TouhouPlayerApp {
                             });
                         }
                         ui.menu_button("…", |ui| {
-                            if let Some(action) = entry
-                                .as_ref()
-                                .and_then(|entry| self.track_details_menu(ui, entry))
+                            if let Some(action) =
+                                entry.and_then(|entry| self.track_details_menu(ui, entry))
                             {
                                 details = Some((row, action));
                             }
@@ -1279,11 +1364,11 @@ impl TouhouPlayerApp {
                             }
                         });
                     });
-                    queue_index += usize::from(entry.is_some());
                 }
             });
         if let Some((row, action)) = details {
-            if let Some(entry) = self.collection_entries[row].clone() {
+            if let Some(index) = self.collection_entries[row] {
+                let entry = self.collection_queue[index].clone();
                 self.edit_track(&entry, None, None, action);
             }
         }
@@ -1316,7 +1401,6 @@ impl TouhouPlayerApp {
     }
 
     fn track_list(&mut self, ui: &mut egui::Ui) {
-        self.update_track_durations(ui.ctx());
         if self.playlist.is_empty() {
             return;
         }
@@ -1392,16 +1476,12 @@ impl TouhouPlayerApp {
                             - 2.0 * padding.x
                             - duration.size().x
                             - ui.spacing().item_spacing.x;
-                        let mut title = egui::text::LayoutJob::simple(
+                        let title = single_line_galley(
+                            ui,
                             format!("{}. {}", index + 1, entry.name()),
-                            font.clone(),
-                            egui::Color32::PLACEHOLDER,
-                            title_width.max(0.0),
+                            &font,
+                            title_width,
                         );
-                        title.wrap.max_rows = 1;
-                        title.wrap.break_anywhere = true;
-                        title.break_on_newline = false;
-                        let title = ui.painter().layout_job(title);
                         let selected = index == self.current_index;
                         let mut response = ui.selectable_label(selected, Arc::clone(&title));
                         let color = ui
@@ -1465,15 +1545,22 @@ impl TouhouPlayerApp {
         let folders = self.games.clone();
         let ctx = ctx.clone();
         let (sender, receiver) = mpsc::channel();
+        let keep_alive = Arc::new(());
+        let pending = Arc::downgrade(&keep_alive);
         let launched = std::thread::Builder::new()
             .name("library-search".to_owned())
             .spawn(move || {
-                if sender.send(TrackIndex::build(folders)).is_ok() {
-                    ctx.request_repaint();
+                if let Some(index) = TrackIndex::build(folders, || pending.strong_count() != 0) {
+                    if sender.send(index).is_ok() {
+                        ctx.request_repaint();
+                    }
                 }
             });
         self.search_index = match launched {
-            Ok(_) => SearchIndex::Loading(receiver),
+            Ok(_) => SearchIndex::Loading {
+                receiver,
+                _keep_alive: keep_alive,
+            },
             Err(error) => SearchIndex::Failed(error.to_string()),
         };
     }
@@ -1508,7 +1595,7 @@ impl TouhouPlayerApp {
         if matches!(self.search_index, SearchIndex::Idle) {
             self.start_search_index(ui.ctx());
         }
-        if let SearchIndex::Loading(receiver) = &self.search_index {
+        if let SearchIndex::Loading { receiver, .. } = &self.search_index {
             match receiver.try_recv() {
                 Ok(index) => self.search_index = SearchIndex::Ready(index),
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -1605,7 +1692,7 @@ impl TouhouPlayerApp {
             });
         });
         if let Some((folder, entries, track)) = clicked {
-            self.collection_view = None;
+            self.close_collection();
             self.input_path = folder.to_string_lossy().into_owned();
             self.index_path.clear();
             self.set_playlist(
@@ -1655,7 +1742,7 @@ impl TouhouPlayerApp {
         }
     }
 
-    fn open_game_window(&mut self, ctx: &egui::Context, _frame: &eframe::Frame) {
+    fn open_game_window(&mut self, ctx: &egui::Context) {
         let mut open = self.open_game_dialog;
         let mut load = false;
         egui::Window::new("Open Game Folder")
@@ -1687,7 +1774,7 @@ impl TouhouPlayerApp {
                 ui.horizontal(|ui| {
                     #[cfg(windows)]
                     if ui.button("Browse folders…").clicked() {
-                        match pick_folder(_frame) {
+                        match pick_folder(self.window) {
                             Ok(Some(path)) => {
                                 let path = path.to_string_lossy();
                                 if path != self.input_path.trim() {
@@ -1717,9 +1804,10 @@ impl TouhouPlayerApp {
     }
 }
 
-impl eframe::App for TouhouPlayerApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl TouhouPlayerApp {
+    fn update(&mut self, ctx: &egui::Context) {
         self.sync_playback();
+        self.update_track_durations();
         self.keyboard_shortcuts(ctx);
         let dropped_paths: Vec<PathBuf> = ctx.input(|input| {
             input
@@ -1863,11 +1951,15 @@ impl eframe::App for TouhouPlayerApp {
             ui.separator();
             self.search_panel(ui);
         });
-        self.settings_window(ctx, _frame);
-        self.open_game_window(ctx, _frame);
+        self.settings_window(ctx);
+        self.open_game_window(ctx);
         self.commentary_window(ctx);
         self.arrangement_window(ctx);
-        self.export_dialog.show(ctx, _frame);
+        self.export_dialog.show(
+            ctx,
+            #[cfg(windows)]
+            self.window,
+        );
         if self.playback.active
             && (!self.playback.paused
                 || self
@@ -1884,6 +1976,24 @@ impl eframe::App for TouhouPlayerApp {
             }
         }
     }
+}
+
+fn single_line_galley(
+    ui: &egui::Ui,
+    text: String,
+    font: &egui::FontId,
+    width: f32,
+) -> Arc<egui::Galley> {
+    let mut label = egui::text::LayoutJob::simple(
+        text,
+        font.clone(),
+        egui::Color32::PLACEHOLDER,
+        width.max(0.0),
+    );
+    label.wrap.max_rows = 1;
+    label.wrap.break_anywhere = true;
+    label.break_on_newline = false;
+    ui.painter().layout_job(label)
 }
 
 fn track_time(seconds: f64) -> String {
@@ -1909,7 +2019,9 @@ fn hwnd(
 }
 
 #[cfg(windows)]
-pub(crate) fn pick_folder(frame: &eframe::Frame) -> windows::core::Result<Option<PathBuf>> {
+pub(crate) fn pick_folder(
+    owner: Option<windows::Win32::Foundation::HWND>,
+) -> windows::core::Result<Option<PathBuf>> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     use windows::Win32::{
         Foundation::ERROR_CANCELLED,
@@ -1930,7 +2042,7 @@ pub(crate) fn pick_folder(frame: &eframe::Frame) -> windows::core::Result<Option
             unsafe { CoUninitialize() }
         }
     }
-    let owner = hwnd(frame).unwrap_or_default();
+    let owner = owner.unwrap_or_default();
 
     // The dialog and its result stay on this thread. Its path is copied before
     // freeing the COM-allocated string.
@@ -2059,97 +2171,125 @@ impl PlayerSettings {
     }
 }
 
+fn viewport() -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default()
+        .with_inner_size([900.0, 620.0])
+        .with_title("Touhou BGM Player")
+}
+
+#[cfg(windows)]
+pub use software::run as run_gui;
+
+#[cfg(not(windows))]
+impl eframe::App for TouhouPlayerApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update(ctx);
+    }
+}
+
+#[cfg(not(windows))]
 pub fn run_gui(path: Option<PathBuf>, library: Option<PathBuf>) -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([900.0, 620.0])
-            .with_title("Touhou BGM Player"),
+        viewport: viewport(),
         ..Default::default()
     };
     eframe::run_native(
         "Touhou BGM Player",
         options,
-        Box::new(move |cc| {
-            #[cfg(windows)]
-            add_japanese_font(&cc.egui_ctx);
-            let settings = player_settings_path()
-                .and_then(std::fs::read_to_string)
-                .ok()
-                .and_then(|contents| PlayerSettings::decode(&contents));
-            let (arrangements, arrangement_warning) = Catalog::load();
-            let mut app = TouhouPlayerApp {
-                arrangements,
-                arrangement_warning,
-                volume_percent: settings.as_ref().map_or(25, |settings| settings.volume),
-                playback_mode: settings
-                    .as_ref()
-                    .map_or_else(PlaybackMode::default, |settings| settings.playback_mode),
-                playback_settings: settings
-                    .as_ref()
-                    .map_or_else(PlaybackSettings::default, |settings| {
-                        settings.playback_settings
-                    }),
-                output_device: settings.as_ref().and_then(|settings| settings.output_device.clone()),
-                saved_output_device: settings.as_ref().and_then(|settings| settings.output_device.clone()),
-                ..TouhouPlayerApp::default()
-            };
-            match collections::settings_path().and_then(|path| Collections::load(&path)) {
-                Ok(collections) => app.collections = collections,
-                Err(error) => {
-                    app.collection_error = Some(format!("Could not load playlists: {error}"))
-                }
-            }
-            if let Some(library) = &library {
-                app.library_input = library.to_string_lossy().into_owned();
-                app.scan_library(true);
-            } else if let Ok(saved) = library_settings_path().and_then(std::fs::read_to_string) {
-                app.library_input = saved;
-                app.scan_library(false);
-            }
-            if let Some(path) = path {
-                app.input_path = path.to_string_lossy().into_owned();
-                app.load_input();
-            } else if let Some(selection) = settings.and_then(|settings| settings.selection) {
-                app.restore_selection(selection);
-            }
-            match Transport::new(
-                cc.egui_ctx.clone(),
-                app.volume_percent,
-                app.playback_mode,
-                app.playback_settings,
-                app.output_device.clone(),
-                #[cfg(windows)]
-                hwnd(cc),
-            ) {
-                Ok(transport) => app.transport = Some(transport),
-                Err(error) => app.status = format!("Could not start playback thread: {error}"),
-            }
-            Box::new(app)
-        }),
+        Box::new(move |cc| Box::new(TouhouPlayerApp::new(&cc.egui_ctx, path, library))),
     )
+}
+
+impl TouhouPlayerApp {
+    fn new(
+        ctx: &egui::Context,
+        path: Option<PathBuf>,
+        library: Option<PathBuf>,
+        #[cfg(windows)] window: Option<windows::Win32::Foundation::HWND>,
+    ) -> Self {
+        let settings = player_settings_path()
+            .and_then(std::fs::read_to_string)
+            .ok()
+            .and_then(|contents| PlayerSettings::decode(&contents));
+        let output_device = settings
+            .as_ref()
+            .and_then(|settings| settings.output_device.clone());
+        let (arrangements, arrangement_warning) = Catalog::load();
+        let mut app = Self {
+            ctx: ctx.clone(),
+            #[cfg(windows)]
+            window,
+            arrangements,
+            arrangement_warning,
+            volume_percent: settings.as_ref().map_or(25, |settings| settings.volume),
+            playback_mode: settings
+                .as_ref()
+                .map_or_else(PlaybackMode::default, |settings| settings.playback_mode),
+            playback_settings: settings
+                .as_ref()
+                .map_or_else(PlaybackSettings::default, |settings| settings.playback_settings),
+            output_device: output_device.clone(),
+            saved_output_device: output_device,
+            ..Self::default()
+        };
+        match collections::settings_path().and_then(|path| Collections::load(&path)) {
+            Ok(collections) => app.collections = collections,
+            Err(error) => app.collection_error = Some(format!("Could not load playlists: {error}")),
+        }
+        if let Some(library) = library {
+            app.library_input = library.to_string_lossy().into_owned();
+            app.scan_library(true);
+        } else if let Ok(saved) = library_settings_path().and_then(std::fs::read_to_string) {
+            app.library_input = saved;
+            app.scan_library(false);
+        }
+        if let Some(path) = path {
+            app.input_path = path.to_string_lossy().into_owned();
+            app.load_input();
+        } else if let Some(selection) = settings.and_then(|settings| settings.selection) {
+            app.restore_selection(selection);
+        }
+        app
+    }
 }
 
 #[cfg(windows)]
 fn add_japanese_font(ctx: &egui::Context) {
-    // egui copies owned font data when it builds a font atlas.
-    static FONT: std::sync::OnceLock<Option<Box<[u8]>>> = std::sync::OnceLock::new();
-    let Some(font) = FONT
-        .get_or_init(|| {
-            let directory = PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
-            ["meiryo.ttc", "YuGothM.ttc", "NotoSansJP-VF.ttf"]
-                .iter()
-                .find_map(|name| std::fs::read(directory.join(name)).ok())
-                .map(Vec::into_boxed_slice)
-        })
-        .as_deref()
-    else {
+    use std::fs::{File, OpenOptions};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::OnceLock;
+    use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+
+    struct Font {
+        bytes: memmap2::Mmap,
+        _file: File,
+    }
+
+    // Keep the mapping alive for egui and fault in only the needed font pages.
+    static FONT: OnceLock<Option<Font>> = OnceLock::new();
+    let Some(font) = FONT.get_or_init(|| {
+        let directory = PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
+        ["meiryo.ttc", "YuGothM.ttc", "NotoSansJP-VF.ttf"]
+            .iter()
+            .find_map(|name| {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
+                    .open(directory.join(name))
+                    .ok()?;
+                // The retained handle denies in-place writes. Replacement keeps
+                // this handle and its mapping on the original file.
+                let bytes = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+                Some(Font { bytes, _file: file })
+            })
+    }) else {
         return;
     };
     let mut fonts = egui::FontDefinitions::default();
     let name = "Japanese".to_owned();
     fonts
         .font_data
-        .insert(name.clone(), egui::FontData::from_static(font));
+        .insert(name.clone(), egui::FontData::from_static(&font.bytes));
     if let Some(fallbacks) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
         fallbacks.push(name);
     }
@@ -2165,7 +2305,6 @@ mod tests {
     #[ignore = "requires the PC-98 collection and PMDWin"]
     fn shows_pc98_track_durations_without_starting_playback() {
         let root = PathBuf::from(std::env::var_os("THBGM_TEST_PC98").unwrap()).join("GAMES");
-        let ctx = egui::Context::default();
         let mut app = TouhouPlayerApp::default();
         let games = bgm::scan_library(&root).unwrap().games;
         assert_eq!(games.len(), 5);
@@ -2190,7 +2329,7 @@ mod tests {
             assert_eq!(resolved.path(), path);
             assert!(saved.matches(resolved, &app.games));
             while app.duration_updates.is_some() && start.elapsed() < Duration::from_secs(15) {
-                app.update_track_durations(&ctx);
+                app.update_track_durations();
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert_eq!(app.status, "", "{}", path.display());
@@ -2524,7 +2663,7 @@ mod tests {
             .unwrap();
         let ctx = egui::Context::default();
         app.start_search_index(&ctx);
-        let SearchIndex::Loading(receiver) = &app.search_index else {
+        let SearchIndex::Loading { receiver, .. } = &app.search_index else {
             panic!("Could not start the search worker");
         };
         let index = receiver.recv_timeout(Duration::from_secs(15)).unwrap();

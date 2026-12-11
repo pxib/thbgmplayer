@@ -21,9 +21,9 @@ pub enum PlaylistEntry {
         commentary: Option<Arc<str>>,
     },
     Archive {
-        path: PathBuf,
-        track: Track,
-        alternate: Option<Track>,
+        path: Arc<Path>,
+        track: Arc<Track>,
+        alternate: Option<Arc<Track>>,
     },
     Pc98 {
         path: PathBuf,
@@ -62,7 +62,8 @@ impl PlaylistEntry {
 
     pub fn path(&self) -> &Path {
         match self {
-            Self::File { path, .. } | Self::Archive { path, .. } | Self::Pc98 { path, .. } => path,
+            Self::File { path, .. } | Self::Pc98 { path, .. } => path,
+            Self::Archive { path, .. } => path,
         }
     }
 
@@ -139,39 +140,44 @@ pub fn archive_playlist(path: &Path, index: Option<&Path>) -> std::io::Result<Ve
             })
             .collect());
     }
-    let tracks = bgm::load_tracks(path, index)?;
-    if crate::tasofro::Game::from_archive(path).is_some() {
-        return Ok(tracks
-            .into_iter()
-            .map(|track| PlaylistEntry::Archive {
-                path: path.to_owned(),
-                track,
-                alternate: None,
-            })
-            .collect());
-    }
-    let names: std::collections::HashMap<_, _> = tracks
-        .iter()
-        .map(|track| (track.name.to_ascii_lowercase(), track))
+    let tracks: Vec<_> = bgm::load_tracks(path, index)?
+        .into_iter()
+        .map(Arc::new)
         .collect();
+    let mut names = std::collections::HashMap::new();
+    if crate::tasofro::Game::from_archive(path).is_none() {
+        for track in &tracks {
+            if track
+                .name
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("th13_"))
+            {
+                names.insert(track.name.to_ascii_lowercase(), Arc::clone(track));
+            }
+        }
+    }
+    let path: Arc<Path> = path.into();
     Ok(tracks
-        .iter()
+        .into_iter()
         .map(|track| {
-            let name = track.name.to_ascii_lowercase();
-            let alternate = name
-                .strip_prefix("th13_")
-                .and_then(|name| name.strip_suffix(".wav"))
+            let alternate = (!names.is_empty())
+                .then(|| track.name.to_ascii_lowercase())
+                .as_deref()
+                .and_then(|name| {
+                    name.strip_prefix("th13_")
+                        .and_then(|name| name.strip_suffix(".wav"))
+                })
                 .and_then(|stem| {
                     let counterpart = if let Some(base) = stem.strip_suffix('b') {
                         format!("th13_{base}.wav")
                     } else {
                         format!("th13_{stem}b.wav")
                     };
-                    names.get(&counterpart).map(|&track| track.clone())
+                    names.get(&counterpart).cloned()
                 });
             PlaylistEntry::Archive {
-                path: path.to_owned(),
-                track: track.clone(),
+                path: Arc::clone(&path),
+                track,
                 alternate,
             }
         })
@@ -298,9 +304,9 @@ impl Player {
                 alternate,
             } => {
                 let spirit_first = track.name.to_ascii_lowercase().ends_with("b.wav");
-                let (normal, spirit) = match alternate {
-                    Some(alternate) if spirit_first => (alternate, Some(track)),
-                    _ => (track, alternate.as_ref()),
+                let (normal, spirit) = match alternate.as_deref() {
+                    Some(alternate) if spirit_first => (alternate, Some(track.as_ref())),
+                    alternate => (track.as_ref(), alternate),
                 };
                 let frame = frame_at(seconds, normal.sample_rate()).min(normal.frames());
                 let bounds = (
@@ -447,9 +453,13 @@ impl Player {
         self.rendered_pmd = None;
     }
 
-    pub fn wait(&self) {
+    pub fn wait(&self) -> std::io::Result<()> {
         if let Some(sink) = &self.sink {
             sink.sleep_until_end();
+        }
+        match self.timeline().and_then(Timeline::render_error) {
+            Some(error) => Err(std::io::Error::new(error.kind(), error.to_string())),
+            None => Ok(()),
         }
     }
 }
@@ -532,6 +542,7 @@ impl Timeline {
             source,
             count: 0,
             fade_frames: frame_at(self.segment.options.fade_seconds, self.sample_rate),
+            schedule: self.schedule(),
         });
     }
 
@@ -617,6 +628,10 @@ impl Timeline {
             .is_some_and(|audio| audio.timing().is_none())
     }
 
+    pub fn render_error(&self) -> Option<&std::io::Error> {
+        self.pmd.as_ref()?.error()
+    }
+
     fn seconds(&self, frame: u64) -> f64 {
         frame as f64 / f64::from(self.sample_rate)
     }
@@ -627,6 +642,7 @@ struct TrackSource<S> {
     timeline: Timeline,
     count: u64,
     fade_frames: u64,
+    schedule: Option<(u64, u64)>,
 }
 
 impl<S: Iterator<Item = i16>> Iterator for TrackSource<S> {
@@ -634,7 +650,13 @@ impl<S: Iterator<Item = i16>> Iterator for TrackSource<S> {
 
     fn next(&mut self) -> Option<i16> {
         let mut fade = None;
-        if let Some((total, offset)) = self.timeline.schedule() {
+        if self.schedule.is_none()
+            && self.timeline.pmd.is_some()
+            && self.timeline.segment.options.passes.is_some()
+        {
+            self.schedule = self.timeline.schedule();
+        }
+        if let Some((total, offset)) = self.schedule {
             let frame = offset.saturating_add(self.count / u64::from(self.timeline.channels));
             let remaining = total.checked_sub(frame)?.checked_sub(1)?;
             fade = Some((remaining, self.fade_frames.min(total)));

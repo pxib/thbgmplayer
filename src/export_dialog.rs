@@ -1,6 +1,5 @@
 use crate::export::{Event, Format, Job, Options, Report};
 use crate::player::PlaylistEntry;
-use eframe::egui;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
@@ -94,7 +93,11 @@ impl ExportDialog {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, _frame: &eframe::Frame) {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        #[cfg(windows)] owner: Option<windows::Win32::Foundation::HWND>,
+    ) {
         self.poll();
         if let State::Running(running) = &mut self.state {
             if ctx.input(|input| input.viewport().close_requested()) {
@@ -115,7 +118,11 @@ impl ExportDialog {
             window = window.open(&mut open);
         }
         window.show(ctx, |ui| match &mut self.state {
-            State::Setup => self.setup(ui, _frame),
+            State::Setup => self.setup(
+                ui,
+                #[cfg(windows)]
+                owner,
+            ),
             State::Running(running) => {
                 let count = self.entries.len();
                 ui.label(format!("Track {} of {count}", running.index + 1));
@@ -182,7 +189,11 @@ impl ExportDialog {
         }
     }
 
-    fn setup(&mut self, ui: &mut egui::Ui, _frame: &eframe::Frame) {
+    fn setup(
+        &mut self,
+        ui: &mut egui::Ui,
+        #[cfg(windows)] owner: Option<windows::Win32::Foundation::HWND>,
+    ) {
         if self.entries.len() == 1 {
             ui.label(self.entries[0].name());
         } else {
@@ -222,7 +233,7 @@ impl ExportDialog {
                 ui.add(egui::TextEdit::singleline(&mut self.folder).desired_width(230.0));
                 #[cfg(windows)]
                 if ui.button("Browse…").clicked() {
-                    match crate::gui::pick_folder(_frame) {
+                    match crate::gui::pick_folder(owner) {
                         Ok(Some(path)) => self.folder = path.to_string_lossy().into_owned(),
                         Ok(None) => {}
                         Err(error) => {

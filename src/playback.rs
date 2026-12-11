@@ -1,7 +1,6 @@
 #[cfg(windows)]
 use crate::media_controls::MediaControls;
 use crate::player::{PlayOptions, Player, PlaylistEntry, Timeline};
-use eframe::egui;
 use parking_lot::Mutex;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
@@ -323,6 +322,12 @@ impl Transport {
         receiver.recv().map_err(|_| stopped.to_owned())?
     }
 
+    pub fn snapshot_after(&self, revision: u64) -> Option<PlaybackSnapshot> {
+        let snapshot = self.snapshot.lock();
+        (snapshot.revision != revision).then(|| snapshot.clone())
+    }
+
+    #[cfg(test)]
     pub fn snapshot(&self) -> PlaybackSnapshot {
         self.snapshot.lock().clone()
     }
@@ -432,6 +437,14 @@ impl Playback {
     fn advance_if_finished(&mut self) -> bool {
         if self.queue.as_ref().is_none_or(|queue| queue.finished) || self.active() {
             return false;
+        }
+        if let Some(error) = self
+            .player
+            .as_ref()
+            .and_then(Player::timeline)
+            .and_then(Timeline::render_error)
+        {
+            self.notice = Some(format!("Could not finish PC-98 playback: {error}"));
         }
         if self.mode.advances() {
             match self.step(true) {

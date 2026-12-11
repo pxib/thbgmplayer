@@ -3468,10 +3468,12 @@ dependencies = [
  "cpal",
  "eframe",
  "egui",
+ "egui-winit",
  "encoding_rs",
  "flate2",
  "hound",
  "lewton",
+ "memmap2",
  "ogg",
  "parking_lot",
  "pkg-config",
@@ -3481,6 +3483,7 @@ dependencies = [
  "serde_json",
  "walkdir",
  "windows 0.54.0",
+ "winit",
 ]
 
 [[package]]

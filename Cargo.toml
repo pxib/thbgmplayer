@@ -8,7 +8,6 @@ rodio = "0.17"
 cpal = "0.15"
 walkdir = "2"
 clap = { version = "4", features = ["derive"] }
-eframe = "0.27"
 egui = "0.27"
 parking_lot = "0.12"
 # thpatch - not on crates.io, disabled for now
@@ -21,9 +20,29 @@ ogg = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[target.'cfg(not(windows))'.dependencies]
+eframe = "0.27"
+
 [target.'cfg(windows)'.dependencies]
+egui-winit = { version = "0.27", default-features = false, features = ["accesskit", "clipboard"] }
+memmap2 = "0.9"
 raw-window-handle = "0.6"
-windows = { version = "0.54", features = ["Foundation", "Media", "Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_WinRT", "Win32_UI_Shell"] }
+winit = { version = "0.29", default-features = false, features = ["rwh_06"] }
+windows = { version = "0.54", features = ["Foundation", "Media", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+lto = "fat"
+strip = "symbols"
+
+# Leave playback and rendering at the default release optimization level.
+[profile.release.package.accesskit_windows]
+opt-level = "s"
+
+[profile.release.package.clap_builder]
+opt-level = "s"
+
+[profile.release.package.winit]
+opt-level = "s"
 
 [build-dependencies]
 pkg-config = "0.3"

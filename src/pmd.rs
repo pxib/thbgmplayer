@@ -1,5 +1,8 @@
 use crate::pc98::Score;
+use byteorder::{ByteOrder, LittleEndian};
 use rodio::Source;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
@@ -10,6 +13,8 @@ use std::{io, path::Path, sync::mpsc};
 pub const RATE: u32 = 44_100;
 const CHUNK_FRAMES: usize = 2048;
 const CHUNK_SAMPLES: usize = CHUNK_FRAMES * 2;
+const CHUNK_BYTES: usize = CHUNK_SAMPLES * 2;
+const MEMORY_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
@@ -25,23 +30,123 @@ impl Timing {
 
 #[derive(Default)]
 pub struct Rendered {
-    chunks: Mutex<Vec<Arc<[i16]>>>,
+    pcm: Mutex<PcmCache>,
     pub progress: Arc<Progress>,
 }
 
 impl Rendered {
-    fn push(&self, chunk: Arc<[i16]>) {
-        let frames = chunk.len() / 2;
-        self.chunks.lock().unwrap().push(chunk);
+    fn new(score: &Score) -> Self {
+        Self {
+            pcm: Mutex::default(),
+            progress: Arc::new(Progress {
+                preview: Arc::clone(&score.preview),
+                ..Progress::default()
+            }),
+        }
+    }
+
+    fn push(&self, samples: &[i16]) -> io::Result<()> {
+        let mut bytes = [0; CHUNK_BYTES];
+        let bytes = &mut bytes[..samples.len() * 2];
+        LittleEndian::write_i16_into(samples, bytes);
+        let mut pcm = self.pcm.lock().unwrap();
+        let offset = self.progress.buffered_frames.load(Ordering::Relaxed) as usize * 4;
+        pcm.write(offset, bytes)?;
         self.progress
             .buffered_frames
-            .fetch_add(frames as u64, Ordering::Release);
+            .store((offset + bytes.len()) as u64 / 4, Ordering::Release);
+        Ok(())
+    }
+
+    fn read_chunk(&self, start: usize, bytes: &mut [u8; CHUNK_BYTES]) -> io::Result<usize> {
+        let end = self.progress.buffered_frames.load(Ordering::Acquire) as usize * 2;
+        let samples = end.saturating_sub(start).min(CHUNK_SAMPLES);
+        if samples != 0 {
+            self.pcm
+                .lock()
+                .unwrap()
+                .read(start * 2, &mut bytes[..samples * 2])?;
+        }
+        Ok(samples)
+    }
+
+    fn finish(&self, result: io::Result<Timing>) {
+        let timing = result.unwrap_or_else(|error| {
+            let _ = self.progress.error.set(error);
+            Timing {
+                frames: self.progress.buffered_frames.load(Ordering::Acquire),
+                loop_frame: None,
+            }
+        });
+        let _ = self.progress.timing.set(timing);
+    }
+}
+
+#[derive(Default)]
+struct PcmCache {
+    // Keep startup audio in memory and spill the rest to retain random access.
+    head: Vec<u8>,
+    tail: Option<File>,
+}
+
+impl PcmCache {
+    fn write(&mut self, offset: usize, bytes: &[u8]) -> io::Result<()> {
+        let head = MEMORY_BYTES.saturating_sub(offset).min(bytes.len());
+        self.head.extend_from_slice(&bytes[..head]);
+        if head < bytes.len() {
+            if self.tail.is_none() {
+                self.tail = Some(Self::open_tail()?);
+            }
+            let tail = self.tail.as_mut().unwrap();
+            tail.seek(SeekFrom::Start((offset + head - MEMORY_BYTES) as u64))?;
+            tail.write_all(&bytes[head..])?;
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, offset: usize, bytes: &mut [u8]) -> io::Result<()> {
+        let head = MEMORY_BYTES.saturating_sub(offset).min(bytes.len());
+        if head != 0 {
+            bytes[..head].copy_from_slice(&self.head[offset..offset + head]);
+        }
+        if head < bytes.len() {
+            let tail = self.tail.as_mut().ok_or(io::ErrorKind::UnexpectedEof)?;
+            tail.seek(SeekFrom::Start((offset + head - MEMORY_BYTES) as u64))?;
+            tail.read_exact(&mut bytes[head..])?;
+        }
+        Ok(())
+    }
+
+    fn open_tail() -> io::Result<File> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+            options.custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0);
+        }
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("thbgm-{}-{id}.pcm", std::process::id()));
+            match options.open(&path) {
+                Ok(file) => {
+                    #[cfg(not(windows))]
+                    std::fs::remove_file(path)?;
+                    return Ok(file);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
     }
 }
 
 #[derive(Default)]
 pub struct Progress {
     timing: OnceLock<Timing>,
+    error: OnceLock<io::Error>,
     preview: Arc<OnceLock<Timing>>,
     buffered_frames: AtomicU64,
 }
@@ -53,6 +158,10 @@ impl Progress {
 
     pub fn preview(&self) -> Option<Timing> {
         self.preview.get().copied()
+    }
+
+    pub fn error(&self) -> Option<&io::Error> {
+        self.error.get()
     }
 
     pub fn seek_limit(&self) -> u64 {
@@ -73,8 +182,9 @@ pub struct PmdSource {
     samples_read: Arc<AtomicU64>,
     played: u64,
     looping: bool,
-    chunk: Option<Arc<[i16]>>,
-    chunk_index: usize,
+    chunk: Box<[u8; CHUNK_BYTES]>,
+    chunk_start: usize,
+    chunk_len: usize,
     silence: usize,
     lookahead: u64,
 }
@@ -92,8 +202,9 @@ impl PmdSource {
             samples_read,
             played: 0,
             looping,
-            chunk: None,
-            chunk_index: usize::MAX,
+            chunk: Box::new([0; CHUNK_BYTES]),
+            chunk_start: 0,
+            chunk_len: 0,
             silence: 0,
             lookahead: 0,
         }
@@ -124,35 +235,32 @@ impl Iterator for PmdSource {
             self.silence = 127;
             return Some(0);
         }
-        let mut offset = self.position % CHUNK_SAMPLES;
-        if self
-            .chunk
-            .as_ref()
-            .is_none_or(|chunk| offset == 0 || offset >= chunk.len())
-        {
+        let mut offset = self.position.wrapping_sub(self.chunk_start);
+        if offset >= self.chunk_len {
             if let Some(timing) = self.audio.progress.timing() {
                 if self.position >= timing.frames as usize * 2 {
-                    if !self.looping || timing.frames == 0 {
+                    if !self.looping || timing.frames == 0 || self.audio.progress.error().is_some()
+                    {
                         return None;
                     }
                     self.position = timing.loop_frame.unwrap_or(0) as usize * 2;
-                    offset = self.position % CHUNK_SAMPLES;
+                    offset = self.position.wrapping_sub(self.chunk_start);
                 }
             }
-            let index = self.position / CHUNK_SAMPLES;
-            if self.chunk_index != index {
-                self.chunk = self.audio.chunks.lock().unwrap().get(index).cloned();
-                if self.chunk.is_some() {
-                    self.chunk_index = index;
-                }
+            if offset >= self.chunk_len {
+                offset = self.position % CHUNK_SAMPLES;
+                self.chunk_start = self.position - offset;
+                self.chunk_len = match self.audio.read_chunk(self.chunk_start, &mut self.chunk) {
+                    Ok(len) => len,
+                    Err(error) => {
+                        let _ = self.audio.progress.error.set(error);
+                        return None;
+                    }
+                };
             }
         }
-        if let Some(sample) = self
-            .chunk
-            .as_ref()
-            .and_then(|chunk| chunk.get(offset))
-            .copied()
-        {
+        if offset < self.chunk_len {
+            let sample = LittleEndian::read_i16(&self.chunk[offset * 2..]);
             self.position += 1;
             self.played += 1;
             self.samples_read.store(self.played, Ordering::Relaxed);
@@ -173,7 +281,7 @@ mod tests {
     #[test]
     fn source_plays_buffered_pcm_before_timing_is_ready() {
         let audio = Arc::new(Rendered::default());
-        audio.chunks.lock().unwrap().push(vec![1, 2, 3, 4].into());
+        audio.push(&[1, 2, 3, 4]).unwrap();
         let count = Arc::new(AtomicU64::new(0));
         let mut source = PmdSource::new(Arc::clone(&audio), 0, true, Arc::clone(&count));
         assert_eq!(source.by_ref().take(4).collect::<Vec<_>>(), [1, 2, 3, 4]);
@@ -194,6 +302,49 @@ mod tests {
         assert_eq!(once.next(), Some(3));
         assert_eq!(once.next(), Some(4));
         assert_eq!(once.next(), None);
+    }
+
+    #[test]
+    fn spilled_pcm_keeps_seek_and_loop_boundaries() {
+        let audio = Arc::new(Rendered::default());
+        let split = (MEMORY_BYTES / 4) as u64;
+        for _ in 0..MEMORY_BYTES / CHUNK_BYTES {
+            audio.push(&[1; CHUNK_SAMPLES]).unwrap();
+        }
+        let source = |frame, looping| {
+            PmdSource::new(
+                Arc::clone(&audio),
+                frame,
+                looping,
+                Arc::new(AtomicU64::new(0)),
+            )
+        };
+        let mut live = source(split - 1, true);
+        assert_eq!(live.by_ref().take(2).collect::<Vec<_>>(), [1, 1]);
+        assert!(live.by_ref().take(128).all(|sample| sample == 0));
+        audio.push(&[-2, 3, -4, 5]).unwrap();
+        assert_eq!(audio.progress.seek_limit(), split + 1);
+        assert_eq!(live.by_ref().take(4).collect::<Vec<_>>(), [-2, 3, -4, 5]);
+        let pcm = audio.pcm.lock().unwrap();
+        assert_eq!(pcm.head.len(), MEMORY_BYTES);
+        assert_eq!(pcm.tail.as_ref().unwrap().metadata().unwrap().len(), 8);
+        drop(pcm);
+        audio.finish(Ok(Timing {
+            frames: split + 2,
+            loop_frame: Some(split - 1),
+        }));
+        assert_eq!(live.take(6).collect::<Vec<_>>(), [1, 1, -2, 3, -4, 5]);
+        assert_eq!(source(split + 1, false).collect::<Vec<_>>(), [-4, 5]);
+    }
+
+    #[test]
+    fn render_failure_does_not_loop_partial_audio() {
+        let audio = Arc::new(Rendered::default());
+        audio.push(&[1, -1]).unwrap();
+        audio.finish(Err(io::Error::other("The PCM cache is full")));
+        let source = PmdSource::new(Arc::clone(&audio), 0, true, Arc::new(AtomicU64::new(0)));
+        assert_eq!(source.collect::<Vec<_>>(), [1, -1]);
+        assert!(audio.progress.error().is_some());
     }
 
     #[cfg(windows)]
@@ -248,12 +399,8 @@ mod tests {
                 assert!(measured_loop.abs_diff(rendered_loop) < u64::from(RATE));
             }
             assert!(
-                audio
-                    .chunks
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|chunk| { chunk.iter().any(|sample| sample.unsigned_abs() > 64) }),
+                PmdSource::new(Arc::clone(&audio), 0, false, Arc::new(AtomicU64::new(0)))
+                    .any(|sample| sample.unsigned_abs() > 64),
                 "{name} {filename}"
             );
             if let Some(loop_frame) = timing.loop_frame {
@@ -299,7 +446,7 @@ mod tests {
             .position(|entry| entry.filename() == Some("LOGO.M86"))
             .unwrap();
         let transport = Transport::new(
-            eframe::egui::Context::default(),
+            egui::Context::default(),
             0,
             PlaybackMode::Loop,
             crate::playback::PlaybackSettings::default(),
@@ -419,13 +566,7 @@ pub fn stream(
 }
 
 fn start_mdt(score: &Score, samples_dir: &Path) -> io::Result<Arc<Rendered>> {
-    let rendered = Arc::new(Rendered {
-        chunks: Default::default(),
-        progress: Arc::new(Progress {
-            preview: Arc::clone(&score.preview),
-            ..Progress::default()
-        }),
-    });
+    let rendered = Arc::new(Rendered::new(score));
     let score = score.clone();
     let samples_dir = samples_dir.to_owned();
     let target = Arc::downgrade(&rendered);
@@ -440,19 +581,18 @@ fn start_mdt(score: &Score, samples_dir: &Path) -> io::Result<Arc<Rendered>> {
                 let _ = score.preview.set(timing);
                 song.render(&samples_dir, CHUNK_FRAMES, |samples| {
                     let target = target.upgrade().ok_or(io::ErrorKind::Interrupted)?;
-                    target.push(samples.into());
+                    target.push(samples)?;
                     if let Some(ready) = ready.take() {
                         let _ = ready.send(Ok(()));
                     }
                     Ok(())
                 })?;
-                if let Some(target) = target.upgrade() {
-                    let _ = target.progress.timing.set(timing);
-                }
-                Ok(())
+                Ok(timing)
             })();
             if let Some(ready) = ready {
-                let _ = ready.send(result);
+                let _ = ready.send(result.map(|_| ()));
+            } else if let Some(target) = target.upgrade() {
+                target.finish(result);
             }
         })?;
     started
@@ -463,7 +603,7 @@ fn start_mdt(score: &Score, samples_dir: &Path) -> io::Result<Arc<Rendered>> {
 
 #[cfg(windows)]
 mod windows_backend {
-    use super::{Progress, Rendered, Timing, CHUNK_FRAMES, RATE};
+    use super::{Rendered, Timing, CHUNK_FRAMES, RATE};
     use crate::pc98::Score;
     use std::ffi::{c_char, c_void};
     use std::os::windows::ffi::OsStrExt;
@@ -718,13 +858,7 @@ mod windows_backend {
     }
 
     pub fn start(score: &Score, samples_dir: &Path) -> io::Result<Arc<Rendered>> {
-        let rendered = Arc::new(Rendered {
-            chunks: Default::default(),
-            progress: Arc::new(Progress {
-                preview: Arc::clone(&score.preview),
-                ..Progress::default()
-            }),
-        });
+        let rendered = Arc::new(Rendered::new(score));
         let render_score = Arc::clone(&score.data);
         let target = Arc::downgrade(&rendered);
         let directory = samples_dir.to_owned();
@@ -776,9 +910,8 @@ mod windows_backend {
                     return Err(io::ErrorKind::Interrupted.into());
                 };
                 if !chunk.is_empty() {
-                    let completed =
-                        std::mem::replace(&mut chunk, Vec::with_capacity(CHUNK_FRAMES * 2));
-                    target.push(completed.into());
+                    target.push(&chunk)?;
+                    chunk.clear();
                 }
                 if let Some(timing) = timing {
                     let _ = target.progress.timing.set(timing);
@@ -791,6 +924,8 @@ mod windows_backend {
         });
         if let Some(sender) = ready {
             let _ = sender.send(result.map(|_| ()));
+        } else if let Some(target) = target.upgrade() {
+            target.finish(result);
         }
     }
 
@@ -801,9 +936,23 @@ mod windows_backend {
     ) -> io::Result<Timing> {
         let decoder = open(samples_dir)?;
         decoder.load(&score.data)?;
-        // A single frame per call detects exactly where PMDWin crosses a
-        // loop boundary. Playback uses larger blocks to fill its buffers.
-        render_pcm::<1>(&decoder, |block, _, _| write(block))
+        // Measure the boundary one frame at a time, but deliver PCM in blocks.
+        let mut pcm = Vec::with_capacity(CHUNK_FRAMES * 2);
+        let mut measured = 0;
+        render_pcm::<1>(&decoder, |block, boundary, _| {
+            pcm.extend_from_slice(block);
+            measured += 1;
+            if measured == CHUNK_FRAMES || boundary {
+                write(&pcm)?;
+                pcm.clear();
+                measured = 0;
+            }
+            Ok(())
+        })
+        .and_then(|timing| {
+            write(&pcm)?;
+            Ok(timing)
+        })
     }
 
     fn render_pcm<const BLOCK: usize>(

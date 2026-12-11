@@ -1,7 +1,7 @@
 use crate::bgm::{self, TrackSource};
 use crate::player::{fade_sample, frame_at, PlaylistEntry};
 use crate::pmd;
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use byteorder::{ByteOrder, LittleEndian, ReadBytesExt, WriteBytesExt};
 use rodio::{Decoder, Source};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -422,16 +422,13 @@ impl<'a> Audio<'a> {
     ) -> io::Result<Self> {
         check_cancel(cancel)?;
         let audio = match entry {
-            PlaylistEntry::Archive { path, track, .. } => {
-                let source = TrackSource::open_at(path, track, false, 0)?;
-                Self {
-                    input: Input::Archive(path, track),
-                    channels: source.channels(),
-                    rate: source.sample_rate(),
-                    frames: track.frames(),
-                    loop_frame: track.loop_frame().unwrap_or(0),
-                }
-            }
+            PlaylistEntry::Archive { path, track, .. } => Self {
+                input: Input::Archive(path, track),
+                channels: track.channels(),
+                rate: track.sample_rate(),
+                frames: track.frames(),
+                loop_frame: track.loop_frame().unwrap_or(0),
+            },
             PlaylistEntry::File { path, .. } => {
                 if let Some(reader) = pcm_wav(path) {
                     let spec = reader.spec();
@@ -453,12 +450,12 @@ impl<'a> Audio<'a> {
             }
             PlaylistEntry::Pc98 { path, score } => Self::spool(scratch, |writer| {
                 let path = std::path::absolute(path)?;
+                let mut bytes = Vec::new();
                 let timing = pmd::stream(score, path.parent().unwrap(), |block| {
                     check_cancel(cancel)?;
-                    for &sample in block {
-                        writer.write_i16::<LittleEndian>(sample)?;
-                    }
-                    Ok(())
+                    bytes.resize(block.len() * 2, 0);
+                    LittleEndian::write_i16_into(block, &mut bytes);
+                    writer.write_all(&bytes)
                 })?;
                 Ok((2, pmd::RATE, timing.frames, timing.loop_frame.unwrap_or(0)))
             })?,
@@ -491,6 +488,11 @@ impl<'a> Audio<'a> {
         match &self.input {
             Input::Archive(path, track) => {
                 let mut source = TrackSource::open_at(path, track, false, frame)?;
+                if source.channels() != self.channels || source.sample_rate() != self.rate {
+                    return Err(io::Error::other(
+                        "The archive audio format changed during export",
+                    ));
+                }
                 Ok(Box::new(move || {
                     source
                         .next()
@@ -615,27 +617,21 @@ impl Encoder {
     fn write(&mut self, samples: &[i16]) -> io::Result<()> {
         match self {
             Self::Wav(writer) => {
+                let mut block = writer.get_i16_writer(samples.len() as u32);
                 for &sample in samples {
-                    writer.write_sample(sample).map_err(io::Error::other)?;
+                    block.write_sample(sample);
                 }
-                Ok(())
+                block.flush().map_err(io::Error::other)
             }
-            Self::Flac(flac) => {
-                flac.bytes.clear();
-                for &sample in samples {
-                    flac.bytes.extend_from_slice(&sample.to_le_bytes());
-                }
+            Self::Flac(flac) | Self::Mp3(flac) => {
+                flac.bytes.resize(samples.len() * 2, 0);
+                LittleEndian::write_i16_into(samples, &mut flac.bytes);
                 flac.child
                     .stdin
                     .as_mut()
                     .unwrap()
                     .write_all(&flac.bytes)
                     .map_err(|error| flac.error(error))
-            }
-            Self::Mp3(flac) => {
-                flac.bytes.clear();
-                for &sample in samples { flac.bytes.extend_from_slice(&sample.to_le_bytes()); }
-                flac.child.stdin.as_mut().unwrap().write_all(&flac.bytes).map_err(|error| flac.error(error))
             }
         }
     }

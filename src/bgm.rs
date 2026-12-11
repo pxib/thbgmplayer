@@ -112,6 +112,10 @@ impl Track {
         self.sample_rate
     }
 
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+
     pub fn frames(&self) -> u64 {
         self.total_bytes / self.frame_bytes()
     }
@@ -310,6 +314,7 @@ pub fn find_bgm_archive(path: &Path) -> io::Result<Option<PathBuf>> {
 
 pub struct LibraryScan {
     pub games: Vec<PathBuf>,
+    pub spinoffs: std::collections::HashSet<PathBuf>,
     pub unavailable: usize,
 }
 
@@ -324,27 +329,10 @@ pub fn game_label(path: &Path) -> std::borrow::Cow<'_, str> {
     )
 }
 
-/// Whether a library entry is a numbered main series game rather than a spinoff.
-pub fn is_main_game(path: &Path) -> bool {
-    if crate::pc98::is_image(path) {
-        return crate::pc98::game_number(path).is_some();
-    }
-    let Ok(Some(archive)) = find_bgm_archive(path) else {
-        return true;
-    };
-    if let Some(game) = tasofro::Game::from_archive(&archive) {
-        return false;
-    }
-    let mut header = [0; HEADER_SIZE as usize];
-    File::open(archive)
-        .and_then(|mut file| file.read_exact(&mut header))
-        .map(|_| header[9] != 0x50)
-        .unwrap_or(true)
-}
-
 pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
     std::fs::read_dir(root)?;
     let mut games = Vec::new();
+    let mut spinoffs = std::collections::HashSet::new();
     let mut unavailable = 0;
     let mut directories = walkdir::WalkDir::new(root).into_iter();
     while let Some(entry) = directories.next() {
@@ -361,26 +349,37 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
             continue;
         }
         let directory = entry.path();
-        if directory.join("bgm").join("th06_01.wav").is_file() {
+        let classic = directory.join("bgm").join("th06_01.wav").is_file();
+        let archive = find_bgm_archive(directory).ok().flatten();
+        if classic {
+            // A co-located archive takes precedence when opening the folder.
+            if archive.as_ref().is_some_and(|archive| {
+                tasofro::Game::from_archive(archive).is_some()
+                    || archive_header(archive).is_ok_and(|header| header[9] == 0x50)
+            }) {
+                spinoffs.insert(directory.to_owned());
+            }
             games.push(([6, 0], directory.to_owned()));
             directories.skip_current_dir();
             continue;
         }
-        let Some(archive) = find_bgm_archive(directory).ok().flatten() else {
+        let Some(archive) = archive else {
             continue;
         };
         if let Some(game) = tasofro::Game::from_archive(&archive) {
             games.push((game.number(), directory.to_owned()));
+            spinoffs.insert(directory.to_owned());
             directories.skip_current_dir();
             continue;
         }
-        let mut header = [0; HEADER_SIZE as usize];
-        if File::open(archive)
-            .and_then(|mut file| file.read_exact(&mut header))
-            .is_ok()
-            && &header[..4] == b"ZWAV"
+        if let Some(header) = archive_header(&archive)
+            .ok()
+            .filter(|header| &header[..4] == b"ZWAV")
         {
             games.push(([header[9], header[8]], directory.to_owned()));
+            if header[9] == 0x50 {
+                spinoffs.insert(directory.to_owned());
+            }
             // A game folder may also contain installer or backup copies.
             directories.skip_current_dir();
         } else {
@@ -390,8 +389,15 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
     games.sort();
     Ok(LibraryScan {
         games: games.into_iter().map(|(_, folder)| folder).collect(),
+        spinoffs,
         unavailable,
     })
+}
+
+fn archive_header(path: &Path) -> io::Result<[u8; HEADER_SIZE as usize]> {
+    let mut header = [0; HEADER_SIZE as usize];
+    File::open(path)?.read_exact(&mut header)?;
+    Ok(header)
 }
 
 fn apply_music_room(data: &mut GameData, name: &str, tracks: &mut [Track]) -> bool {
