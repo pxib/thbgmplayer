@@ -8,7 +8,9 @@ On Windows, build with `cargo build --release`, then open `target\release\touhou
 
 Open **Settings → Library** and choose the folder containing your games, or paste the folder path and click **Apply**. Click a game in the sidebar to browse its tracks while the current song keeps playing. Use **Refresh** or press **F5** to rescan the library and reload the open game.
 
-Use the search box above the track list to find a track by title or filename across your library. Each result shows its game. Click a result to play it, or click **Clear** to return to the open game's track list.
+Use the search box above the track list to find a track by title, character name, or filename across your library. Each result shows its game. Click a result to play it, or click **Clear** to return to the open game's track list.
+
+Tracks in the bundled [character theme catalog](src/character_themes.rs) show a dimmed character credit after the Music Room title. The catalog covers selected themes from Touhou 1 and 6–20, plus Touhou 14.5 and 17.5, including shared themes and alternate versions.
 
 Right-click a track in a game or search result to add it to **Favourites** or a custom playlist. To create a playlist, click **+** beside **Playlists** and enter a name. Each playlist can include tracks from multiple games. Use the menu beside a saved track to remove it or change its position in a custom playlist.
 

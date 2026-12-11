@@ -96,6 +96,34 @@ impl PlaylistEntry {
         }
     }
 
+    pub fn original_key(&self) -> Option<(String, String)> {
+        let mut stem = Path::new(self.filename()?)
+            .file_stem()?
+            .to_str()?
+            .to_ascii_lowercase();
+        if let Self::Pc98 { path, .. } = self {
+            return Some((format!("th{:02}", pc98::game_number(path)?), stem));
+        }
+        if let Self::Archive {
+            path, alternate, ..
+        } = self
+        {
+            if let Some(game) = crate::tasofro::Game::from_archive(path) {
+                return Some((game.code().to_owned(), stem));
+            }
+            // The normal and Spirit World versions share a composition ID.
+            if alternate.is_some() && stem.ends_with('b') {
+                stem.pop();
+            }
+        }
+        let (game, _) = stem.split_once('_')?;
+        let number = game.strip_prefix("th")?;
+        if number.len() < 2 || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        Some((game.to_owned(), stem))
+    }
+
     pub fn commentary(&self) -> Option<&Arc<str>> {
         match self {
             Self::File { commentary, .. } => commentary.as_ref(),
@@ -770,27 +798,32 @@ fn append_file(
             }
         }
     }
-    let source = Decoder::new(BufReader::new(File::open(path)?))?;
-    let rate = source.sample_rate();
+    let open = || -> Result<_, Box<dyn std::error::Error>> {
+        Decoder::new(BufReader::new(File::open(path)?)).map_err(Into::into)
+    };
+    let mut source = Some(open()?);
+    let decoder = source.as_ref().unwrap();
+    let rate = decoder.sample_rate();
     let exact = segment.options.passes.is_some() && (looping || segment.options.fade_seconds > 0.0);
     let total = if exact {
         // Container durations can be missing or rounded. Count decoded frames
         // once so a finite repeat or fade ends at the actual PCM boundary.
-        let channels = u64::from(source.channels());
-        let (lower, upper) = source.size_hint();
+        let channels = u64::from(decoder.channels());
+        let (lower, upper) = decoder.size_hint();
         let samples = if upper == Some(lower) {
             lower
         } else {
-            Decoder::new(BufReader::new(File::open(path)?))?.count()
+            source.take().unwrap().count()
         } as u64;
         Some(samples / channels)
     } else {
-        source
+        decoder
             .total_duration()
             .map(|duration| frame_at(duration.as_secs_f64(), rate))
     };
     let frame = frame_at(seconds, rate).min(total.unwrap_or(u64::MAX));
     if looping && total != Some(0) {
+        drop(source);
         let source = Decoder::new_looped(BufReader::new(File::open(path)?))?;
         return Ok(Timeline::append(
             sink,
@@ -800,6 +833,10 @@ fn append_file(
             segment,
         ));
     }
+    let source = match source {
+        Some(source) => source,
+        None => open()?,
+    };
     Ok(Timeline::append(
         sink,
         skip_frames(source, frame),

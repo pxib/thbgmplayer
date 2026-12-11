@@ -1,5 +1,6 @@
 use crate::arrangements::Catalog;
 use crate::bgm;
+use crate::character_themes;
 use crate::collections::{self, Collections, CustomPlaylist, SavedTrack};
 #[cfg(windows)]
 use crate::discord_presence::{Activity, DiscordPresence};
@@ -1143,10 +1144,14 @@ impl TouhouPlayerApp {
                             .skip(rows.start)
                             .take(rows.len())
                         {
+                            let label = egui::text::LayoutJob::simple_singleline(
+                                bgm::game_label(folder).into_owned(),
+                                font.clone(),
+                                egui::Color32::PLACEHOLDER,
+                            );
                             let label = single_line_galley(
                                 ui,
-                                bgm::game_label(folder).into_owned(),
-                                &font,
+                                label,
                                 ui.available_width() - 2.0 * ui.spacing().button_padding.x,
                             );
                             let active = self.collection_view.is_none()
@@ -1528,24 +1533,26 @@ impl TouhouPlayerApp {
                             Some(PlaylistEntry::Pc98 { path, .. }) => path.as_path(),
                             _ => saved.location(),
                         };
-                        let subtitle = bgm::game_label(game);
-                        let label = if let Some(entry) = entry {
-                            let title = match entry {
-                                PlaylistEntry::Pc98 { score, .. } => {
-                                    score.title.as_deref().unwrap_or(&saved.title)
-                                }
-                                _ => &saved.title,
-                            };
-                            format!("{title} · {subtitle}")
-                        } else {
-                            format!("{} · {subtitle} (unavailable)", saved.title)
+                        let game_name = bgm::game_label(game);
+                        let title = match entry {
+                            Some(PlaylistEntry::Pc98 { score, .. }) => {
+                                score.title.as_deref().unwrap_or(&saved.title)
+                            }
+                            _ => &saved.title,
                         };
-                        let label = single_line_galley(
-                            ui,
-                            label,
-                            &font,
-                            ui.available_width() - actions_width,
+                        let mut label = track_title_layout(ui, entry, title.to_owned(), &font);
+                        let availability = if entry.is_some() {
+                            ""
+                        } else {
+                            " (unavailable)"
+                        };
+                        label.append(
+                            &format!(" · {game_name}{availability}"),
+                            0.0,
+                            egui::TextFormat::simple(font.clone(), egui::Color32::PLACEHOLDER),
                         );
+                        let label =
+                            single_line_galley(ui, label, ui.available_width() - actions_width);
                         let mut response = ui
                             .add_enabled(entry.is_some(), egui::Button::new(Arc::clone(&label)))
                             .on_disabled_hover_text(
@@ -1721,12 +1728,13 @@ impl TouhouPlayerApp {
                             - 2.0 * padding.x
                             - duration.size().x
                             - ui.spacing().item_spacing.x;
-                        let title = single_line_galley(
+                        let title = track_title_layout(
                             ui,
+                            Some(entry),
                             format!("{}. {}", index + 1, entry.name()),
                             &font,
-                            title_width,
                         );
+                        let title = single_line_galley(ui, title, title_width);
                         let selected = self.selected_tracks.contains(&index)
                             || (self.selected_tracks.is_empty() && index == self.current_index);
                         let mut response = ui.selectable_label(selected, Arc::clone(&title));
@@ -1833,7 +1841,7 @@ impl TouhouPlayerApp {
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.search_query)
-                    .hint_text("Search all games by title or filename")
+                    .hint_text("Search by title, character, or filename")
                     .desired_width((ui.available_width() - 56.0).max(100.0)),
             );
             if ui
@@ -1925,20 +1933,23 @@ impl TouhouPlayerApp {
                 for &(game_index, track) in &results[rows] {
                     let game = index.game(game_index);
                     let entry = &game.entries[track];
-                    let text = match entry.filename() {
+                    let game_info = match entry.filename() {
                         Some(filename) if filename != entry.name() => {
-                            format!("{}\n{} · {filename}", entry.name(), game.name)
+                            format!("\n{} · {filename}", game.name)
                         }
-                        _ => format!("{}\n{}", entry.name(), game.name),
+                        _ => format!("\n{}", game.name),
                     };
                     let selected = self.loaded_game.as_ref() == Some(&game.folder)
                         && track == self.current_index;
-                    let mut label = egui::text::LayoutJob::simple(
-                        text,
-                        font.clone(),
-                        egui::Color32::PLACEHOLDER,
-                        (ui.available_width() - 2.0 * ui.spacing().button_padding.x).max(0.0),
+                    let mut label =
+                        track_title_layout(ui, Some(entry), entry.name().to_owned(), &font);
+                    label.append(
+                        &game_info,
+                        0.0,
+                        egui::TextFormat::simple(font.clone(), egui::Color32::PLACEHOLDER),
                     );
+                    label.wrap.max_width =
+                        (ui.available_width() - 2.0 * ui.spacing().button_padding.x).max(0.0);
                     label.wrap.max_rows = 2;
                     label.wrap.break_anywhere = true;
                     let label = ui.painter().layout_job(label);
@@ -1984,7 +1995,13 @@ impl TouhouPlayerApp {
             .open(&mut open)
             .default_width(480.0)
             .show(ctx, |ui| {
-                ui.heading(entry.name());
+                let font = egui::TextStyle::Heading.resolve(ui.style());
+                ui.label(track_title_layout(
+                    ui,
+                    Some(entry),
+                    entry.name().to_owned(),
+                    &font,
+                ));
                 egui::ScrollArea::vertical()
                     .max_height(360.0)
                     .show(ui, |ui| {
@@ -2118,12 +2135,11 @@ impl TouhouPlayerApp {
             let paused = self.playback.paused;
             let playing = self.playback.playing.as_ref().filter(|_| active);
             if let Some(playing) = playing {
-                let name = playing.entries[playing.index].name();
-                ui.label(if paused {
-                    format!("Paused  {name}")
-                } else {
-                    format!("Playing  {name}")
-                });
+                let entry = &playing.entries[playing.index];
+                let status = if paused { "Paused" } else { "Playing" };
+                let title = format!("{status}  {}", entry.name());
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                ui.label(track_title_layout(ui, Some(entry), title, &font));
             } else {
                 ui.label("Idle");
             }
@@ -2238,18 +2254,34 @@ impl TouhouPlayerApp {
     }
 }
 
-fn single_line_galley(
+fn track_title_layout(
     ui: &egui::Ui,
-    text: String,
+    entry: Option<&PlaylistEntry>,
+    title: String,
     font: &egui::FontId,
-    width: f32,
-) -> Arc<egui::Galley> {
+) -> egui::text::LayoutJob {
     let mut label = egui::text::LayoutJob::simple(
-        text,
+        title,
         font.clone(),
         egui::Color32::PLACEHOLDER,
-        width.max(0.0),
+        f32::INFINITY,
     );
+    if let Some(theme) = entry.and_then(character_themes::subtitle) {
+        label.append(
+            &format!(" · {theme}"),
+            0.0,
+            egui::TextFormat::simple(font.clone(), ui.visuals().weak_text_color()),
+        );
+    }
+    label
+}
+
+fn single_line_galley(
+    ui: &egui::Ui,
+    mut label: egui::text::LayoutJob,
+    width: f32,
+) -> Arc<egui::Galley> {
+    label.wrap.max_width = width.max(0.0);
     label.wrap.max_rows = 1;
     label.wrap.break_anywhere = true;
     label.break_on_newline = false;
@@ -2694,7 +2726,11 @@ mod tests {
         let mut app = TouhouPlayerApp {
             playlist: vec![
                 PlaylistEntry::file(PathBuf::from(title)),
-                PlaylistEntry::file(PathBuf::from("Short.wav")),
+                PlaylistEntry::File {
+                    path: "th06_15.wav".into(),
+                    title: Some(title.to_owned()),
+                    commentary: None,
+                },
             ]
             .into(),
             track_durations: vec!["2:59".to_owned(), "1:02:03".to_owned()],
@@ -2725,10 +2761,19 @@ mod tests {
                     .unwrap()
             };
             let long_title = find_text(&format!("1. {title}"));
+            let themed_title = find_text(&format!("2. {title} · Flandre Scarlet’s theme"));
             let right_edge = |text: &egui::epaint::TextShape| text.pos.x + text.galley.size().x;
             let duration_edge = right_edge(find_text("2:59"));
             assert_eq!(long_title.galley.elided, elided);
             assert!(right_edge(long_title) < find_text("2:59").pos.x);
+            assert!(right_edge(themed_title) < find_text("1:02:03").pos.x);
+            assert_eq!(themed_title.galley.elided, elided);
+            let sections = &themed_title.galley.job.sections;
+            assert_eq!(sections[0].format.color, egui::Color32::PLACEHOLDER);
+            assert_eq!(
+                sections[1].format.color,
+                ctx.style().visuals.weak_text_color()
+            );
             assert!((right_edge(find_text("1:02:03")) - duration_edge).abs() < 1.0);
             assert!((right_edge(find_text("Duration")) - duration_edge).abs() < 1.0);
             assert!(duration_edge > width - 20.0);
@@ -2829,7 +2874,7 @@ mod tests {
             app.arrangement_track = None;
             let ctx = egui::Context::default();
             let mut frame = |events| frame(&mut app, &ctx, events);
-            let row = text_position(&frame(vec![]), "1. Track").unwrap();
+            let row = text_position(&frame(vec![]), "1. Track · Cirno’s theme").unwrap();
             let _ = frame(vec![egui::Event::PointerMoved(row)]);
             let _ = frame(pointer(row, egui::PointerButton::Secondary, true));
             let _ = frame(pointer(row, egui::PointerButton::Secondary, false));

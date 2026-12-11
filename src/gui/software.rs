@@ -110,14 +110,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             Event::UserEvent(WindowMessage::Tray(event)) => {
                 let Ok(tray) = &mut tray else { return };
                 match event {
-                    tray::Event::Minimized
-                        if app.minimize_to_tray
-                            && !tray.is_active()
-                            && window.is_minimized() == Some(true) =>
-                    {
-                        match tray.add_icon() {
-                            Ok(()) => window.set_visible(false),
-                            Err(error) => app.status = error.to_string(),
+                    tray::Event::Minimized if window.is_minimized() == Some(true) => {
+                        pixels = Vec::new();
+                        if app.minimize_to_tray && !tray.is_active() {
+                            match tray.add_icon() {
+                                Ok(()) => window.set_visible(false),
+                                Err(error) => app.status = error.to_string(),
+                            }
                         }
                     }
                     tray::Event::Activate if tray.is_active() => restore_from_tray(&window, tray),
@@ -288,7 +287,11 @@ fn paint(
         && window.is_visible() == Some(true)
         && window.is_minimized() != Some(true)
     {
-        pixels.resize(size.width as usize * size.height as usize, 0);
+        let area = size.width as usize * size.height as usize;
+        if pixels.capacity() / 2 > area {
+            *pixels = Vec::new();
+        }
+        pixels.resize(area, 0);
         let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
         painter.paint(
             &meshes,
@@ -298,6 +301,8 @@ fn paint(
         );
         window.pre_present_notify();
         present(handle, size.width as i32, size.height as i32, pixels)?;
+    } else {
+        *pixels = Vec::new();
     }
     for id in output.textures_delta.free {
         painter.free_texture(id);

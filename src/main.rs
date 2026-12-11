@@ -3,6 +3,7 @@
 mod archive_vorbis;
 mod arrangements;
 mod bgm;
+mod character_themes;
 mod collections;
 #[cfg(windows)]
 mod discord_presence;

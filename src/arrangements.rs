@@ -1,4 +1,4 @@
-use crate::{pc98, player::PlaylistEntry};
+use crate::player::PlaylistEntry;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io;
@@ -98,7 +98,9 @@ impl Catalog {
     }
 
     pub fn for_track(&self, entry: &PlaylistEntry) -> impl ExactSizeIterator<Item = &Arrangement> {
-        let matches = original_key(entry).and_then(|key| self.by_original.get(&key));
+        let matches = entry
+            .original_key()
+            .and_then(|key| self.by_original.get(&key));
         matches
             .map_or(&[][..], Vec::as_slice)
             .iter()
@@ -106,41 +108,10 @@ impl Catalog {
     }
 }
 
-fn original_key(entry: &PlaylistEntry) -> Option<(String, String)> {
-    let mut stem = Path::new(entry.filename()?)
-        .file_stem()?
-        .to_str()?
-        .to_ascii_lowercase();
-    if let PlaylistEntry::Pc98 { path, .. } = entry {
-        return Some((format!("th{:02}", pc98::game_number(path)?), stem));
-    }
-    if let PlaylistEntry::Archive { path, .. } = entry {
-        if let Some(game) = crate::tasofro::Game::from_archive(path) {
-            return Some((game.code().to_owned(), stem));
-        }
-    }
-    // Use one composition ID for the normal and Spirit World versions.
-    if matches!(
-        entry,
-        PlaylistEntry::Archive {
-            alternate: Some(_),
-            ..
-        }
-    ) && stem.ends_with('b')
-    {
-        stem.pop();
-    }
-    let (game, _) = stem.split_once('_')?;
-    let number = game.strip_prefix("th")?;
-    if number.len() < 2 || !number.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    Some((game.to_owned(), stem))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pc98;
 
     #[test]
     fn bundled_record_matches_both_originals() {

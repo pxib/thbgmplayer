@@ -1,4 +1,5 @@
 use crate::bgm::{find_bgm_archive, game_label};
+use crate::character_themes;
 use crate::player::{archive_playlist, directory_playlist, PlaylistEntry};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,7 +22,13 @@ impl IndexedGame {
         let keys = entries
             .iter()
             .map(|entry| {
-                format!("{}\n{}", entry.name(), entry.filename().unwrap_or_default()).to_lowercase()
+                let theme = character_themes::subtitle(entry).unwrap_or_default();
+                format!(
+                    "{}\n{}\n{theme}",
+                    entry.name(),
+                    entry.filename().unwrap_or_default()
+                )
+                .to_lowercase()
             })
             .collect();
         let game_key = format!("{name}\n{original_name}").to_lowercase();
@@ -123,5 +130,37 @@ mod tests {
         assert_eq!(index.matches("imperishable").len(), 2);
         assert!(index.matches("spring").is_empty());
         assert!(index.matches("  ").is_empty());
+    }
+
+    #[test]
+    fn searches_character_themes_across_games_and_matches_either_shared_credit() {
+        let archive_entry = |name: &str| PlaylistEntry::Archive {
+            path: Arc::from(std::path::Path::new("data.cga")),
+            track: Arc::new(
+                crate::bgm::Track::wave(name.to_owned(), 0, 4, 2, 44100, None).unwrap(),
+            ),
+            alternate: None,
+        };
+        let index = TrackIndex {
+            games: vec![
+                IndexedGame::new(
+                    PathBuf::from("th06"),
+                    vec![
+                        PlaylistEntry::file("TH06_15.WAV".into()),
+                        PlaylistEntry::file("th06_14.wav".into()),
+                    ],
+                ),
+                IndexedGame::new(
+                    PathBuf::from("th175"),
+                    vec![archive_entry("flandre1.ogg"), archive_entry("jyoon1.ogg")],
+                ),
+            ],
+            unavailable_games: 0,
+        };
+
+        assert_eq!(index.matches("FLANDRE Scarlet"), [(0, 0), (1, 0)]);
+        assert_eq!(index.matches("th175 flandre"), [(1, 0)]);
+        assert_eq!(index.matches("joon yorigami"), [(1, 1)]);
+        assert_eq!(index.matches("shion yorigami"), [(1, 1)]);
     }
 }

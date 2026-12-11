@@ -11,20 +11,21 @@ impl Painter {
     pub fn update_texture(&mut self, id: TextureId, delta: ImageDelta) {
         let [width, height] = delta.image.size();
         let linear = delta.options.magnification == TextureFilter::Linear;
-        let pixels = match delta.image {
-            ImageData::Color(image) => std::sync::Arc::unwrap_or_clone(image).pixels,
-            ImageData::Font(image) => image.srgba_pixels(None).collect(),
-        };
         if let Some([x, y]) = delta.pos {
             let Some(texture) = self.textures.get_mut(&id) else {
                 return;
             };
             texture.linear = linear;
-            for (row, source) in pixels.chunks_exact(width).enumerate() {
-                let start = (y + row) * texture.width + x;
-                texture.pixels[start..start + width].copy_from_slice(source);
-            }
+            texture.update([x, y], delta.image);
         } else {
+            let pixels = match delta.image {
+                ImageData::Color(image) => {
+                    Texels::Color(std::sync::Arc::unwrap_or_clone(image).pixels)
+                }
+                ImageData::Font(image) => {
+                    Texels::Font(image.srgba_pixels(None).map(|pixel| pixel.a()).collect())
+                }
+            };
             self.textures.insert(
                 id,
                 Texture {
@@ -74,25 +75,85 @@ impl Painter {
 struct Texture {
     width: usize,
     height: usize,
-    pixels: Vec<Color32>,
+    pixels: Texels,
     linear: bool,
 }
 
+enum Texels {
+    Color(Vec<Color32>),
+    // egui's premultiplied font pixels store the same value in all four channels.
+    Font(Vec<u8>),
+}
+
+impl Texels {
+    fn rgba(&self, index: usize) -> [f32; 4] {
+        match self {
+            Self::Color(pixels) => rgba(pixels[index]),
+            Self::Font(pixels) => [f32::from(pixels[index]); 4],
+        }
+    }
+}
+
 impl Texture {
+    fn update(&mut self, [x, y]: [usize; 2], image: ImageData) {
+        let [width, height] = image.size();
+        if matches!(&image, ImageData::Color(_)) {
+            if let Texels::Font(pixels) = &self.pixels {
+                self.pixels = Texels::Color(
+                    pixels
+                        .iter()
+                        .map(|&a| Color32::from_rgba_premultiplied(a, a, a, a))
+                        .collect(),
+                );
+            }
+        }
+        let start = y * self.width;
+        let columns = x..x + width;
+        match (&mut self.pixels, image) {
+            (Texels::Font(pixels), ImageData::Font(image)) => {
+                let mut source = image.srgba_pixels(None);
+                for row in pixels[start..].chunks_exact_mut(self.width).take(height) {
+                    for (pixel, color) in row[columns.clone()].iter_mut().zip(source.by_ref()) {
+                        *pixel = color.a();
+                    }
+                }
+            }
+            (Texels::Color(pixels), ImageData::Color(image)) => {
+                for (row, source) in pixels[start..]
+                    .chunks_exact_mut(self.width)
+                    .zip(image.pixels.chunks_exact(width))
+                {
+                    row[columns.clone()].copy_from_slice(source);
+                }
+            }
+            (Texels::Color(pixels), ImageData::Font(image)) => {
+                let mut source = image.srgba_pixels(None);
+                for row in pixels[start..].chunks_exact_mut(self.width).take(height) {
+                    for (pixel, color) in row[columns.clone()].iter_mut().zip(source.by_ref()) {
+                        *pixel = color;
+                    }
+                }
+            }
+            (Texels::Font(_), ImageData::Color(_)) => unreachable!(),
+        }
+    }
+
     fn sample(&self, uv: Pos2) -> [f32; 4] {
         let x = (uv.x * self.width as f32 - 0.5).clamp(0.0, (self.width - 1) as f32);
         let y = (uv.y * self.height as f32 - 0.5).clamp(0.0, (self.height - 1) as f32);
         if !self.linear {
-            return rgba(self.pixels[y.round() as usize * self.width + x.round() as usize]);
+            return self
+                .pixels
+                .rgba(y.round() as usize * self.width + x.round() as usize);
         }
         let left = x as usize;
         let top = y as usize;
         let right = (left + 1).min(self.width - 1);
         let bottom = (top + 1).min(self.height - 1);
-        let top_left = rgba(self.pixels[top * self.width + left]);
-        let top_right = rgba(self.pixels[top * self.width + right]);
-        let bottom_left = rgba(self.pixels[bottom * self.width + left]);
-        let bottom_right = rgba(self.pixels[bottom * self.width + right]);
+        let top_left = self.pixels.rgba(top * self.width + left);
+        let top_right = self.pixels.rgba(top * self.width + right);
+        let bottom_left = self.pixels.rgba(bottom * self.width + left);
+        let bottom_right = self.pixels.rgba(bottom * self.width + right);
         let x = x.fract();
         let y = y.fract();
         std::array::from_fn(|i| {
@@ -290,7 +351,7 @@ fn blend(pixel: u32, [red, green, blue, alpha]: [f32; 4]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{pos2, ColorImage, Rect, TextureOptions};
+    use egui::{pos2, ColorImage, FontImage, Rect, TextureOptions};
 
     #[test]
     fn blends_clipped_triangles_once_along_shared_edges() {
@@ -346,5 +407,40 @@ mod tests {
         assert_eq!(texture.sample(pos2(0.5, 0.5)), [127.5, 127.5, 127.5, 255.0]);
         painter.free_texture(id);
         assert!(!painter.textures.contains_key(&id));
+    }
+
+    #[test]
+    fn compact_font_texture_preserves_egui_coverage_through_partial_updates() {
+        let mut painter = Painter::default();
+        let id = TextureId::Managed(0);
+        let font = FontImage::new([2, 2]);
+        painter.update_texture(id, ImageDelta::full(font, TextureOptions::LINEAR));
+        let mut glyph = FontImage::new([1, 2]);
+        glyph.pixels.copy_from_slice(&[0.25, 0.75]);
+        let expected: Vec<_> = glyph.srgba_pixels(None).map(rgba).collect();
+        painter.update_texture(
+            id,
+            ImageDelta::partial([1, 0], glyph, TextureOptions::LINEAR),
+        );
+        let texture = &painter.textures[&id];
+        assert!(matches!(&texture.pixels, Texels::Font(pixels) if pixels.len() == 4));
+        assert_eq!(texture.sample(pos2(0.75, 0.25)), expected[0]);
+        assert_eq!(texture.sample(pos2(0.75, 0.75)), expected[1]);
+        assert_eq!(
+            texture.sample(pos2(0.75, 0.5)),
+            [(expected[0][0] + expected[1][0]) / 2.0; 4]
+        );
+
+        painter.update_texture(
+            id,
+            ImageDelta::partial(
+                [0, 1],
+                ColorImage::new([1, 1], Color32::RED),
+                TextureOptions::LINEAR,
+            ),
+        );
+        let texture = &painter.textures[&id];
+        assert_eq!(texture.sample(pos2(0.25, 0.75)), rgba(Color32::RED));
+        assert_eq!(texture.sample(pos2(0.75, 0.75)), expected[1]);
     }
 }

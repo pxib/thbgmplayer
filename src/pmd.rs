@@ -14,7 +14,8 @@ pub const RATE: u32 = 44_100;
 const CHUNK_FRAMES: usize = 2048;
 const CHUNK_SAMPLES: usize = CHUNK_FRAMES * 2;
 const CHUNK_BYTES: usize = CHUNK_SAMPLES * 2;
-const MEMORY_BYTES: usize = 256 * 1024;
+// Keep eight render chunks (about 370 ms) in RAM for immediate playback.
+const MEMORY_BYTES: usize = 8 * CHUNK_BYTES;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
