@@ -324,6 +324,24 @@ pub fn game_label(path: &Path) -> std::borrow::Cow<'_, str> {
     )
 }
 
+/// Whether a library entry is a numbered main series game rather than a spinoff.
+pub fn is_main_game(path: &Path) -> bool {
+    if crate::pc98::is_image(path) {
+        return crate::pc98::game_number(path).is_some_and(|number| (2..=5).contains(&number));
+    }
+    let Ok(Some(archive)) = find_bgm_archive(path) else {
+        return true;
+    };
+    if let Some(game) = tasofro::Game::from_archive(&archive) {
+        return false;
+    }
+    let mut header = [0; HEADER_SIZE as usize];
+    File::open(archive)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .map(|_| header[9] != 0x50)
+        .unwrap_or(true)
+}
+
 pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
     std::fs::read_dir(root)?;
     let mut games = Vec::new();

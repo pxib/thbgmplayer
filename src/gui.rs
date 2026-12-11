@@ -24,6 +24,8 @@ struct TouhouPlayerApp {
     settings_open: bool,
     settings_library_input: String,
     games: Vec<PathBuf>,
+    hide_main_games: bool,
+    hide_spinoffs: bool,
     search_query: String,
     search_index: SearchIndex,
     search_results: SearchResults,
@@ -845,11 +847,21 @@ impl TouhouPlayerApp {
                 ui.separator();
                 self.collection_sidebar(ui);
                 ui.separator();
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.hide_main_games, "Hide major games");
+                    ui.checkbox(&mut self.hide_spinoffs, "Hide spinoffs");
+                });
                 let mut selected = None;
                 egui::ScrollArea::vertical()
                     .id_source("library_games")
                     .show(ui, |ui| {
                         for folder in &self.games {
+                            let main_game = bgm::is_main_game(folder);
+                            if (main_game && self.hide_main_games)
+                                || (!main_game && self.hide_spinoffs)
+                            {
+                                continue;
+                            }
                             let label = bgm::game_label(folder);
                             let active = self.collection_view.is_none()
                                 && self.loaded_game.as_deref() == Some(folder.as_path());
