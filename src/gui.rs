@@ -467,6 +467,9 @@ impl TouhouPlayerApp {
         if let PlaylistEntry::Pc98 { path, .. } = entry {
             return crate::pc98::game_number(path).map(|number| format!("th{number:02}"));
         }
+        if matches!(entry, PlaylistEntry::Archive { path, .. } if crate::new_classic::is_index(path)) {
+            return Some("th06nc".to_owned());
+        }
         let candidates = entry.filename().into_iter().chain(
             entry
                 .path()
