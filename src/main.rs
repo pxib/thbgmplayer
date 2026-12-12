@@ -21,6 +21,7 @@ mod player;
 mod pmd;
 mod search;
 mod tasofro;
+mod themes;
 
 use std::process::ExitCode;
 

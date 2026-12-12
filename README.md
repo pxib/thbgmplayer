@@ -10,6 +10,8 @@ Open **Settings → Library** and choose the folder containing your games, or pa
 
 Use the search box above the track list to find a track by title, character name, or filename across your library. Each result shows its game. Click a result to play it, or click **Clear** to return to the open game's track list.
 
+Search accepts Japanese and English title aliases for Touhou 6 and selected related tracks. Right-click a track in the starter catalog and choose **Related Versions** to play versions in your library or open source links for fan arrangements. The catalog includes Cirno's theme, along with selected themes for Sakuya, Remilia, Flandre, and Reisen.
+
 Tracks in the bundled [character theme catalog](src/character_themes.rs) show a dimmed character credit after the Music Room title. The catalog covers selected themes from Touhou 1 and 6–20, plus Touhou 14.5 and 17.5, including shared themes and alternate versions.
 
 Right-click a track in a game or search result to add it to **Favourites** or a custom playlist. To create a playlist, click **+** beside **Playlists** and enter a name. Each playlist can include tracks from multiple games. Use the menu beside a saved track to remove it or change its position in a custom playlist.

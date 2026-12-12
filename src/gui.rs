@@ -10,6 +10,7 @@ use crate::playback::{
 };
 use crate::player::{archive_playlist, directory_playlist, PlaylistEntry};
 use crate::search::{library_queue, TrackIndex};
+use crate::themes;
 use std::collections::HashSet;
 use std::error::Error;
 use std::num::NonZeroU32;
@@ -66,6 +67,7 @@ struct TouhouPlayerApp {
     collection_error: Option<String>,
     music_commentary: Option<(String, Arc<str>)>,
     arrangement_track: Option<PlaylistEntry>,
+    related_track: Option<PlaylistEntry>,
     arrangements: Catalog,
     arrangement_warning: Option<String>,
     export_dialog: ExportDialog,
@@ -109,6 +111,7 @@ enum TrackAction {
     AddTo(usize),
     Commentary,
     FanArrangements,
+    RelatedVersions,
     Export,
 }
 
@@ -1476,6 +1479,14 @@ impl TouhouPlayerApp {
     }
 
     fn track_details_menu(&self, ui: &mut egui::Ui, entry: &PlaylistEntry) -> Option<TrackAction> {
+        if entry
+            .original_key()
+            .is_some_and(|(game, track)| themes::version_for((&game, &track)).is_some())
+            && ui.button("Related Versions").clicked()
+        {
+            ui.close_menu();
+            return Some(TrackAction::RelatedVersions);
+        }
         if self.arrangements.for_track(entry).len() > 0 && ui.button("Fan Arrangements").clicked() {
             ui.close_menu();
             return Some(TrackAction::FanArrangements);
@@ -1530,6 +1541,10 @@ impl TouhouPlayerApp {
             }
             TrackAction::FanArrangements => {
                 self.arrangement_track = Some(entry.clone());
+                return;
+            }
+            TrackAction::RelatedVersions => {
+                self.related_track = Some(entry.clone());
                 return;
             }
             TrackAction::Export => {
@@ -1947,6 +1962,19 @@ impl TouhouPlayerApp {
         };
     }
 
+    fn poll_search_index(&mut self) {
+        if let SearchIndex::Loading { receiver, .. } = &self.search_index {
+            match receiver.try_recv() {
+                Ok(index) => self.search_index = SearchIndex::Ready(index),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.search_index =
+                        SearchIndex::Failed("The indexing worker stopped.".to_owned());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
     fn search_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.add(
@@ -1977,16 +2005,7 @@ impl TouhouPlayerApp {
         if matches!(self.search_index, SearchIndex::Idle) {
             self.start_search_index(ui.ctx());
         }
-        if let SearchIndex::Loading { receiver, .. } = &self.search_index {
-            match receiver.try_recv() {
-                Ok(index) => self.search_index = SearchIndex::Ready(index),
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.search_index =
-                        SearchIndex::Failed("The indexing worker stopped.".to_owned());
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
+        self.poll_search_index();
         let index = match &self.search_index {
             SearchIndex::Ready(index) => index,
             SearchIndex::Failed(error) => {
@@ -2077,25 +2096,164 @@ impl TouhouPlayerApp {
             });
         });
         if let Some((folder, entries, track)) = clicked {
-            self.close_collection();
-            self.input_path = folder.to_string_lossy().into_owned();
-            self.index_path.clear();
-            self.set_playlist(
-                GameSelection {
-                    path: folder.clone(),
-                    index_path: None,
-                    track,
-                },
-                Some(folder),
-                Arc::clone(&entries),
-            );
-            self.play_track(entries, track);
+            self.play_indexed_track(folder, entries, track);
             ui.ctx().request_repaint();
         }
         if let Some((entry, game, action)) = edit {
             self.edit_track(&entry, Some(&game), None, action);
         }
     }
+
+    fn play_indexed_track(&mut self, folder: PathBuf, entries: Arc<[PlaylistEntry]>, track: usize) {
+        self.close_collection();
+        self.input_path = folder.to_string_lossy().into_owned();
+        self.index_path.clear();
+        self.set_playlist(
+            GameSelection {
+                path: folder.clone(),
+                index_path: None,
+                track,
+            },
+            Some(folder),
+            Arc::clone(&entries),
+        );
+        self.play_track(entries, track);
+    }
+
+    fn related_versions_window(&mut self, ctx: &egui::Context) {
+        let Some((game, track)) = self
+            .related_track
+            .as_ref()
+            .and_then(PlaylistEntry::original_key)
+        else {
+            return;
+        };
+        let Some(family) = themes::family((&game, &track)) else {
+            return;
+        };
+        if !self.games.is_empty() && matches!(self.search_index, SearchIndex::Idle) {
+            self.start_search_index(ctx);
+        }
+        self.poll_search_index();
+
+        let entry = self.related_track.as_ref().unwrap();
+        let library = match &self.search_index {
+            SearchIndex::Ready(index) => Some(index),
+            _ => None,
+        };
+        let mut open = true;
+        let mut clicked = None;
+        let mut local_versions = Vec::new();
+        for (index, candidate) in self.playlist.iter().enumerate() {
+            if let Some((game, track)) = candidate.original_key() {
+                if let Some(version) = family
+                    .iter()
+                    .find(|version| version.key == (&game[..], &track[..]))
+                {
+                    local_versions.push((index, version.key));
+                }
+            }
+        }
+        egui::Window::new("Related Versions")
+            .open(&mut open)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                ui.heading(entry.name());
+                match &self.search_index {
+                    SearchIndex::Loading { .. } => {
+                        ui.label("Indexing library…");
+                    }
+                    SearchIndex::Failed(error) => {
+                        ui.label(format!("Could not index library: {error}"));
+                    }
+                    _ => {}
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        for version in family {
+                            let mut seen = HashSet::from([(entry.path(), entry.filename())]);
+                            let mut found = version.key == (game.as_str(), track.as_str())
+                                && themes::edition(entry).is_none();
+                            let local = local_versions.iter().filter_map(|&(index, key)| {
+                                (key == version.key).then_some((&self.playlist, index, None))
+                            });
+                            let indexed = library
+                                .into_iter()
+                                .flat_map(|library| library.versions(version))
+                                .map(|(game, index)| {
+                                    (&game.entries, index, Some(game.folder.as_path()))
+                                });
+                            for (entries, index, folder) in local.chain(indexed) {
+                                let candidate = &entries[index];
+                                if !seen.insert((candidate.path(), candidate.filename())) {
+                                    continue;
+                                }
+                                found = true;
+                                let kind = themes::edition(candidate).unwrap_or(version.kind);
+                                let title = format!(
+                                    "{} · {} · {kind}",
+                                    version.title,
+                                    version.key.0.to_ascii_uppercase()
+                                );
+                                if ui
+                                    .button(title)
+                                    .on_hover_text(candidate.path().display().to_string())
+                                    .clicked()
+                                {
+                                    clicked = Some((
+                                        folder.map(Path::to_path_buf),
+                                        Arc::clone(entries),
+                                        index,
+                                    ));
+                                }
+                            }
+                            if !found && !matches!(self.search_index, SearchIndex::Loading { .. }) {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} · {} · {} · Unavailable",
+                                        version.title,
+                                        version.key.0.to_ascii_uppercase(),
+                                        version.kind
+                                    ))
+                                    .weak(),
+                                );
+                            }
+                        }
+                        let mut seen = HashSet::new();
+                        for version in family {
+                            let (game, track) = version.key;
+                            for arrangement in self
+                                .arrangements
+                                .for_key(Some((game.to_owned(), track.to_owned())))
+                            {
+                                if seen.insert(std::ptr::from_ref(arrangement)) {
+                                    ui.separator();
+                                    ui.label(format!("{} · Fan arrangement", arrangement.title));
+                                    ui.label(&arrangement.artist);
+                                    if let Some(url) = arrangement.source_url() {
+                                        ui.hyperlink_to("Source", url);
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+        if let Some((folder, entries, track)) = clicked {
+            self.search_query.clear();
+            if let Some(folder) = folder {
+                self.play_indexed_track(folder, entries, track);
+            } else {
+                self.close_collection();
+                self.play_track(entries, track);
+            }
+            open = false;
+        }
+        if !open {
+            self.related_track = None;
+        }
+    }
+
     fn arrangement_window(&mut self, ctx: &egui::Context) {
         let Some(entry) = &self.arrangement_track else {
             return;
@@ -2342,6 +2500,7 @@ impl TouhouPlayerApp {
         self.open_game_window(ctx);
         self.commentary_window(ctx);
         self.arrangement_window(ctx);
+        self.related_versions_window(ctx);
         self.export_dialog.show(
             ctx,
             #[cfg(windows)]
@@ -2998,6 +3157,7 @@ mod tests {
                     egui::CentralPanel::default().show(ctx, |ui| app.track_list(ui));
                     app.commentary_window(ctx);
                     app.arrangement_window(ctx);
+                    app.related_versions_window(ctx);
                 },
             )
         };
@@ -3023,9 +3183,14 @@ mod tests {
         for (action, content) in [
             ("View music commentary", commentary),
             ("Fan Arrangements", "Cirno's Perfect Math Class"),
+            (
+                "Related Versions",
+                "Cirno's Perfect Math Class · Fan arrangement",
+            ),
         ] {
             app.music_commentary = None;
             app.arrangement_track = None;
+            app.related_track = None;
             let ctx = egui::Context::default();
             let mut frame = |events| frame(&mut app, &ctx, events);
             let row = text_position(&frame(vec![]), "1. Track · Cirno’s theme").unwrap();

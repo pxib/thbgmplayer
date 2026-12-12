@@ -98,9 +98,14 @@ impl Catalog {
     }
 
     pub fn for_track(&self, entry: &PlaylistEntry) -> impl ExactSizeIterator<Item = &Arrangement> {
-        let matches = entry
-            .original_key()
-            .and_then(|key| self.by_original.get(&key));
+        self.for_key(entry.original_key())
+    }
+
+    pub fn for_key(
+        &self,
+        key: Option<(String, String)>,
+    ) -> impl ExactSizeIterator<Item = &Arrangement> {
+        let matches = key.and_then(|key| self.by_original.get(&key));
         matches
             .map_or(&[][..], Vec::as_slice)
             .iter()
