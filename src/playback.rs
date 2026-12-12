@@ -104,6 +104,7 @@ impl PlaybackSettings {
 struct PlayingPlaylist {
     entries: Arc<[PlaylistEntry]>,
     index: usize,
+    mode: PlaybackMode,
     finished: bool,
     shuffle_order: Vec<usize>,
 }
@@ -113,6 +114,7 @@ impl PlayingPlaylist {
         let mut queue = Self {
             entries,
             index,
+            mode,
             finished: false,
             shuffle_order: Vec::new(),
         };
@@ -121,6 +123,7 @@ impl PlayingPlaylist {
     }
 
     fn set_mode(&mut self, mode: PlaybackMode) {
+        self.mode = mode;
         self.shuffle_order.clear();
         if matches!(mode, PlaybackMode::Shuffle | PlaybackMode::ShuffleLibrary) {
             let random = RandomState::new();
@@ -154,6 +157,7 @@ impl PlayingPlaylist {
 pub struct NowPlaying {
     pub entries: Arc<[PlaylistEntry]>,
     pub index: usize,
+    pub mode: PlaybackMode,
     pub previous: bool,
     pub next: bool,
 }
@@ -171,6 +175,7 @@ pub struct PlaybackSnapshot {
 
 pub enum Command {
     Start(Arc<[PlaylistEntry]>, usize),
+    StartInMode(Arc<[PlaylistEntry]>, usize, PlaybackMode),
     Resume,
     Pause,
     Stop,
@@ -290,7 +295,12 @@ impl Transport {
                         // Bind media controls before the audio backend initializes COM.
                         #[cfg(windows)]
                         let media_error = media_window
-                            .take_if(|_| matches!(&request.command, Command::Start(..)))
+                            .take_if(|_| {
+                                matches!(
+                                    &request.command,
+                                    Command::Start(..) | Command::StartInMode(..)
+                                )
+                            })
                             .and_then(|(window, media_requests)| {
                                 match MediaControls::new(window, move |command| {
                                     let _ = media_requests.send(Message::Request(Request {
@@ -383,6 +393,7 @@ impl Playback {
             playing: self.queue.as_ref().map(|queue| NowPlaying {
                 entries: Arc::clone(&queue.entries),
                 index: queue.index,
+                mode: queue.mode,
                 previous: queue.neighbor(queue.index, false).is_some(),
                 next: queue.neighbor(queue.index, true).is_some(),
             }),
@@ -407,8 +418,23 @@ impl Playback {
         self.player.as_ref().is_some_and(Player::is_paused)
     }
 
-    fn start_track(&mut self, entry: &PlaylistEntry) -> Result<(), String> {
-        let options = self.settings.options(self.mode);
+    fn start_queue(
+        &mut self,
+        entries: Arc<[PlaylistEntry]>,
+        index: usize,
+        mode: PlaybackMode,
+    ) -> Result<(), String> {
+        self.start_track(entries.get(index).ok_or("No track selected.")?, mode)?;
+        self.queue = Some(PlayingPlaylist::new(entries, index, mode));
+        Ok(())
+    }
+
+    fn current_mode(&self) -> PlaybackMode {
+        self.queue.as_ref().map_or(self.mode, |queue| queue.mode)
+    }
+
+    fn start_track(&mut self, entry: &PlaylistEntry, mode: PlaybackMode) -> Result<(), String> {
+        let options = self.settings.options(mode);
         let play_error = |error| format!("Could not play {}: {error}", entry.name());
         if let Some(player) = &mut self.player {
             player.play(entry, options).map_err(play_error)?;
@@ -432,6 +458,7 @@ impl Playback {
             return Ok(false);
         };
         let entries = Arc::clone(&queue.entries);
+        let mode = queue.mode;
         let mut at = queue.index;
         let mut failed = 0;
         let mut last_error = None;
@@ -440,7 +467,7 @@ impl Playback {
             .as_ref()
             .and_then(|queue| queue.neighbor(at, forward))
         {
-            match self.start_track(&entries[target]) {
+            match self.start_track(&entries[target], mode) {
                 Ok(()) => {
                     let queue = self.queue.as_mut().unwrap();
                     queue.index = target;
@@ -471,7 +498,7 @@ impl Playback {
         if let Some(error) = timeline.and_then(Timeline::render_error) {
             self.notice = Some(format!("Could not finish PC-98 playback: {error}"));
         }
-        if self.mode.advances() {
+        if self.current_mode().advances() {
             match self.step(true) {
                 Ok(true) => return true,
                 Ok(false) => {}
@@ -494,14 +521,16 @@ impl Playback {
         self.notice = None;
         match command {
             Command::Start(entries, index) => {
-                self.start_track(entries.get(index).ok_or("No track selected.")?)?;
-                self.queue = Some(PlayingPlaylist::new(entries, index, self.mode));
+                self.start_queue(entries, index, self.mode)?;
+            }
+            Command::StartInMode(entries, index, mode) => {
+                self.start_queue(entries, index, mode)?;
             }
             Command::Resume => {
                 if !self.active() {
                     if let Some(queue) = &self.queue {
                         let entry = queue.entries[queue.index].clone();
-                        self.start_track(&entry)?;
+                        self.start_track(&entry, queue.mode)?;
                         self.queue.as_mut().unwrap().finished = false;
                     }
                 } else if let Some(player) = &self.player {
@@ -538,22 +567,23 @@ impl Playback {
                 }
             }
             Command::Mode(mode) => {
-                if mode != self.mode {
+                if mode != self.current_mode() {
                     if let Some(player) = &mut self.player {
                         player
                             .set_options(self.settings.options(mode))
                             .map_err(|error| error.to_string())?;
                     }
-                    self.mode = mode;
                     if let Some(queue) = &mut self.queue {
                         queue.set_mode(mode);
                     }
                 }
+                self.mode = mode;
             }
             Command::Settings(settings) => {
+                let mode = self.current_mode();
                 if let Some(player) = &mut self.player {
                     player
-                        .set_options(settings.options(self.mode))
+                        .set_options(settings.options(mode))
                         .map_err(|error| error.to_string())?;
                 }
                 self.settings = settings;

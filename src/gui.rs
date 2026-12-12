@@ -5,14 +5,16 @@ use crate::collections::{self, Collections, CustomPlaylist, SavedTrack};
 #[cfg(windows)]
 use crate::discord_presence::{Activity, DiscordPresence};
 use crate::export_dialog::ExportDialog;
+use crate::music_context::{self, ImperishableRoute};
 use crate::playback::{
     Command, FadeOut, LoopCount, PlaybackMode, PlaybackSettings, PlaybackSnapshot, Transport,
 };
 use crate::player::{archive_playlist, directory_playlist, PlaylistEntry};
-use crate::search::{library_queue, TrackIndex};
+use crate::search::{library_queue, BrowseFilter, TrackIndex};
 use crate::themes;
 use std::collections::HashSet;
 use std::error::Error;
+use std::hash::{BuildHasher, RandomState};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
@@ -57,7 +59,10 @@ struct TouhouPlayerApp {
     hide_main_games: bool,
     hide_spinoffs: bool,
     search_query: String,
+    browse_filter: BrowseFilter,
+    this_game_only: bool,
     search_index: SearchIndex,
+    open_game_search_index: Option<TrackIndex>,
     search_results: SearchResults,
     collections: Collections,
     collection_view: Option<CollectionView>,
@@ -130,6 +135,8 @@ enum SearchIndex {
 #[derive(Default)]
 struct SearchResults {
     query: String,
+    filter: BrowseFilter,
+    this_game_only: bool,
     rows: Vec<(usize, usize)>,
 }
 
@@ -208,6 +215,10 @@ impl TouhouPlayerApp {
         playlist: Arc<[PlaylistEntry]>,
     ) {
         self.duration_updates = None;
+        self.open_game_search_index = None;
+        if self.search_results.this_game_only {
+            self.search_results = SearchResults::default();
+        }
         self.loaded_game = loaded_game;
         self.current_index = selection.track;
         self.reveal_selection = true;
@@ -337,7 +348,10 @@ impl TouhouPlayerApp {
             Ok(()) => {
                 self.open_game_dialog = false;
                 self.close_collection();
-                self.search_query.clear();
+                if !self.searches_open_game() {
+                    self.search_query.clear();
+                    self.browse_filter = BrowseFilter::All;
+                }
                 self.save_settings();
             }
             Err(error) => self.status = error.to_string(),
@@ -677,9 +691,6 @@ impl TouhouPlayerApp {
     }
 
     fn change_playback_mode(&mut self, mode: PlaybackMode) {
-        if mode == self.playback_mode {
-            return;
-        }
         if let Err(error) = self.send_playback(Command::Mode(mode)) {
             self.status = error;
             return;
@@ -689,10 +700,17 @@ impl TouhouPlayerApp {
         self.save_settings();
     }
 
+    fn current_playback_mode(&self) -> PlaybackMode {
+        self.playback
+            .playing
+            .as_ref()
+            .map_or(self.playback_mode, |playing| playing.mode)
+    }
+
     fn playback_options(&mut self, ui: &mut egui::Ui) {
         let mut settings = self.playback_settings;
         ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(self.playback_mode != PlaybackMode::Once, |ui| {
+            ui.add_enabled_ui(self.current_playback_mode() != PlaybackMode::Once, |ui| {
                 ui.label("Loop count");
                 let count = match settings.loops {
                     LoopCount::ByMode => "By playback mode",
@@ -841,6 +859,8 @@ impl TouhouPlayerApp {
             Err(error) => {
                 self.loaded_input = Some(selection);
                 self.playlist = Arc::default();
+                self.open_game_search_index = None;
+                self.search_results = SearchResults::default();
                 self.track_durations.clear();
                 self.duration_updates = None;
                 self.current_index = 0;
@@ -1383,6 +1403,7 @@ impl TouhouPlayerApp {
 
     fn open_collection(&mut self, view: CollectionView) {
         self.search_query.clear();
+        self.browse_filter = BrowseFilter::All;
         self.collection_view = Some(view);
         self.resolve_collection();
     }
@@ -1975,21 +1996,36 @@ impl TouhouPlayerApp {
         }
     }
 
+    fn searches_open_game(&self) -> bool {
+        self.this_game_only || self.games.is_empty()
+    }
+
     fn search_panel(&mut self, ui: &mut egui::Ui) {
+        let search_hint = if self.searches_open_game() {
+            "Search this game"
+        } else {
+            "Search by title, character, or filename"
+        };
         ui.horizontal(|ui| {
-            ui.add(
+            ui.add_enabled(
+                !matches!(self.browse_filter, BrowseFilter::Route(_)),
                 egui::TextEdit::singleline(&mut self.search_query)
-                    .hint_text("Search by title, character, or filename")
+                    .hint_text(search_hint)
                     .desired_width((ui.available_width() - 56.0).max(100.0)),
             );
             if ui
-                .add_enabled(!self.search_query.is_empty(), egui::Button::new("Clear"))
+                .add_enabled(
+                    !self.search_query.is_empty() || self.browse_filter != BrowseFilter::All,
+                    egui::Button::new("Clear"),
+                )
                 .clicked()
             {
                 self.search_query.clear();
+                self.browse_filter = BrowseFilter::All;
             }
         });
-        if self.search_query.trim().is_empty() {
+        self.advanced_search_controls(ui);
+        if self.search_query.trim().is_empty() && self.browse_filter == BrowseFilter::All {
             self.search_results = SearchResults::default();
             if let Some(view) = self.collection_view {
                 self.collection_panel(ui, view);
@@ -1998,35 +2034,78 @@ impl TouhouPlayerApp {
             }
             return;
         }
-        if self.games.is_empty() {
-            ui.label("Set a library folder in Settings to search its games.");
-            return;
-        }
-        if matches!(self.search_index, SearchIndex::Idle) {
-            self.start_search_index(ui.ctx());
-        }
-        self.poll_search_index();
-        let index = match &self.search_index {
-            SearchIndex::Ready(index) => index,
-            SearchIndex::Failed(error) => {
-                ui.label(format!("Could not index library: {error}"));
+        let this_game_only = self.searches_open_game();
+        let index = if this_game_only {
+            if self.playlist.is_empty() {
+                ui.label("Open a game to search its tracks.");
                 return;
             }
-            _ => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Indexing library…");
-                });
-                return;
+            if self.open_game_search_index.is_none() {
+                let folder = self
+                    .loaded_game
+                    .clone()
+                    .unwrap_or_else(|| self.playlist[0].path().to_owned());
+                self.open_game_search_index =
+                    Some(TrackIndex::for_game(folder, Arc::clone(&self.playlist)));
+                // The character picker can use this index on the next frame.
+                ui.ctx().request_repaint();
+            }
+            self.open_game_search_index.as_ref().unwrap()
+        } else {
+            if matches!(self.search_index, SearchIndex::Idle) {
+                self.start_search_index(ui.ctx());
+            }
+            self.poll_search_index();
+            match &self.search_index {
+                SearchIndex::Ready(index) => index,
+                SearchIndex::Failed(error) => {
+                    ui.label(format!("Could not index library: {error}"));
+                    return;
+                }
+                _ => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Indexing library…");
+                    });
+                    return;
+                }
             }
         };
         let query = self.search_query.trim();
-        let changed = self.search_results.query != query;
+        let filter = self.browse_filter;
+        let changed = self.search_results.query != query
+            || self.search_results.filter != filter
+            || self.search_results.this_game_only != this_game_only;
         if changed {
             self.search_results.query = query.to_owned();
-            self.search_results.rows = index.matches(query);
+            self.search_results.filter = filter;
+            self.search_results.this_game_only = this_game_only;
+            self.search_results.rows = if filter == BrowseFilter::All {
+                index.matches(query)
+            } else {
+                index.browse(query, filter)
+            };
         }
         let results = &self.search_results.rows;
+        let mut browse_play = None;
+        if let BrowseFilter::Route(route) = filter {
+            let complete = results.len() == route.numbers().len();
+            if ui
+                .add_enabled(complete, egui::Button::new("Play route"))
+                .clicked()
+            {
+                browse_play = Some((0, PlaybackMode::Sequential));
+            }
+            if !complete {
+                ui.label("Open a full copy of Imperishable Night to play this route.");
+            }
+        } else if filter != BrowseFilter::All
+            && !results.is_empty()
+            && ui.button("Shuffle results").clicked()
+        {
+            let start = RandomState::new().hash_one(results.len()) as usize % results.len();
+            browse_play = Some((start, PlaybackMode::Shuffle));
+        }
         if results.is_empty() {
             ui.label("No matching tracks.");
         } else {
@@ -2059,17 +2138,28 @@ impl TouhouPlayerApp {
                 + 2.0 * ui.spacing().button_padding.y)
                 .max(ui.spacing().interact_size.y);
             scroll.show_rows(ui, row_height, results.len(), |ui, rows| {
-                for &(game_index, track) in &results[rows] {
+                for row in rows {
+                    let (game_index, track) = results[row];
                     let game = index.game(game_index);
                     let entry = &game.entries[track];
-                    let game_info = match entry.filename() {
-                        Some(filename) if filename != entry.name() => {
-                            format!("\n{} · {filename}", game.name)
-                        }
-                        _ => format!("\n{}", game.name),
+                    let game_info = match game.role(track).filter(|_| filter != BrowseFilter::All) {
+                        Some(role) => format!("\n{} · {}", game.name, role.label()),
+                        None => match entry.filename() {
+                            Some(filename) if filename != entry.name() => {
+                                format!("\n{} · {filename}", game.name)
+                            }
+                            _ => format!("\n{}", game.name),
+                        },
                     };
-                    let selected = self.loaded_game.as_ref() == Some(&game.folder)
-                        && track == self.current_index;
+                    let selected = if filter == BrowseFilter::All {
+                        (this_game_only || self.loaded_game.as_ref() == Some(&game.folder))
+                            && track == self.current_index
+                    } else {
+                        self.playback.playing.as_ref().is_some_and(|playing| {
+                            let playing = &playing.entries[playing.index];
+                            playing.path() == entry.path() && playing.filename() == entry.filename()
+                        })
+                    };
                     let mut label =
                         track_title_layout(ui, Some(entry), entry.name().to_owned(), &font);
                     label.append(
@@ -2087,7 +2177,11 @@ impl TouhouPlayerApp {
                         response = response.on_hover_text(label.text());
                     }
                     if response.clicked() {
-                        clicked = Some((game.folder.clone(), Arc::clone(&game.entries), track));
+                        if filter == BrowseFilter::All {
+                            clicked = Some((game.folder.clone(), Arc::clone(&game.entries), track));
+                        } else {
+                            browse_play = Some((row, PlaybackMode::Sequential));
+                        }
                     }
                     if let Some(action) = self.track_menu(&response, entry) {
                         edit = Some((entry.clone(), game.folder.clone(), action));
@@ -2095,13 +2189,150 @@ impl TouhouPlayerApp {
                 }
             });
         });
+        if let Some((start, mode)) = browse_play {
+            let entries = results
+                .iter()
+                .map(|&(game, track)| index.game(game).entries[track].clone())
+                .collect::<Vec<_>>();
+            self.play_search_queue(entries.into(), start, mode);
+        }
         if let Some((folder, entries, track)) = clicked {
-            self.play_indexed_track(folder, entries, track);
+            if this_game_only {
+                self.close_collection();
+                self.select_track(track);
+                if self.playback_mode == PlaybackMode::ShuffleLibrary {
+                    self.play_search_queue(entries, track, PlaybackMode::Shuffle);
+                } else {
+                    self.play_track(entries, track);
+                }
+                self.save_settings();
+            } else {
+                self.play_indexed_track(folder, entries, track);
+            }
             ui.ctx().request_repaint();
         }
         if let Some((entry, game, action)) = edit {
-            self.edit_track(&entry, Some(&game), None, action);
+            if this_game_only {
+                let game = self.loaded_game.clone();
+                let index = self
+                    .loaded_input
+                    .as_ref()
+                    .and_then(|selection| selection.index_path.clone());
+                self.edit_track(&entry, game.as_deref(), index.as_deref(), action);
+            } else {
+                self.edit_track(&entry, Some(&game), None, action);
+            }
         }
+    }
+
+    fn play_search_queue(
+        &mut self,
+        entries: Arc<[PlaylistEntry]>,
+        track: usize,
+        mode: PlaybackMode,
+    ) {
+        self.seek_preview = None;
+        self.library_shuffle_pending = None;
+        self.status.clear();
+        self.handle_playback(Command::StartInMode(entries, track, mode));
+    }
+
+    fn advanced_search_controls(&mut self, ui: &mut egui::Ui) {
+        let heading = if self.this_game_only || self.browse_filter != BrowseFilter::All {
+            "Advanced search (active)"
+        } else {
+            "Advanced search"
+        };
+        egui::CollapsingHeader::new(heading)
+            .id_source("advanced_search")
+            .show(ui, |ui| {
+                ui.checkbox(&mut self.this_game_only, "This game only");
+                self.browse_controls(ui);
+            });
+    }
+
+    fn browse_controls(&mut self, ui: &mut egui::Ui) {
+        use BrowseFilter::{All, Boss, Character, ExtraBoss, Route, Stage};
+
+        let index = if self.searches_open_game() {
+            self.open_game_search_index.as_ref()
+        } else if let SearchIndex::Ready(index) = &self.search_index {
+            Some(index)
+        } else {
+            None
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Filter");
+            egui::ComboBox::from_id_source("theme_filter")
+                .selected_text(self.browse_filter.label())
+                .show_ui(ui, |ui| {
+                    for option in [
+                        All,
+                        Stage(None),
+                        Boss(None),
+                        ExtraBoss,
+                        Character(None),
+                        Route(ImperishableRoute::default()),
+                    ] {
+                        if ui
+                            .selectable_label(
+                                self.browse_filter.label() == option.label(),
+                                option.label(),
+                            )
+                            .clicked()
+                        {
+                            self.browse_filter = option;
+                        }
+                    }
+                });
+            match &mut self.browse_filter {
+                Stage(stage) | Boss(stage) => {
+                    egui::ComboBox::from_id_source("theme_stage")
+                        .selected_text(stage.map_or("Any stage", music_context::stage_label))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(stage, None, "Any stage");
+                            for number in 1..=music_context::PHANTASM {
+                                ui.selectable_value(
+                                    stage,
+                                    Some(number),
+                                    music_context::stage_label(number),
+                                );
+                            }
+                        });
+                }
+                Character(character) => {
+                    if let Some(index) = index {
+                        egui::ComboBox::from_id_source("theme_character")
+                            .selected_text(character.unwrap_or("Any character"))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(character, None, "Any character");
+                                for name in index.characters() {
+                                    ui.selectable_value(character, Some(name), name);
+                                }
+                            });
+                    }
+                }
+                Route(route) => {
+                    egui::ComboBox::from_id_source("th08_stage_four")
+                        .selected_text(if route.powerful {
+                            "Stage 4 · Powerful"
+                        } else {
+                            "Stage 4 · Uncanny"
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut route.powerful, false, "Uncanny · Reimu");
+                            ui.selectable_value(&mut route.powerful, true, "Powerful · Marisa");
+                        });
+                    egui::ComboBox::from_id_source("th08_final")
+                        .selected_text(if route.final_b { "Final B" } else { "Final A" })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut route.final_b, false, "Final A · Eirin");
+                            ui.selectable_value(&mut route.final_b, true, "Final B · Kaguya");
+                        });
+                }
+                _ => {}
+            }
+        });
     }
 
     fn play_indexed_track(&mut self, folder: PathBuf, entries: Arc<[PlaylistEntry]>, track: usize) {
@@ -2241,6 +2472,7 @@ impl TouhouPlayerApp {
             });
         if let Some((folder, entries, track)) = clicked {
             self.search_query.clear();
+            self.browse_filter = BrowseFilter::All;
             if let Some(folder) = folder {
                 self.play_indexed_track(folder, entries, track);
             } else {
@@ -2459,7 +2691,8 @@ impl TouhouPlayerApp {
                 {
                     self.step(true);
                 }
-                let mut mode = self.playback_mode;
+                let current_mode = self.current_playback_mode();
+                let mut mode = current_mode;
                 egui::ComboBox::from_id_source("playback_mode")
                     .selected_text(mode.label())
                     .show_ui(ui, |ui| {
@@ -2467,7 +2700,9 @@ impl TouhouPlayerApp {
                             ui.selectable_value(&mut mode, option, option.label());
                         }
                     });
-                self.change_playback_mode(mode);
+                if mode != current_mode {
+                    self.change_playback_mode(mode);
+                }
 
                 let volume = ui.add(
                     egui::Slider::new(&mut self.volume_percent, 0..=100)
@@ -3341,6 +3576,65 @@ mod tests {
             PlayerSettings::decode("25\n0\n0\n").unwrap().playback_mode,
             PlaybackMode::Loop
         );
+    }
+
+    #[test]
+    fn advanced_search_uses_the_open_game_and_refreshes_when_it_changes() {
+        let ctx = egui::Context::default();
+        let render = |app: &mut TouhouPlayerApp| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.search_panel(ui));
+            });
+        };
+        let game = PathBuf::from("th06");
+        let other = PathBuf::from("th09");
+        let entries: Arc<[PlaylistEntry]> = ["th06_04.wav", "th06_05.wav"]
+            .into_iter()
+            .map(|name| PlaylistEntry::file(game.join(name)))
+            .collect();
+        let other_entries: Arc<[PlaylistEntry]> =
+            Arc::from([PlaylistEntry::file(other.join("th09_07.wav"))]);
+        let mut app = TouhouPlayerApp {
+            games: vec![other.clone()],
+            search_index: SearchIndex::Ready(TrackIndex::for_game(
+                other.clone(),
+                Arc::clone(&other_entries),
+            )),
+            loaded_game: Some(game),
+            playlist: entries,
+            search_query: "lovestruck".to_owned(),
+            ..TouhouPlayerApp::default()
+        };
+
+        render(&mut app);
+        assert_eq!(app.search_results.rows, [(0, 0)]);
+        app.this_game_only = true;
+        render(&mut app);
+        assert_eq!(app.search_results.rows, [(0, 1)]);
+        app.browse_filter = BrowseFilter::Stage(None);
+        render(&mut app);
+        assert!(app.search_results.rows.is_empty());
+        app.search_query.clear();
+        render(&mut app);
+        assert_eq!(app.search_results.rows, [(0, 0)]);
+
+        app.set_playlist(
+            GameSelection {
+                path: other.clone(),
+                index_path: None,
+                track: 0,
+            },
+            Some(other),
+            other_entries,
+        );
+        render(&mut app);
+        assert!(app.search_results.rows.is_empty());
+        app.games.clear();
+        app.this_game_only = false;
+        app.browse_filter = BrowseFilter::All;
+        app.search_query = "lovestruck".to_owned();
+        render(&mut app);
+        assert_eq!(app.search_results.rows, [(0, 0)]);
     }
 
     #[test]

@@ -127,6 +127,9 @@ impl PlaylistEntry {
             }
         }
         let (game, _) = stem.split_once('_')?;
+        if game == "th12.8" {
+            return Some(("th128".to_owned(), stem));
+        }
         let number = game.strip_prefix("th")?;
         if number.len() < 2 || !number.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;

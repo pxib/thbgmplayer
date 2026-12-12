@@ -2,7 +2,22 @@ use crate::player::PlaylistEntry;
 
 pub fn subtitle(entry: &PlaylistEntry) -> Option<String> {
     let (game, track) = entry.original_key()?;
-    let character = match (game.as_str(), track.as_str()) {
+    for_track(&game, &track, entry.name()).map(|character| format!("{character}’s theme"))
+}
+
+pub fn members(credit: &'static str) -> impl Iterator<Item = &'static str> {
+    match credit {
+        "Lunasa, Merlin & Lyrica Prismriver" => {
+            "Lunasa Prismriver & Merlin Prismriver & Lyrica Prismriver"
+        }
+        "Mai & Satono" => "Mai Teireida & Satono Nishida",
+        _ => credit,
+    }
+    .split(" & ")
+}
+
+pub fn for_track(game: &str, track: &str, title: &str) -> Option<&'static str> {
+    Some(match (game, track) {
         // https://thbwiki.cc/东方灵异传/Music
         ("th01", "st0") => "Reimu Hakurei",
 
@@ -28,8 +43,8 @@ pub fn subtitle(entry: &PlaylistEntry) -> Option<String> {
         ("th04", "g_st01b") => "Kurumi",
         ("th04", "g_st02b") => "Elly",
         ("th04", "g_st03b") => "Reimu Hakurei",
-        ("th04", "g_st06b") => "Mugetsu & Gengetsu",
-        ("th04", "g_st06c") => "Yuuka Kazami",
+        ("th04", "g_st06b" | "st06b") => "Mugetsu",
+        ("th04", "g_st06c" | "st06c") => "Gengetsu",
         ("th04", "g_st03c") => "Marisa Kirisame",
         ("th04", "g_st04b" | "g_st05b") => "Yuuka Kazami",
 
@@ -41,8 +56,7 @@ pub fn subtitle(entry: &PlaylistEntry) -> Option<String> {
         ("th05", "st03d") => "Mai",
         ("th05", "st04b") => "Yumeko",
         ("th05", "st05b") => "Shinki",
-        ("th05", "st06b") => "Yuuka Kazami",
-        ("th05", "st06c") => "Alice Margatroid",
+        ("th05", "st06b") => "Alice Margatroid",
 
         // https://www.thpatch.net/wiki/Th06/Music/en
         ("th06", "th06_03") => "Rumia",
@@ -116,6 +130,7 @@ pub fn subtitle(entry: &PlaylistEntry) -> Option<String> {
         ("th12", "th12_11") => "Shou Toramaru",
         ("th12", "th12_13") => "Byakuren Hijiri",
         ("th12", "th12_15") => "Nue Houjuu",
+        ("th128", "th12.8_08") => "Marisa Kirisame",
 
         // https://www.thpatch.net/wiki/Th13/Music/en
         ("th13", "th13_03") => "Yuyuko Saigyouji",
@@ -216,6 +231,28 @@ pub fn subtitle(entry: &PlaylistEntry) -> Option<String> {
         ("th20", "th20_13") => "Ariya Iwanaga",
         ("th20", "th20_15") => "Nina Watari",
 
+        // Twilight Frontier's DAT archives use member names from tasofro/titles.rs.
+        ("th075", "00a" | "00b") | ("th105", "st10") | ("th123", "st99") => "Reimu Hakurei",
+        ("th075", "01a" | "01b") | ("th105", "st11") | ("th123", "st41") => "Marisa Kirisame",
+        ("th075", "02a" | "02b") | ("th105", "st12") => "Sakuya Izayoi",
+        ("th075", "03a" | "03b") | ("th105", "st13") | ("th123", "st42") => "Alice Margatroid",
+        ("th075", "04a" | "04b") | ("th105", "st15") | ("th123", "st43") => "Patchouli Knowledge",
+        ("th075", "05a" | "05b") | ("th105", "st14") => "Youmu Konpaku",
+        ("th075", "06a") | ("th105", "st17") => "Remilia Scarlet",
+        ("th075", "07a") | ("th105", "st16") => "Yuyuko Saigyouji",
+        ("th075", "08a") | ("th105", "st18") => "Yukari Yakumo",
+        ("th075", "09a" | "63") | ("th105", "st19") => "Suika Ibuki",
+        ("th105", "st04") => "Iku Nagae",
+        ("th105", "st05" | "st06") => "Tenshi Hinanawi",
+        ("th105", "st20") => "Reisen Udongein Inaba",
+        ("th105", "st21") => "Aya Shameimaru",
+        ("th105", "st22") => "Komachi Onozuka",
+        ("th123", "st30") => "Sanae Kochiya",
+        ("th123", "st31") => "Cirno",
+        ("th123", "st32") => "Hong Meiling",
+        ("th123", "st33") => "Utsuho Reiuji",
+        ("th123", "st34") => "Suwako Moriya",
+
         // https://thbwiki.cc/东方刚欲异闻/Music
         ("th175", "reimu1") => "Reimu Hakurei",
         ("th175", "marisa1") => "Marisa Kirisame",
@@ -230,7 +267,39 @@ pub fn subtitle(entry: &PlaylistEntry) -> Option<String> {
         ("th175", "flandre1") => "Flandre Scarlet",
         ("th175", "okina1") => "Okina Matara",
         ("th175", "toutetu1" | "toutetu2") => "Yuuma Toutetsu",
+        ("th135" | "th155", _) => return fighting_theme(game, title),
         _ => return None,
-    };
-    Some(format!("{character}’s theme"))
+    })
+}
+
+// The game catalogs supply the Japanese titles for these two PAK editions.
+// https://www.thpatch.net/wiki/Touhou_Patch_Center:List_of_music_themes/en
+fn fighting_theme(game: &str, title: &str) -> Option<&'static str> {
+    let title = title.split(['〜', '～', '~', '／']).next()?.trim();
+    Some(match title {
+        "春色小径" | "二色蓮花蝶" => "Reimu Hakurei",
+        "メイガスナイト" | "恋色マスタースパーク" => "Marisa Kirisame",
+        "時代親父とハイカラ少女" => "Ichirin Kumoi & Unzan",
+        "感情の摩天楼" => "Byakuren Hijiri",
+        "大神神話伝" => "Mononobe no Futo",
+        "聖徳伝説" => "Toyosatomimi no Miko",
+        "芥川龍之介の河童" => "Nitori Kawashiro",
+        "ハルトマンの妖怪少女" => "Koishi Komeiji",
+        "佐渡の二ッ岩" | "幻想郷の二ッ岩" => "Mamizou Futatsuiwa",
+        "亡失のエモーション" => "Hata no Kokoro",
+        "月まで届け、不死の煙" if game == "th155" => "Fujiwara no Mokou",
+        "輝く針の小人族" if game == "th155" => "Shinmyoumaru Sukuna",
+        "華狭間のバトルフィールド" if game == "th155" => "Kasen Ibaraki",
+        "ラストオカルティズム" if game == "th155" => "Sumireko Usami",
+        "狂気の瞳" if game == "th155" => "Reisen Udongein Inaba",
+        "永遠の春夢" if game == "th155" => "Doremy Sweet",
+        "有頂天変" if game == "th155" => "Tenshi Hinanawi",
+        "夜が降りてくる" | "憑坐は夢と現の間に" if game == "th155" => {
+            "Yukari Yakumo"
+        }
+        title if game == "th155" && title.starts_with("今宵は飄逸なエゴイスト") => {
+            "Joon Yorigami & Shion Yorigami"
+        }
+        _ => return None,
+    })
 }

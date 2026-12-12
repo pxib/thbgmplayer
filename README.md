@@ -12,6 +12,12 @@ Use the search box above the track list to find a track by title, character name
 
 Search accepts Japanese and English title aliases for Touhou 6 and selected related tracks. Right-click a track in the starter catalog and choose **Related Versions** to play versions in your library or open source links for fan arrangements. The catalog includes Cirno's theme, along with selected themes for Sakuya, Remilia, Flandre, and Reisen.
 
+Open **Advanced search** below the search box and select **This game only** to limit searches and filters to the open game. With no library configured, searches use the open game automatically. **Clear** resets the query and theme filter while keeping the selected scope.
+
+Use **Filter** in Advanced search to find stage themes, boss themes, or character themes. Choose **Extra boss themes** and click **Shuffle results** to shuffle just those tracks. Stage and boss filters cover Touhou 4–8, the numbered shooters from 10 through 18, Touhou 20, and Fairy Wars. The character filter also includes cataloged fighting-game themes.
+
+Choose **Imperishable Night route** to select the Stage 4 fight and Final A or Final B. **Play route** queues the stage and boss themes in game order through the ending and staff roll. Filtered queues use the current loop count and fade settings.
+
 Tracks in the bundled [character theme catalog](src/character_themes.rs) show a dimmed character credit after the Music Room title. The catalog covers selected themes from Touhou 1 and 6–20, plus Touhou 14.5 and 17.5, including shared themes and alternate versions.
 
 Right-click a track in a game or search result to add it to **Favourites** or a custom playlist. To create a playlist, click **+** beside **Playlists** and enter a name. Each playlist can include tracks from multiple games. Use the menu beside a saved track to remove it or change its position in a custom playlist.
