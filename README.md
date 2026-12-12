@@ -10,7 +10,7 @@ Open **Settings → Library** and choose the folder containing your games, or pa
 
 Use the search box above the track list to find a track by title, character name, or filename across your library. Each result shows its game. Click a result to play it, or click **Clear** to return to the open game's track list.
 
-Search accepts Japanese and English title aliases for Touhou 6 and selected related tracks. Right-click a track in the starter catalog and choose **Related Versions** to play versions in your library or open source links for fan arrangements. The catalog includes Cirno's theme, along with selected themes for Sakuya, Remilia, Flandre, and Reisen.
+Search accepts Japanese and English titles wherever both are available. Right-click a track in the starter catalog and choose **Related Versions** to play versions in your library or open source links for fan arrangements. The catalog includes Cirno's theme, along with selected themes for Sakuya, Remilia, Flandre, and Reisen.
 
 Open **Advanced search** below the search box and select **This game only** to limit searches and filters to the open game. With no library configured, searches use the open game automatically. **Clear** resets the query and theme filter while keeping the selected scope.
 
@@ -21,8 +21,6 @@ Choose **Imperishable Night route** to select the Stage 4 fight and Final A or F
 Tracks in the bundled [character theme catalog](src/character_themes.rs) show a dimmed character credit after the Music Room title. The catalog covers selected themes from Touhou 1 and 6–20, plus Touhou 14.5 and 17.5, including shared themes and alternate versions.
 
 Right-click a track in a game or search result to add it to **Favourites** or a custom playlist. To create a playlist, click **+** beside **Playlists** and enter a name. Each playlist can include tracks from multiple games. Use the menu beside a saved track to remove it or change its position in a custom playlist.
-
-Right-click a track and choose **View music commentary** to read its original Japanese Music Room text. This option appears when the track has commentary in the game data.
 
 Saved tracks stay visible if their source goes missing. After moving a game, point the library at its new location and refresh. The player can reconnect when it finds a single folder with the original game folder name and the expected track files. Move any local track index override with the game. For a renamed installation, reopen the game and add its tracks from the new location.
 
@@ -41,6 +39,28 @@ For a standalone BGM archive, place a same-named `.fmt` file next to it, drop bo
 ZWAV support covers files with a 52-byte-record index and 16-bit PCM audio. Embedded indices can be read from PBG4, PBGZ, and THA1 game archives. Playback requires an audio output device.
 
 For **Uwabami Breakers (黄昏酒場)**, keep `alcostg.dat` beside `albgm.dat`. Open the game folder, `alcostg.exe`, or `albgm.dat` to play all seven tracks with their original loop points. The game appears in the library as a spinoff.
+
+## Bilingual Music Room
+
+Under **Settings → Music Room**, choose **Japanese**, **English**, or **Both** for track titles. Search always checks both languages where available. When a translation is missing, the player uses the title supplied by the game or its filename.
+
+THBGM includes an English title and commentary snapshot from [Touhou Patch Center contributors](music-room-data/README.md), available offline on first launch. To use a newer snapshot, select the `repos/thpatch/lang_en` folder inside a [Touhou Patch Center English patch installation](https://www.thpatch.net/wiki/Touhou_Patch_Center:Download), then click **Load translations**. The patch supplements the bundled data and takes precedence for matching entries. Press **F5** to reload updated local files.
+
+Right-click a track and choose **View music commentary** to read the original commentary and any available English translation in the same window. Coverage follows the game and translation files you have.
+
+The newer and older shooter spinoffs use the same translation catalog as the main games. Twilight Frontier collaborations match their named archive tracks against the Japanese Music Room titles. English coverage varies by game and track. The bundle also recognizes the available translation for Uwabami Breakers.
+
+For tracks that need a manual entry, create `music-room.local.json` beside the THBGM executable. Use a game code and the source filename stem in lowercase. Any of the three translation fields can be omitted. Local entries supplement the patch and can supply translations for tracks such as PC-98 scores and fighting-game archive members.
+
+```json
+{
+  "th04": {
+    "st02": {
+      "english_title": "Bad Apple!!"
+    }
+  }
+}
+```
 
 ## Touhou Koumakyou: New Classic
 
@@ -88,7 +108,7 @@ In **Settings → Playback**, set **Loop count** to **Infinite**, enter a positi
 
 **Fade-out** can be disabled or set to 1, 3, 5, 10, or a custom number of seconds. The fade ends at the last frame of a finite playback run. A fade longer than the full run starts at the first frame.
 
-The **Spirit World** checkbox appears while playing a paired track from Touhou 13: Ten Desires. It switches arrangements with a short crossfade at the current position, including while paused.
+Paired tracks from Touhou 13: Ten Desires appear once in the track list and start in their normal arrangement. The **Spirit World** checkbox switches arrangements with a short crossfade at the current position, including while paused.
 
 | Shortcut | Action |
 | --- | --- |
@@ -140,4 +160,4 @@ The starter catalog is in [arrangements.json](arrangements.json). To add entries
 
 Each entry needs at least one original. Add more game and track pairs to `originals` for arrangements based on several compositions. You can also add a `release` string and an HTTP or HTTPS `source_url`.
 
-Use the game code and the original track's filename without its extension. For example, `th09_04.wav` uses game `th09` and track `th09_04`. A PC-98 score such as `ST02.M86` from `th04j.hdi` uses game `th04` and track `st02`, which also matches `ST02.M26`. Paired *Ten Desires* tracks use the filename stem of the normal version for both versions. Identifiers are case-insensitive.
+Use the game code and the original track's filename without its extension. For example, `th09_04.wav` uses game `th09` and track `th09_04`. A PC-98 score such as `ST02.M86` from `th04j.hdi` uses game `th04` and track `st02`, which also matches `ST02.M26`. For paired *Ten Desires* tracks, use the normal arrangement's filename stem. Identifiers are case-insensitive.

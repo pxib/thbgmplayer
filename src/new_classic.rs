@@ -459,7 +459,11 @@ mod tests {
             "A Dream More Scarlet than Red (Classic)"
         );
         assert!(playlist.iter().all(|entry| entry.commentary().is_some()));
-        let search = TrackIndex::build(scan.games, || true).unwrap();
+        let search =
+            TrackIndex::build(scan.games, &crate::music_room::MusicRoom::default(), || {
+                true
+            })
+            .unwrap();
         assert_eq!(search.matches("a dream more scarlet than red").len(), 2);
 
         let saved = [0, 18].map(|entry| SavedTrack::new(&playlist[entry], Some(&game), None));

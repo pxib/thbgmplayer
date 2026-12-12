@@ -227,6 +227,7 @@ fn load_catalog(
                     title
                 },
                 commentary: (!body.is_empty()).then(|| Arc::from(body)),
+                number: None,
             };
             // Some catalog rows reuse the same file for practice or alternate
             // modes. Prefer the first titled entry within each catalog.
@@ -235,6 +236,7 @@ fn load_catalog(
                 .or_insert_with(|| MusicRoomTrack {
                     title: String::new(),
                     commentary: None,
+                    number: None,
                 });
             if entry.title.is_empty() || (entry.title == name && info.title != name) {
                 *entry = info;

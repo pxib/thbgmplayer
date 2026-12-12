@@ -6,6 +6,7 @@ use crate::collections::{self, Collections, CustomPlaylist, SavedTrack};
 use crate::discord_presence::{Activity, DiscordPresence};
 use crate::export_dialog::ExportDialog;
 use crate::music_context::{self, ImperishableRoute};
+use crate::music_room::{MusicRoom, TitleLanguage};
 use crate::playback::{
     Command, FadeOut, LoopCount, PlaybackMode, PlaybackSettings, PlaybackSnapshot, Transport,
 };
@@ -70,7 +71,12 @@ struct TouhouPlayerApp {
     collection_queue: Arc<[PlaylistEntry]>,
     collection_name: Option<String>,
     collection_error: Option<String>,
-    music_commentary: Option<(String, Arc<str>)>,
+    music_commentary: Option<PlaylistEntry>,
+    music_room: Arc<MusicRoom>,
+    title_language: TitleLanguage,
+    translation_folder: String,
+    translation_input: String,
+    translation_warnings: Vec<String>,
     arrangement_track: Option<PlaylistEntry>,
     related_track: Option<PlaylistEntry>,
     arrangements: Catalog,
@@ -486,12 +492,14 @@ impl TouhouPlayerApp {
         }
         if let PlaylistEntry::Archive { path, track, .. } = entry {
             if crate::new_classic::is_index(path) {
-                return Some(if track.name.starts_with("bgm2/") {
-                    "th06"
-                } else {
-                    "th06nc"
-                }
-                .to_owned());
+                return Some(
+                    if track.name.starts_with("bgm2/") {
+                        "th06"
+                    } else {
+                        "th06nc"
+                    }
+                    .to_owned(),
+                );
             }
         }
         let candidates = entry.filename().into_iter().chain(
@@ -831,6 +839,8 @@ impl TouhouPlayerApp {
             playback_mode: self.playback_mode,
             playback_settings: self.playback_settings,
             output_device: self.output_device.clone(),
+            title_language: self.title_language,
+            translation_folder: self.translation_folder.clone(),
             #[cfg(windows)]
             minimize_to_tray: self.minimize_to_tray,
             #[cfg(windows)]
@@ -871,6 +881,7 @@ impl TouhouPlayerApp {
     }
 
     fn refresh_library(&mut self) {
+        self.reload_music_room();
         if !self.library_input.trim().is_empty() {
             self.scan_library(true);
         }
@@ -1154,12 +1165,98 @@ impl TouhouPlayerApp {
         }
     }
 
+    fn reload_music_room(&mut self) {
+        let folder =
+            (!self.translation_folder.is_empty()).then(|| Path::new(&self.translation_folder));
+        let local = std::env::current_exe()
+            .map(|path| path.with_file_name("music-room.local.json"))
+            .unwrap_or_else(|_| PathBuf::from("music-room.local.json"));
+        let (room, warnings) = MusicRoom::load(folder, &local);
+        self.music_room = Arc::new(room);
+        self.translation_warnings = warnings;
+        self.search_index = SearchIndex::Idle;
+        self.open_game_search_index = None;
+        self.search_results = SearchResults::default();
+    }
+
+    fn music_room_settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Music Room");
+        let before = self.title_language;
+        egui::ComboBox::from_label("Track titles")
+            .selected_text(before.label())
+            .show_ui(ui, |ui| {
+                for language in TitleLanguage::ALL {
+                    ui.selectable_value(&mut self.title_language, language, language.label());
+                }
+            });
+        if self.title_language != before {
+            self.save_settings();
+        }
+
+        ui.horizontal(|ui| {
+            ui.hyperlink_to(
+                "English translations by Touhou Patch Center contributors",
+                "https://www.thpatch.net/wiki/Touhou_Patch_Center:List_of_music_themes/en",
+            );
+            ui.hyperlink_to(
+                "CC BY-SA 4.0",
+                "https://creativecommons.org/licenses/by-sa/4.0/",
+            );
+        });
+        ui.label("English patch folder override");
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut self.translation_input)
+                .hint_text("Touhou Patch Center lang_en folder")
+                .desired_width(f32::INFINITY),
+        );
+        let mut apply = false;
+        ui.horizontal(|ui| {
+            #[cfg(windows)]
+            if ui.button("Choose Folder…").clicked() {
+                match pick_folder(self.window) {
+                    Ok(Some(path)) => {
+                        self.translation_input = path.to_string_lossy().into_owned();
+                        apply = true;
+                    }
+                    Ok(None) => {}
+                    Err(error) => self.translation_warnings = vec![error.to_string()],
+                }
+            }
+            apply |= ui.button("Load translations").clicked();
+            ui.hyperlink_to(
+                "Get the English patch",
+                "https://www.thpatch.net/wiki/Touhou_Patch_Center:Download",
+            );
+        });
+        if apply || (field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))) {
+            self.translation_folder = self.translation_input.trim().to_owned();
+            self.reload_music_room();
+            self.save_settings();
+        }
+        if let Some(warning) = self.translation_warnings.first() {
+            ui.label(if self.translation_warnings.len() == 1 {
+                warning.clone()
+            } else {
+                format!("{warning} (+{} more)", self.translation_warnings.len() - 1)
+            })
+            .on_hover_text(self.translation_warnings.join("\n"));
+        } else if !self.translation_folder.is_empty() {
+            let count = self.music_room.translation_count();
+            ui.weak(format!("English Music Room entries loaded: {count}"));
+        }
+    }
+
+    fn title<'a>(&'a self, entry: &'a PlaylistEntry) -> std::borrow::Cow<'a, str> {
+        self.music_room.display_title(entry, self.title_language)
+    }
+
     fn settings_window(&mut self, ctx: &egui::Context) {
         let mut open = self.settings_open;
         egui::Window::new("Settings")
             .open(&mut open)
             .default_width(430.0)
             .collapsible(false)
+            .vscroll(true)
             .show(ctx, |ui| {
                 ui.heading("Library");
                 ui.label("Library folder");
@@ -1197,6 +1294,8 @@ impl TouhouPlayerApp {
                 if !self.library_status.is_empty() {
                     ui.label(&self.library_status);
                 }
+                ui.separator();
+                self.music_room_settings(ui);
                 ui.separator();
                 ui.heading("Playback");
                 self.output_device_dropdown(ui);
@@ -1512,7 +1611,9 @@ impl TouhouPlayerApp {
             ui.close_menu();
             return Some(TrackAction::FanArrangements);
         }
-        if entry.commentary().is_some() && ui.button("View music commentary").clicked() {
+        if (entry.commentary().is_some() || self.music_room.english_commentary(entry).is_some())
+            && ui.button("View music commentary").clicked()
+        {
             ui.close_menu();
             return Some(TrackAction::Commentary);
         }
@@ -1579,13 +1680,11 @@ impl TouhouPlayerApp {
     }
 
     fn open_commentary(&mut self, entry: &PlaylistEntry) {
-        if let Some(text) = entry.commentary() {
-            self.music_commentary = Some((entry.name().to_owned(), Arc::clone(text)));
-        }
+        self.music_commentary = Some(entry.clone());
     }
 
     fn commentary_window(&mut self, ctx: &egui::Context) {
-        let Some((title, text)) = &self.music_commentary else {
+        let Some(entry) = &self.music_commentary else {
             return;
         };
         let mut open = true;
@@ -1593,11 +1692,27 @@ impl TouhouPlayerApp {
             .open(&mut open)
             .default_width(480.0)
             .show(ctx, |ui| {
-                ui.heading(title);
+                ui.heading(self.title(entry).as_ref());
                 egui::ScrollArea::vertical()
                     .max_height(360.0)
                     .show(ui, |ui| {
-                        ui.add(egui::Label::new(text.as_ref()).wrap(true).selectable(true));
+                        let japanese = entry.commentary().map(AsRef::as_ref);
+                        let english = self.music_room.english_commentary(entry);
+                        let sections = if self.title_language == TitleLanguage::English {
+                            [("English", english), ("Japanese", japanese)]
+                        } else {
+                            [("Japanese", japanese), ("English", english)]
+                        };
+                        for (language, text) in sections {
+                            if let Some(text) = text {
+                                ui.label(egui::RichText::new(language).strong());
+                                ui.add(egui::Label::new(text).wrap(true).selectable(true));
+                                ui.add_space(8.0);
+                            }
+                        }
+                        if english.is_none() {
+                            ui.weak("English commentary unavailable.");
+                        }
                     });
             });
         if !open {
@@ -1680,13 +1795,26 @@ impl TouhouPlayerApp {
                             _ => saved.location(),
                         };
                         let game_name = bgm::game_label(game);
-                        let title = match entry {
-                            Some(PlaylistEntry::Pc98 { score, .. }) => {
-                                score.title.as_deref().unwrap_or(&saved.title)
-                            }
-                            _ => &saved.title,
-                        };
-                        let mut label = track_title_layout(ui, entry, title.to_owned(), &font);
+                        let title = entry.map_or_else(
+                            || saved.title.clone(),
+                            |entry| {
+                                let title = self.title(entry);
+                                if entry.filename() == Some(title.as_ref())
+                                    && !matches!(
+                                        entry,
+                                        PlaylistEntry::Archive {
+                                            alternate: Some(_),
+                                            ..
+                                        }
+                                    )
+                                {
+                                    saved.title.clone()
+                                } else {
+                                    title.into_owned()
+                                }
+                            },
+                        );
+                        let mut label = track_title_layout(ui, entry, title, &font);
                         let availability = if entry.is_some() {
                             ""
                         } else {
@@ -1877,7 +2005,7 @@ impl TouhouPlayerApp {
                         let title = track_title_layout(
                             ui,
                             Some(entry),
-                            format!("{}. {}", index + 1, entry.name()),
+                            format!("{}. {}", index + 1, self.title(entry)),
                             &font,
                         );
                         let title = single_line_galley(ui, title, title_width);
@@ -1901,7 +2029,7 @@ impl TouhouPlayerApp {
                             PlaylistEntry::Pc98 { score, .. } if score.title.is_some() => {
                                 response = response.on_hover_text(format!(
                                     "{}\n{}",
-                                    entry.name(),
+                                    self.title(entry),
                                     score.name
                                 ));
                             }
@@ -1961,6 +2089,7 @@ impl TouhouPlayerApp {
 
     fn start_search_index(&mut self, ctx: &egui::Context) {
         let folders = self.games.clone();
+        let music_room = Arc::clone(&self.music_room);
         let ctx = ctx.clone();
         let (sender, receiver) = mpsc::channel();
         let keep_alive = Arc::new(());
@@ -1968,7 +2097,9 @@ impl TouhouPlayerApp {
         let launched = std::thread::Builder::new()
             .name("library-search".to_owned())
             .spawn(move || {
-                if let Some(index) = TrackIndex::build(folders, || pending.strong_count() != 0) {
+                if let Some(index) =
+                    TrackIndex::build(folders, &music_room, || pending.strong_count() != 0)
+                {
                     if sender.send(index).is_ok() {
                         ctx.request_repaint();
                     }
@@ -2045,8 +2176,11 @@ impl TouhouPlayerApp {
                     .loaded_game
                     .clone()
                     .unwrap_or_else(|| self.playlist[0].path().to_owned());
-                self.open_game_search_index =
-                    Some(TrackIndex::for_game(folder, Arc::clone(&self.playlist)));
+                self.open_game_search_index = Some(TrackIndex::for_game(
+                    folder,
+                    Arc::clone(&self.playlist),
+                    &self.music_room,
+                ));
                 // The character picker can use this index on the next frame.
                 ui.ctx().request_repaint();
             }
@@ -2161,7 +2295,7 @@ impl TouhouPlayerApp {
                         })
                     };
                     let mut label =
-                        track_title_layout(ui, Some(entry), entry.name().to_owned(), &font);
+                        track_title_layout(ui, Some(entry), self.title(entry).into_owned(), &font);
                     label.append(
                         &game_info,
                         0.0,
@@ -2389,7 +2523,7 @@ impl TouhouPlayerApp {
             .open(&mut open)
             .default_width(480.0)
             .show(ctx, |ui| {
-                ui.heading(entry.name());
+                ui.heading(self.title(entry).as_ref());
                 match &self.search_index {
                     SearchIndex::Loading { .. } => {
                         ui.label("Indexing library…");
@@ -2424,7 +2558,7 @@ impl TouhouPlayerApp {
                                 let kind = themes::edition(candidate).unwrap_or(version.kind);
                                 let title = format!(
                                     "{} · {} · {kind}",
-                                    version.title,
+                                    self.title(candidate),
                                     version.key.0.to_ascii_uppercase()
                                 );
                                 if ui
@@ -2499,7 +2633,7 @@ impl TouhouPlayerApp {
                 ui.label(track_title_layout(
                     ui,
                     Some(entry),
-                    entry.name().to_owned(),
+                    self.title(entry).into_owned(),
                     &font,
                 ));
                 egui::ScrollArea::vertical()
@@ -2626,6 +2760,7 @@ impl TouhouPlayerApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Settings").clicked() && !self.settings_open {
                         self.settings_library_input.clone_from(&self.library_input);
+                        self.translation_input.clone_from(&self.translation_folder);
                         self.settings_open = true;
                     }
                 });
@@ -2638,7 +2773,7 @@ impl TouhouPlayerApp {
             if let Some(playing) = playing {
                 let entry = &playing.entries[playing.index];
                 let status = if paused { "Paused" } else { "Playing" };
-                let title = format!("{status}  {}", entry.name());
+                let title = format!("{status}  {}", self.title(entry));
                 let font = egui::TextStyle::Body.resolve(ui.style());
                 ui.label(track_title_layout(ui, Some(entry), title, &font));
             } else {
@@ -2877,6 +3012,8 @@ struct PlayerSettings {
     playback_mode: PlaybackMode,
     playback_settings: PlaybackSettings,
     output_device: Option<String>,
+    title_language: TitleLanguage,
+    translation_folder: String,
     #[cfg(windows)]
     minimize_to_tray: bool,
     #[cfg(windows)]
@@ -2913,10 +3050,21 @@ impl PlayerSettings {
             .next()
             .filter(|name| !name.is_empty())
             .map(str::to_owned);
-        #[cfg(windows)]
-        let (discord_enabled, minimize_to_tray) = header.fold((false, false), |flags, field| {
-            (flags.0 || field == "discord", flags.1 || field == "tray")
-        });
+        let flags = header.collect::<Vec<_>>();
+        let title_language = flags
+            .iter()
+            .find_map(|field| field.strip_prefix("titles="))
+            .and_then(|label| {
+                TitleLanguage::ALL
+                    .into_iter()
+                    .find(|value| value.label() == label)
+            })
+            .unwrap_or_default();
+        let translation_folder = flags
+            .iter()
+            .find_map(|field| field.strip_prefix("music-patch="))
+            .and_then(|value| serde_json::from_str(value).ok())
+            .unwrap_or_default();
         let volume = volume.parse::<u8>().ok()?.min(100);
         let playback_mode = PlaybackMode::ALL
             .into_iter()
@@ -2938,10 +3086,12 @@ impl PlayerSettings {
             playback_mode,
             playback_settings: PlaybackSettings { loops, fade },
             output_device,
+            title_language,
+            translation_folder,
             #[cfg(windows)]
-            discord_enabled,
+            discord_enabled: flags.contains(&"discord"),
             #[cfg(windows)]
-            minimize_to_tray,
+            minimize_to_tray: flags.contains(&"tray"),
         })
     }
 
@@ -2982,8 +3132,10 @@ impl PlayerSettings {
         let tray = if self.minimize_to_tray { "\ttray" } else { "" };
         #[cfg(not(windows))]
         let tray = "";
+        let titles = self.title_language.label();
+        let music_patch = serde_json::Value::String(self.translation_folder.clone());
         format!(
-            "{} {}\t{loops}\t{fade}\t{}{discord}{tray}\n{track}\n{}\n{index}{path}",
+            "{} {}\t{loops}\t{fade}\t{}\ttitles={titles}\tmusic-patch={music_patch}{discord}{tray}\n{track}\n{}\n{index}{path}",
             self.volume,
             self.playback_mode.label(),
             self.output_device.as_deref().unwrap_or(""),
@@ -3092,8 +3244,15 @@ impl TouhouPlayerApp {
                     settings.playback_settings
                 }),
             output_device,
+            title_language: settings
+                .as_ref()
+                .map_or(TitleLanguage::default(), |settings| settings.title_language),
+            translation_folder: settings
+                .as_ref()
+                .map_or_else(String::new, |settings| settings.translation_folder.clone()),
             ..Self::default()
         };
+        app.reload_music_room();
         match collections::settings_path().and_then(|path| Collections::load(&path)) {
             Ok(collections) => app.collections = collections,
             Err(error) => app.collection_error = Some(format!("Could not load playlists: {error}")),
@@ -3542,6 +3701,8 @@ mod tests {
                 fade: FadeOut::Custom(2.5),
             },
             output_device: Some("Speakers".to_owned()),
+            title_language: TitleLanguage::Both,
+            translation_folder: "東方/thpatch/lang_en".to_owned(),
             #[cfg(windows)]
             discord_enabled: true,
             #[cfg(windows)]
@@ -3558,6 +3719,8 @@ mod tests {
         assert_eq!(restored.playback_mode, PlaybackMode::Shuffle);
         assert_eq!(restored.playback_settings, settings.playback_settings);
         assert_eq!(restored.output_device, settings.output_device);
+        assert_eq!(restored.title_language, TitleLanguage::Both);
+        assert_eq!(restored.translation_folder, settings.translation_folder);
         #[cfg(windows)]
         {
             assert!(restored.discord_enabled);
@@ -3599,6 +3762,7 @@ mod tests {
             search_index: SearchIndex::Ready(TrackIndex::for_game(
                 other.clone(),
                 Arc::clone(&other_entries),
+                &MusicRoom::default(),
             )),
             loaded_game: Some(game),
             playlist: entries,

@@ -650,8 +650,11 @@ mod tests {
         .into();
         let index = entries
             .iter()
-            .position(|entry| entry.filename() == Some("th13_01b.wav"))
+            .position(|entry| entry.filename() == Some("th13_01.wav"))
             .unwrap();
+        assert!(!entries
+            .iter()
+            .any(|entry| entry.filename() == Some("th13_01b.wav")));
         let transport = Transport::new(
             egui::Context::default(),
             0,
@@ -666,22 +669,22 @@ mod tests {
         transport.send(Command::Pause).unwrap();
         transport.send(Command::Seek(12.0)).unwrap();
         let paused = transport.snapshot();
-        assert_eq!(paused.spirit_world, Some(true));
+        assert_eq!(paused.spirit_world, Some(false));
 
-        transport.send(Command::SpiritWorld(false)).unwrap();
+        transport.send(Command::SpiritWorld(true)).unwrap();
         let switched = transport.snapshot();
         assert!(switched.paused);
         assert_eq!(switched.playing.unwrap().index, index);
-        assert_eq!(switched.spirit_world, Some(false));
+        assert_eq!(switched.spirit_world, Some(true));
         let timeline = switched.timeline.unwrap();
         assert!(timeline.shares_position_with(&paused.timeline.unwrap()));
         assert_eq!(timeline.position(), 12.0);
 
         transport.send(Command::Resume).unwrap();
-        transport.send(Command::SpiritWorld(true)).unwrap();
+        transport.send(Command::SpiritWorld(false)).unwrap();
         let live = transport.snapshot();
         assert!(!live.paused);
-        assert_eq!(live.spirit_world, Some(true));
+        assert_eq!(live.spirit_world, Some(false));
         assert!(timeline.shares_position_with(&live.timeline.unwrap()));
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while timeline.position() <= 12.0 {

@@ -32,6 +32,7 @@ pub struct Track {
     pub name: String,
     pub title: Option<String>,
     pub commentary: Option<Arc<str>>,
+    pub music_room_number: Option<u16>,
     offset: u64,
     intro_bytes: u64,
     total_bytes: u64,
@@ -116,6 +117,7 @@ impl Track {
             name,
             title: None,
             commentary: None,
+            music_room_number: None,
             offset: 0,
             intro_bytes: intro * frame_bytes,
             total_bytes: end * frame_bytes,
@@ -469,6 +471,7 @@ fn apply_music_room_tracks(bytes: &[u8], tracks: &mut [Track]) -> bool {
         if let Some(info) = metadata.get(&stem) {
             track.title = Some(info.title.clone());
             track.commentary = info.commentary.clone();
+            track.music_room_number = info.number;
             track_found = true;
         } else if let Some(base) = stem
             .strip_suffix('b')
@@ -477,6 +480,7 @@ fn apply_music_room_tracks(bytes: &[u8], tracks: &mut [Track]) -> bool {
             if let Some(info) = metadata.get(base) {
                 track.title = Some(format!("{} (Spirit World)", info.title));
                 track.commentary = info.commentary.clone();
+                track.music_room_number = info.number;
                 track_found = true;
             }
         }
@@ -487,6 +491,7 @@ fn apply_music_room_tracks(bytes: &[u8], tracks: &mut [Track]) -> bool {
 pub struct MusicRoomTrack {
     pub title: String,
     pub commentary: Option<Arc<str>>,
+    pub number: Option<u16>,
 }
 
 pub fn classic_music_room(folder: &Path) -> HashMap<String, MusicRoomTrack> {
@@ -584,12 +589,16 @@ fn music_room_tracks(bytes: &[u8]) -> HashMap<String, MusicRoomTrack> {
             record.push(line);
             lines.next();
         }
-        let Some((title_line, title)) = record.iter().enumerate().find_map(|(index, line)| {
-            let numbered = line.trim_start().strip_prefix("No.")?.trim_start();
-            let title = numbered.trim_start_matches(|ch: char| ch.is_ascii_digit());
-            (title.len() < numbered.len() && !title.trim().is_empty())
-                .then_some((index, title.trim()))
-        }) else {
+        let Some((title_line, number, title)) =
+            record.iter().enumerate().find_map(|(index, line)| {
+                let numbered = line.trim_start().strip_prefix("No.")?.trim_start();
+                let title = numbered.trim_start_matches(|ch: char| ch.is_ascii_digit());
+                let number = numbered[..numbered.len() - title.len()]
+                    .parse::<u16>()
+                    .ok()?;
+                (!title.trim().is_empty()).then_some((index, number, title.trim()))
+            })
+        else {
             continue;
         };
         let body = &record[title_line + 1..];
@@ -603,6 +612,7 @@ fn music_room_tracks(bytes: &[u8]) -> HashMap<String, MusicRoomTrack> {
             MusicRoomTrack {
                 title: title.to_owned(),
                 commentary,
+                number: Some(number),
             },
         );
     }
@@ -703,6 +713,7 @@ fn parse_index(mut reader: impl Read, archive_len: u64) -> io::Result<Vec<Track>
         tracks.push(Track {
             title: supplemental_title(&name),
             commentary: None,
+            music_room_number: None,
             name,
             offset,
             intro_bytes,
@@ -1048,6 +1059,7 @@ mod tests {
             name: String::new(),
             title: None,
             commentary: None,
+            music_room_number: None,
             offset: 0,
             channels: 2,
             sample_rate,
@@ -1181,10 +1193,11 @@ mod tests {
         let mut tracks = parse_index(&entry[..], 28).unwrap();
         assert_eq!(tracks[0].total_bytes, 12);
         assert!(apply_music_room_tracks(
-            b"@bgm/th18_01.wav\r\nTitle\r\nNo.1 A Music Room title\r\n",
+            b"@bgm/th18_01.wav\r\nTitle\r\nNo.7 A Music Room title\r\n",
             &mut tracks,
         ));
         assert_eq!(tracks[0].title.as_deref(), Some("A Music Room title"));
+        assert_eq!(tracks[0].music_room_number, Some(7));
     }
 
     #[test]

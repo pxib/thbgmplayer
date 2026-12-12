@@ -263,6 +263,7 @@ pub(crate) fn load_tracks(path: &Path, game: Game) -> io::Result<Vec<crate::bgm:
             crate::bgm::MusicRoomTrack {
                 title: "kasen2.ogg".into(),
                 commentary: None,
+                number: None,
             },
         );
     }

@@ -62,10 +62,23 @@ impl SavedTrack {
             });
         same_path
             && match entry {
-                PlaylistEntry::Archive { track, .. } => self.archive_track == track.name,
+                PlaylistEntry::Archive { .. } => self.matches_archive_track(entry),
                 PlaylistEntry::Pc98 { score, .. } => self.archive_track == score.name,
                 PlaylistEntry::File { .. } => self.archive_track.is_empty(),
             }
+    }
+
+    fn matches_archive_track(&self, entry: &PlaylistEntry) -> bool {
+        let PlaylistEntry::Archive {
+            track, alternate, ..
+        } = entry
+        else {
+            return false;
+        };
+        self.archive_track == track.name
+            || alternate
+                .as_ref()
+                .is_some_and(|alternate| self.archive_track.eq_ignore_ascii_case(&alternate.name))
     }
 }
 
@@ -136,10 +149,11 @@ fn resolve_track(
         .or_insert_with(|| archive_playlist(path, index).unwrap_or_default())
         .iter()
         .find(|entry| match entry {
+            PlaylistEntry::Archive { .. } => track.matches_archive_track(entry),
             PlaylistEntry::Pc98 { score, .. } => {
                 score.name.eq_ignore_ascii_case(&track.archive_track)
             }
-            _ => entry.filename() == Some(track.archive_track.as_str()),
+            PlaylistEntry::File { .. } => false,
         })
         .cloned()
 }
@@ -263,5 +277,31 @@ mod tests {
         assert_eq!(relocated_game(old, &games), Some(Path::new("new/Game")));
         let games = ["new/Game".into(), "other/Game".into()];
         assert_eq!(relocated_game(old, &games), None);
+    }
+
+    #[test]
+    fn saved_spirit_world_members_resolve_to_the_paired_track() {
+        let path = Path::new("Ten Desires/thbgm.dat");
+        let track = |name: &str| {
+            crate::bgm::Track::wave(name.to_owned(), 0, 8, 2, 44_100, None)
+                .unwrap()
+                .into()
+        };
+        let legacy_entry = PlaylistEntry::Archive {
+            path: path.into(),
+            track: track("th13_01b.wav"),
+            alternate: None,
+        };
+        let saved = SavedTrack::new(&legacy_entry, None, None);
+        let paired_entry = PlaylistEntry::Archive {
+            path: path.into(),
+            track: track("th13_01.wav"),
+            alternate: Some(track("th13_01b.wav")),
+        };
+        assert!(saved.matches(&paired_entry, &[]));
+
+        let mut archives = ArchiveCache::from([((path.to_owned(), None), vec![paired_entry])]);
+        let resolved = resolve_track(&saved, path, None, &mut archives).unwrap();
+        assert_eq!(resolved.filename(), Some("th13_01.wav"));
     }
 }

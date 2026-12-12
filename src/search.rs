@@ -1,6 +1,7 @@
 use crate::bgm::{find_bgm_archive, game_label};
 use crate::character_themes;
 use crate::music_context::{self, ImperishableRoute, Role};
+use crate::music_room::MusicRoom;
 use crate::player::{archive_playlist, directory_playlist, PlaylistEntry};
 use crate::themes::{self, Version};
 use std::collections::BTreeSet;
@@ -56,7 +57,6 @@ struct MusicContext {
     role: Option<Role>,
     character: Option<&'static str>,
     th08_number: Option<u8>,
-    spirit_world: bool,
 }
 
 fn game_entries(folder: &Path) -> io::Result<Vec<PlaylistEntry>> {
@@ -93,7 +93,16 @@ pub struct IndexedGame {
 }
 
 impl IndexedGame {
+    #[cfg(test)]
     fn new(folder: PathBuf, entries: impl Into<Arc<[PlaylistEntry]>>) -> Self {
+        Self::with_music_room(folder, entries, &MusicRoom::default())
+    }
+
+    fn with_music_room(
+        folder: PathBuf,
+        entries: impl Into<Arc<[PlaylistEntry]>>,
+        music_room: &MusicRoom,
+    ) -> Self {
         let entries = entries.into();
         let name = game_label(&folder).into_owned();
         let original_name = folder
@@ -107,6 +116,7 @@ impl IndexedGame {
             .enumerate()
             .map(|(index, entry)| {
                 let mut context = MusicContext::default();
+                let mut translated_titles = [None; 2];
                 let aliases = entry.original_key().map_or("", |(game, track)| {
                     let key = (game.as_str(), track.as_str());
                     if let Some(version) = themes::version_for(key) {
@@ -119,17 +129,7 @@ impl IndexedGame {
                             .strip_prefix("th08_")
                             .and_then(|slot| slot.parse().ok());
                     }
-                    context.spirit_world = game == "th13"
-                        && matches!(
-                            entry,
-                            PlaylistEntry::Archive {
-                                alternate: Some(_),
-                                ..
-                            }
-                        )
-                        && entry
-                            .filename()
-                            .is_some_and(|name| name.to_ascii_lowercase().ends_with("b.wav"));
+                    translated_titles = music_room.titles(entry, &game, &track);
                     themes::aliases(key)
                 });
                 let theme = context.character.map_or_else(String::new, |credit| {
@@ -140,9 +140,11 @@ impl IndexedGame {
                 });
                 music.push(context);
                 format!(
-                    "{}\n{}\n{theme}\n{aliases}",
+                    "{}\n{}\n{theme}\n{aliases}\n{}\n{}",
                     entry.name(),
-                    entry.filename().unwrap_or_default()
+                    entry.filename().unwrap_or_default(),
+                    translated_titles[0].unwrap_or_default(),
+                    translated_titles[1].unwrap_or_default()
                 )
                 .to_lowercase()
             })
@@ -171,14 +173,22 @@ pub struct TrackIndex {
 }
 
 impl TrackIndex {
-    pub fn for_game(folder: PathBuf, entries: Arc<[PlaylistEntry]>) -> Self {
+    pub fn for_game(
+        folder: PathBuf,
+        entries: Arc<[PlaylistEntry]>,
+        music_room: &MusicRoom,
+    ) -> Self {
         Self {
-            games: vec![IndexedGame::new(folder, entries)],
+            games: vec![IndexedGame::with_music_room(folder, entries, music_room)],
             unavailable_games: 0,
         }
     }
 
-    pub fn build(folders: Vec<PathBuf>, keep_going: impl Fn() -> bool) -> Option<Self> {
+    pub fn build(
+        folders: Vec<PathBuf>,
+        music_room: &MusicRoom,
+        keep_going: impl Fn() -> bool,
+    ) -> Option<Self> {
         let mut index = Self::default();
         for folder in folders {
             if !keep_going() {
@@ -186,7 +196,9 @@ impl TrackIndex {
             }
             match game_entries(&folder) {
                 Ok(entries) if !entries.is_empty() => {
-                    index.games.push(IndexedGame::new(folder, entries));
+                    index
+                        .games
+                        .push(IndexedGame::with_music_room(folder, entries, music_room));
                 }
                 _ => index.unavailable_games += 1,
             }
@@ -264,10 +276,8 @@ impl TrackIndex {
             );
             rows.extend(game.keys.iter().enumerate().filter_map(|(index, key)| {
                 let music = &game.music[index];
-                (filter.includes(music)
-                    && (filter == BrowseFilter::All || !music.spirit_world)
-                    && track_terms.iter().all(|term| key.contains(term)))
-                .then_some((game_index, index))
+                (filter.includes(music) && track_terms.iter().all(|term| key.contains(term)))
+                    .then_some((game_index, index))
             }));
         }
         rows

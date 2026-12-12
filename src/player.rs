@@ -105,10 +105,7 @@ impl PlaylistEntry {
         if let Self::Pc98 { path, .. } = self {
             return Some((format!("th{:02}", pc98::game_number(path)?), stem));
         }
-        if let Self::Archive {
-            path, alternate, ..
-        } = self
-        {
+        if let Self::Archive { path, .. } = self {
             if crate::new_classic::is_index(path) {
                 // New Classic inserts a track before the two ending themes.
                 match stem.as_str() {
@@ -121,10 +118,11 @@ impl PlaylistEntry {
             if let Some(game) = crate::tasofro::Game::from_archive(path) {
                 return Some((game.code().to_owned(), stem));
             }
-            // The normal and Spirit World versions share a composition ID.
-            if alternate.is_some() && stem.ends_with('b') {
-                stem.pop();
-            }
+        }
+        if stem.strip_prefix("alcostg").is_some_and(|number| {
+            number.len() == 2 && number.bytes().all(|byte| byte.is_ascii_digit())
+        }) {
+            return Some(("alcostg".to_owned(), stem));
         }
         let (game, _) = stem.split_once('_')?;
         if game == "th12.8" {
@@ -172,6 +170,12 @@ impl PlaylistEntry {
     }
 }
 
+fn ten_desires_stem(name: &str) -> Option<String> {
+    let (stem, extension) = name.rsplit_once('.')?;
+    (stem.get(..5)?.eq_ignore_ascii_case("th13_") && extension.eq_ignore_ascii_case("wav"))
+        .then(|| stem.to_ascii_lowercase())
+}
+
 pub fn archive_playlist(path: &Path, index: Option<&Path>) -> std::io::Result<Vec<PlaylistEntry>> {
     if pc98::is_image(path) {
         let path = pc98::japanese_source(path)?;
@@ -190,39 +194,29 @@ pub fn archive_playlist(path: &Path, index: Option<&Path>) -> std::io::Result<Ve
     let mut names = std::collections::HashMap::new();
     if crate::tasofro::Game::from_archive(path).is_none() {
         for track in &tracks {
-            if track
-                .name
-                .get(..5)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("th13_"))
-            {
-                names.insert(track.name.to_ascii_lowercase(), Arc::clone(track));
+            if let Some(stem) = ten_desires_stem(&track.name) {
+                names.insert(stem, Arc::clone(track));
             }
         }
     }
     let path: Arc<Path> = path.into();
     Ok(tracks
         .into_iter()
-        .map(|track| {
-            let alternate = (!names.is_empty())
-                .then(|| track.name.to_ascii_lowercase())
-                .as_deref()
-                .and_then(|name| {
-                    name.strip_prefix("th13_")
-                        .and_then(|name| name.strip_suffix(".wav"))
-                })
-                .and_then(|stem| {
-                    let counterpart = if let Some(base) = stem.strip_suffix('b') {
-                        format!("th13_{base}.wav")
-                    } else {
-                        format!("th13_{stem}b.wav")
-                    };
-                    names.get(&counterpart).cloned()
-                });
-            PlaylistEntry::Archive {
+        .filter_map(|track| {
+            let alternate = if let Some(stem) = ten_desires_stem(&track.name) {
+                match stem.strip_suffix('b') {
+                    Some(base) if !base.ends_with('b') && names.contains_key(base) => return None,
+                    None => names.get(&format!("{stem}b")).cloned(),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            Some(PlaylistEntry::Archive {
                 path: Arc::clone(&path),
                 track,
                 alternate,
-            }
+            })
         })
         .collect())
 }
@@ -386,22 +380,13 @@ impl Player {
                 track,
                 alternate,
             } => {
-                let spirit_first = track.name.to_ascii_lowercase().ends_with("b.wav");
-                let (normal, spirit) = match alternate.as_deref() {
-                    Some(alternate) if spirit_first => (alternate, Some(track.as_ref())),
-                    alternate => (track.as_ref(), alternate),
-                };
-                let frame = frame_at(seconds, normal.sample_rate()).min(normal.frames());
-                let bounds = (
-                    Some(normal.frames()),
-                    Some(normal.loop_frame().unwrap_or(0)),
-                );
-                if let Some(spirit) = spirit {
-                    let selected =
-                        spirit_world.unwrap_or_else(|| Arc::new(AtomicBool::new(spirit_first)));
+                let frame = frame_at(seconds, track.sample_rate()).min(track.frames());
+                let bounds = (Some(track.frames()), Some(track.loop_frame().unwrap_or(0)));
+                if let Some(spirit) = alternate {
+                    let selected = spirit_world.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
                     let source = SpiritSource::open(
                         path,
-                        normal,
+                        track,
                         spirit,
                         Arc::clone(&selected),
                         looping,
@@ -410,7 +395,7 @@ impl Player {
                     arrangement = Some(selected);
                     Timeline::append(&sink, source, frame, bounds, segment, source_finished)
                 } else {
-                    let source = bgm::TrackSource::open_at(path, normal, looping, frame)?;
+                    let source = bgm::TrackSource::open_at(path, track, looping, frame)?;
                     Timeline::append(&sink, source, frame, bounds, segment, source_finished)
                 }
             }

@@ -15,6 +15,7 @@ mod mdrv;
 #[cfg(windows)]
 mod media_controls;
 mod music_context;
+mod music_room;
 mod new_classic;
 mod pc98;
 mod playback;
