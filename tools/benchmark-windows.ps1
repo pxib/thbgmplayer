@@ -4,6 +4,9 @@
     [ValidateRange(1, 100)] [int]$Trials = 3,
     [switch]$Tray,
     [switch]$PrivateWorkingSet,
+    [switch]$StartupLatency,
+    [switch]$HiddenWindow,
+    [ValidateSet('Mouse', 'Automation')] [string]$StartupTrigger = 'Mouse',
     [string]$Archive,
     [string]$TrackIndex,
     [string]$FirstTrack,
@@ -17,6 +20,14 @@ using System;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class PerfWindow {
+    [StructLayout(LayoutKind.Sequential)] struct Point { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct TrayIdentifier {
+        public uint Size;
+        public IntPtr Window;
+        public uint Id;
+        public Guid Guid;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
     delegate bool WindowVisitor(IntPtr handle, IntPtr data);
     [DllImport("user32.dll")] static extern bool EnumWindows(WindowVisitor visitor, IntPtr data);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr handle, out uint pid);
@@ -26,6 +37,32 @@ public static class PerfWindow {
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr handle);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr handle, uint message, UIntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string className, string windowName);
+    [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr handle, ref Point point);
+    [DllImport("shell32.dll")] static extern int Shell_NotifyIconGetRect(ref TrayIdentifier icon, out Rect rect);
+
+    public static int ProcessId(IntPtr handle) {
+        uint owner;
+        GetWindowThreadProcessId(handle, out owner);
+        return (int)owner;
+    }
+
+    public static bool HasPlayerTrayIcon(IntPtr handle) {
+        var icon = new TrayIdentifier { Size = (uint)Marshal.SizeOf(typeof(TrayIdentifier)), Window = handle, Id = 1 };
+        Rect rect;
+        return Shell_NotifyIconGetRect(ref icon, out rect) == 0;
+    }
+
+    public static IntPtr ClientPoint(IntPtr handle, int x, int y) {
+        var point = new Point { X = x, Y = y };
+        if (!ScreenToClient(handle, ref point)) throw new InvalidOperationException("Could not locate the benchmark button.");
+        return new IntPtr((point.Y << 16) | (ushort)point.X);
+    }
+
+    public static bool Click(IntPtr handle, IntPtr point) {
+        return PostMessage(handle, 0x200, UIntPtr.Zero, point)
+            && PostMessage(handle, 0x201, new UIntPtr(1u), point)
+            && PostMessage(handle, 0x202, UIntPtr.Zero, point);
+    }
 
     public static IntPtr FindPlayerWindow(int pid) {
         var title = new StringBuilder(128);
@@ -46,6 +83,15 @@ public static class PerfWindow {
 }
 if ($Tray -and [PerfWindow]::FindWindow('Shell_TrayWnd', $null) -eq [IntPtr]::Zero) {
     throw 'Tray playback requires an Explorer taskbar on the benchmark desktop. No tray sample was taken.'
+}
+if ($HiddenWindow -and (!$StartupLatency -or $Tray)) {
+    throw '-HiddenWindow requires -StartupLatency and runs without -Tray.'
+}
+if ($StartupLatency) {
+    if ($Archive) { throw '-StartupLatency uses the generated tone fixture.' }
+    if (-not ('ProcessLoopback' -as [type])) {
+        Add-Type -Path (Join-Path $PSScriptRoot 'ProcessLoopback.cs')
+    }
 }
 $usingFixture = !$Archive
 if (!$usingFixture -and (!$FirstTrack -or !$SecondTrack)) {
@@ -86,6 +132,18 @@ if ($usingFixture) {
     try {
         $file.Write([Text.Encoding]::ASCII.GetBytes('ZWAV'), 0, 4)
         $file.SetLength(16 + 24 * $trackBytes)
+        if ($StartupLatency) {
+            $file.Position = 16
+            # Repeat a quiet, phase-aligned tone across the archive's loop boundary.
+            $second = [byte[]]::new($rate * 4)
+            for ($frame = 0; $frame -lt $rate; $frame++) {
+                $sample = [int16][math]::Round(4000 * [math]::Sin(2 * [math]::PI * 1000 * $frame / $rate))
+                $bytes = [BitConverter]::GetBytes($sample)
+                $bytes.CopyTo($second, $frame * 4)
+                $bytes.CopyTo($second, $frame * 4 + 2)
+            }
+            for ($i = 0; $i -lt 4; $i++) { $file.Write($second, 0, $second.Length) }
+        }
     } finally { $file.Dispose() }
 } else {
     $archive = (Resolve-Path -LiteralPath $Archive).Path
@@ -115,13 +173,144 @@ function Read-PlayerText($handle) {
         ForEach-Object { $_.Current.Name })
 }
 
-function Invoke-PlayerButton($handle, $name) {
+function Get-PlayerButton($handle, $name) {
     $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
     $condition = [System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::NameProperty, $name)
     $button = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
     if (!$button) { throw "Could not find button: $name" }
-    $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $button
+}
+
+function Invoke-ExplorerControl($element) {
+    $pattern = $null
+    if ($element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+        $pattern.Invoke()
+        return
+    }
+    throw "Explorer does not expose an Invoke action for '$($element.Current.Name)'."
+}
+
+function Restore-TrayPlayer($handle) {
+    if (![PerfWindow]::HasPlayerTrayIcon($handle)) { throw 'Explorer did not report a tray icon for the hidden player.' }
+    $taskbar = [PerfWindow]::FindWindow('Shell_TrayWnd', $null)
+    $shell = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ProcessIdProperty, [PerfWindow]::ProcessId($taskbar))
+    $root = [System.Windows.Automation.AutomationElement]::RootElement
+    $scope = [System.Windows.Automation.TreeScope]::Descendants
+    $findIcon = {
+        $root.FindAll($scope, $shell) | Where-Object {
+            !$_.Current.IsOffscreen -and $_.Current.Name -match '^Touhou BGM Player(?:$|[\s…])' -and
+                ($_.Current.AutomationId -eq 'SystemTrayIcon' -or $_.Current.ClassName -match '^SystemTray\.')
+        }
+    }
+    $icons = @(& $findIcon)
+    if (!$icons.Count) {
+        $taskbarElement = [System.Windows.Automation.AutomationElement]::FromHandle($taskbar)
+        $overflow = @($taskbarElement.FindAll($scope, $shell) | Where-Object {
+            !$_.Current.IsOffscreen -and $_.Current.Name -match '^(Show hidden icons|非表示のアイコンを表示する)'
+        })
+        if ($overflow.Count -ne 1) { throw 'Could not uniquely identify the Explorer tray overflow control.' }
+        Invoke-ExplorerControl $overflow[0]
+        for ($attempt = 0; $attempt -lt 15 -and !$icons.Count; $attempt++) {
+            Start-Sleep -Milliseconds 80
+            $icons = @(& $findIcon)
+        }
+    }
+    if ($icons.Count -ne 1) { throw 'Could not uniquely identify the player icon in Explorer.' }
+    Invoke-ExplorerControl $icons[0]
+    Wait-Window $handle { param($window) [PerfWindow]::IsWindowVisible($window) -and ![PerfWindow]::IsIconic($window) } 'Explorer icon activation did not restore the player.'
+    Wait-Window $handle { param($window) ![PerfWindow]::HasPlayerTrayIcon($window) } 'Explorer still reported the player tray icon after restore.'
+}
+
+function Invoke-PlayerButton($handle, $name) {
+    (Get-PlayerButton $handle $name).GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+
+function Get-ButtonPoint($handle, $button) {
+    $bounds = $button.Current.BoundingRectangle
+    if ($bounds.IsEmpty) { throw 'Windows UI Automation did not expose button coordinates.' }
+    [PerfWindow]::ClientPoint($handle, [int]($bounds.X + $bounds.Width / 2), [int]($bounds.Y + $bounds.Height / 2))
+}
+
+function Measure-Onset($capture, $handle, $button, $scenario, $trial) {
+    $element = Get-PlayerButton $handle $button
+    $invoke = if ($StartupTrigger -eq 'Automation') {
+        $element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    }
+    $point = if (!$invoke) { Get-ButtonPoint $handle $element }
+    $capture.VerifySilence(100)
+    $start = [ProcessLoopback]::NowMilliseconds()
+    if ($invoke) { $invoke.Invoke() }
+    elseif (![PerfWindow]::Click($handle, $point)) { throw 'Could not post the button click.' }
+    $returned = [ProcessLoopback]::NowMilliseconds()
+    try {
+        $first = $capture.WaitForAudio($start, 3000)
+    } catch {
+        throw "Trial $trial did not measure $scenario onset. $($_.Exception.Message)"
+    }
+    [pscustomobject]@{
+        Trial = $trial
+        Scenario = $scenario
+        Trigger = $StartupTrigger
+        OnsetMs = [math]::Round($first - $start, 2)
+        CommandReturnedMs = [math]::Round($returned - $start, 2)
+        VerifiedAudioProbes = $null
+    }
+}
+
+function Measure-Startup($process, $handle, $trial) {
+    $capture = [ProcessLoopback]::new($process.Id)
+    try {
+        Measure-Onset $capture $handle 'Play' 'first-play' $trial
+        Start-Sleep -Milliseconds 200
+        Invoke-PlayerButton $handle 'Pause'
+        Start-Sleep -Milliseconds 400
+        Measure-Onset $capture $handle 'Resume' 'pause-resume' $trial
+
+        $scenario = 'minimized-audio'
+        [void][PerfWindow]::ShowWindowAsync($handle, 6)
+        if ($Tray -or $HiddenWindow) {
+            if ($HiddenWindow) {
+                Wait-Window $handle { param($window) [PerfWindow]::IsIconic($window) } 'The player did not minimize.'
+                [void][PerfWindow]::ShowWindowAsync($handle, 0)
+            }
+            $scenario = if ($Tray) { 'tray-audio' } else { 'hidden-window-audio' }
+            Wait-Window $handle { param($window) ![PerfWindow]::IsWindowVisible($window) } 'The player did not hide.'
+        } else {
+            Wait-Window $handle { param($window) [PerfWindow]::IsIconic($window) } 'The player did not minimize.'
+        }
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $probes = 0
+        while ($clock.Elapsed.TotalSeconds -lt $Seconds) {
+            if ($Tray -or $HiddenWindow) {
+                if ([PerfWindow]::IsWindowVisible($handle)) { throw 'The player became visible during the audio probe.' }
+            } elseif (![PerfWindow]::IsIconic($handle)) {
+                throw 'The player restored during the minimized audio probe.'
+            }
+            [void]$capture.WaitForAudio([ProcessLoopback]::NowMilliseconds(), 250)
+            $probes++
+            Start-Sleep -Milliseconds 90
+        }
+        if ($Tray) {
+            Restore-TrayPlayer $handle
+        } else {
+            [void][PerfWindow]::ShowWindowAsync($handle, 9)
+        }
+        Wait-Window $handle { param($window) [PerfWindow]::IsWindowVisible($window) -and ![PerfWindow]::IsIconic($window) } 'The player did not restore.'
+        Start-Sleep -Milliseconds 400
+        if (!(Test-Playing @(Read-PlayerText $handle) $FirstTrack)) { throw 'The starting track was no longer playing after restore.' }
+        [pscustomobject]@{
+            Trial = $trial
+            Scenario = $scenario
+            Trigger = $StartupTrigger
+            OnsetMs = $null
+            CommandReturnedMs = $null
+            VerifiedAudioProbes = $probes
+        }
+    } finally {
+        $capture.Dispose()
+    }
 }
 
 function Measure-State($process, $name, $trial, [scriptblock]$action, [scriptblock]$check) {
@@ -146,10 +335,10 @@ function Measure-State($process, $name, $trial, [scriptblock]$action, [scriptblo
         $counters = (Get-Counter '\Process(player*)\ID Process', '\Process(player*)\Working Set - Private' -MaxSamples 1).CounterSamples
         $instance = ($counters | Where-Object {
             $_.Path.EndsWith('\id process') -and $_.RawValue -eq $process.Id
-        }).InstanceName
+        } | Select-Object -First 1).InstanceName
         $sample = $counters | Where-Object {
             $_.Path.EndsWith('\working set - private') -and $_.InstanceName -eq $instance
-        }
+        } | Select-Object -First 1
         if ($sample) { [math]::Round($sample.RawValue / 1MB, 2) }
     }
     [pscustomobject]@{
@@ -167,7 +356,8 @@ function Measure-State($process, $name, $trial, [scriptblock]$action, [scriptblo
 try {
     for ($trial = 1; $trial -le $Trials; $trial++) {
         $flag = if ($Tray) { "`ttray" } else { '' }
-        [IO.File]::WriteAllText("$runPath\player-settings.txt", "0 Loop track`tinfinite`t0`t$flag`n0`n$indexLength`n$index$archive")
+        $volume = if ($StartupLatency) { 8 } else { 0 }
+        [IO.File]::WriteAllText("$runPath\player-settings.txt", "$volume Loop track`tinfinite`t0`t$flag`n0`n$indexLength`n$index$archive")
         $process = Start-Process -FilePath "$runPath\player.exe" -PassThru
         try {
             $handle = [PerfWindow]::FindPlayerWindow($process.Id)
@@ -185,6 +375,10 @@ try {
             if ($initial -notcontains 'Idle') {
                 throw "Windows UI Automation did not expose the player's idle state: $initial"
             }
+            if ($StartupLatency) {
+                Measure-Startup $process $handle $trial
+                continue
+            }
             Start-Sleep -Milliseconds 500
             Measure-State $process 'idle' $trial
             Invoke-PlayerButton $handle 'Play'
@@ -200,11 +394,11 @@ try {
             }
             Start-Sleep -Milliseconds 400
             if ($Tray) {
+                if (![PerfWindow]::HasPlayerTrayIcon($handle)) { throw 'The player hid without a registered Explorer tray icon.' }
                 $hiddenSample = Measure-State $process 'tray' $trial -check {
                     if ([PerfWindow]::IsWindowVisible($handle)) { throw 'The player became visible during the tray sample.' }
                 }
-                # Send the notification used by the tray icon when clicked.
-                [void][PerfWindow]::PostMessage($handle, 0x8001, [UIntPtr]::Zero, [IntPtr]0x0202)
+                Restore-TrayPlayer $handle
             } else {
                 $hiddenSample = Measure-State $process 'minimized' $trial
                 [void][PerfWindow]::ShowWindowAsync($handle, 9)

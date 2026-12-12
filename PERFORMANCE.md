@@ -105,3 +105,49 @@ The same benchmark script ran against the preserved baseline and the final execu
 These short process-level samples include the mixer, UI rendering, and Windows UI Automation. The large visible and switching CPU differences are descriptive. The decoder and completion benchmarks above isolate the effects of the changes. Acoustic onset, active Discord IPC, PMDWin, and a desktop tray session remain outside this follow-up's quantitative coverage.
 
 The release build, 42 standard tests, and four installed-fixture tests passed. The fixture checks covered auto-advance without GUI frames, the Spirit World timeline, New Classic seek and loop samples, and the installed Twilight Frontier streams. The benchmark also ran successfully with an explicit archive and track index.
+
+## Hidden playback and startup latency
+
+The startup probe plays a quiet synthetic 1 kHz ZWAV tone with a phase-aligned native loop. It prepares process-filtered WASAPI capture before issuing Play, verifies silence before each command, and measures from posting the click to the first timestamped PCM frame above the signal threshold. The probe reads audio from the benchmark player process and saves timing data only. First-play trials each use a fresh player process. Resume trials pause and resume within that process. [Process loopback API](https://learn.microsoft.com/en-us/windows/win32/api/mmdeviceapi/nf-mmdeviceapi-activateaudiointerfaceasync) · [WASAPI packet timestamps](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer)
+
+| Native click to digital output | Trials | Median | Range |
+| --- | ---: | ---: | ---: |
+| First play | 6 | 55.1 ms | 47.4–56.8 ms |
+| Resume after pause | 6 | 53.7 ms | 50.7–58.0 ms |
+
+A separate UI Automation trial reached digital audio at about 2.06 s for both commands. The Invoke call itself took about 2.00 s in this desktop session, which makes that control path unsuitable for diagnosing ordinary startup latency here.
+
+Two successful spot checks on the earlier baseline gave first-play times of 55–59 ms and resume times of 61 ms, rounded. Two other baseline attempts timed out before observing audio. These checks are insufficient for a before/after latency claim.
+
+The player produced audio at all 204 probes across three seven-second minimized runs and all 204 probes across three seven-second Win32-hidden runs. Both workloads crossed the four-second track boundary and verified that the original track was still playing after restore. These probes are spaced roughly 100 ms apart. Short interruptions can fall between probes.
+
+The sandbox desktop has no Explorer taskbar. The Win32-hidden run tests playback with the minimized window hidden directly. The Explorer registration, tray menu, and shell callback require a full desktop tray run. The onset measurements cover digital PCM at the process loopback capture point. Physical speaker, headphone, or Bluetooth onset requires a synchronized external capture.
+
+```powershell
+# Digital onset and playback while minimized
+./tools/benchmark-windows.ps1 -Exe ./target/release/touhou_bgm_player.exe -StartupLatency -Seconds 7
+# Same onset probe with a real tray-hidden playback sample on an Explorer desktop
+./tools/benchmark-windows.ps1 -Exe ./target/release/touhou_bgm_player.exe -StartupLatency -Tray -Seconds 7
+# Hidden-window playback without shell registration
+./tools/benchmark-windows.ps1 -Exe ./target/release/touhou_bgm_player.exe -StartupLatency -HiddenWindow -Seconds 7
+```
+
+## Final release size and Explorer tray verification
+
+The Windows release executable is **6,885,376 bytes (6.57 MiB)**. Its SHA-256 is `60ff41edd1ff0457bd2dcd2071751f2eeda867389d6f6b7d70ecb404af36934e`.
+
+The isolated command desktop lacked a taskbar. An approved run on the interactive Explorer desktop verified actual tray hide and restore. The benchmark minimized the playing window, verified that Explorer had registered the player's window and icon ID, and checked that the window stayed hidden during the sample. It invoked the real notification icon through Explorer, then verified that the same window was visible, the original track was still playing, and Explorer had removed the tray icon. This run supersedes the earlier hidden-window proxy for tray verification. [Windows notification icon lookup](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shell_notifyicongetrect)
+
+All three eight-second tray trials passed. In a separate seven-second run, WASAPI loopback detected audio at all 68 probes while the player was tray-hidden, including across a native loop boundary. Explorer activation restored the player with the original track still playing.
+
+| Player state | Total working set (MiB) | Private resident RAM (MiB) | Private commit (MiB) |
+| --- | ---: | ---: | ---: |
+| Idle with 24-track fixture open | 23.24 | 6.44 | 7.39 |
+| Visible playback | 30.56 | 6.93 | 8.37 |
+| Tray-hidden playback | 29.14 | 4.70 | 6.12 |
+| Track switching after restore | 32.45 | 7.93 | 9.49 |
+| Stopped after switching | 32.18 | 7.63 | 9.52 |
+
+Each value is the median of three runs on the Explorer desktop. Total working set and private commit are sampled peaks within each run. Private resident RAM is the end-of-sample snapshot. The tray run's highest sampled working set was 37.45 MiB during switching across all three trials.
+
+A separate eight-second ordinary minimized playback run on the same desktop measured 33.09 MiB total working set, 4.67 MiB private resident RAM, and 6.26 MiB private commit.
