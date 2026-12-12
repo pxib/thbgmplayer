@@ -420,11 +420,15 @@ impl TouhouPlayerApp {
                 let entry = &playing.entries[playing.index];
                 let game = match entry {
                     PlaylistEntry::Pc98 { .. } => crate::pc98::image_label(entry.path()),
-                    PlaylistEntry::Archive { .. } => entry
-                        .path()
-                        .parent()
-                        .and_then(Path::file_name)
-                        .map(|name| name.to_string_lossy().into_owned()),
+                    PlaylistEntry::Archive { .. } => crate::new_classic::game_folder(entry.path())
+                        .map(|folder| bgm::game_label(folder).into_owned())
+                        .or_else(|| {
+                            entry
+                                .path()
+                                .parent()
+                                .and_then(Path::file_name)
+                                .map(|name| name.to_string_lossy().into_owned())
+                        }),
                     PlaylistEntry::File { .. } => self
                         .games
                         .iter()
