@@ -14,6 +14,7 @@ mod gui;
 mod mdrv;
 #[cfg(windows)]
 mod media_controls;
+mod new_classic;
 mod pc98;
 mod playback;
 mod player;

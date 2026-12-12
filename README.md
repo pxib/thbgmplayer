@@ -32,6 +32,12 @@ For a standalone BGM archive, place a same-named `.fmt` file next to it, drop bo
 
 ZWAV support covers files with a 52-byte-record index and 16-bit PCM audio. Embedded indices can be read from PBG4, PBGZ, and THA1 game archives. Playback requires an audio output device.
 
+For **Uwabami Breakers (黄昏酒場)**, keep `alcostg.dat` beside `albgm.dat`. Open the game folder, `alcostg.exe`, or `albgm.dat` to play all seven tracks with their original loop points. The game appears in the library as a spinoff.
+
+## Touhou Koumakyou: New Classic
+
+Open the TH06NC installation folder or `th06nc.exe`. The library lists it under the main games alongside the original Touhou 6. The track list includes both the New Classic and Classic soundtracks, with English Music Room titles and Japanese commentary from `data/th06IN.dat`. Playback, seeking, and export read the game's Opus files directly and use the loop points in `data/th06MD.dat`.
+
 ## Twilight Frontier collaborations
 
 Open the game folder, executable, or music archive. Playback, seeking, and export read the original WAV or Vorbis members directly. Keep any companion PAK beside the main PAK to include its additional or updated tracks.

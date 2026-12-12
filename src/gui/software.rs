@@ -1,5 +1,5 @@
 use super::{add_japanese_font, hwnd, viewport, TouhouPlayerApp};
-use egui::{epaint::ClippedShape, ViewportId};
+use egui::{epaint::ClippedPrimitive, ViewportId};
 use egui_winit::accesskit_winit::ActionRequestEvent;
 use std::error::Error;
 use std::io;
@@ -27,11 +27,10 @@ struct Frame {
     scene: Option<Scene>,
 }
 
-#[derive(PartialEq)]
 struct Scene {
     size: PhysicalSize<u32>,
     pixels_per_point: f32,
-    shapes: Vec<ClippedShape>,
+    meshes: Vec<ClippedPrimitive>,
 }
 
 enum WindowMessage {
@@ -336,23 +335,36 @@ fn paint(
         let scene = Scene {
             size,
             pixels_per_point: output.pixels_per_point,
-            shapes: output.shapes,
+            meshes: ctx.tessellate(output.shapes, output.pixels_per_point),
         };
-        if textures_changed || frame.scene.as_ref() != Some(&scene) {
-            let area = size.width as usize * size.height as usize;
-            if frame.pixels.capacity() / 2 > area {
-                frame.pixels = Vec::new();
-            }
-            frame.pixels.resize(area, 0);
-            let meshes = ctx.tessellate(scene.shapes.clone(), scene.pixels_per_point);
-            painter.paint(
-                &meshes,
-                scene.pixels_per_point,
-                size.width as usize,
-                &mut frame.pixels,
-            );
-            frame.scene = Some(scene);
+        let width = size.width as usize;
+        let height = size.height as usize;
+        let area = width * height;
+        if frame.pixels.capacity() / 2 > area {
+            frame.pixels = Vec::new();
         }
+        frame.pixels.resize(area, 0);
+        let previous = frame.scene.as_ref().filter(|previous| {
+            !textures_changed
+                && previous.size == scene.size
+                && previous.pixels_per_point == scene.pixels_per_point
+        });
+        let rows = previous.map_or(0..height, |previous| {
+            renderer::changed_rows(
+                &previous.meshes,
+                &scene.meshes,
+                scene.pixels_per_point,
+                height,
+            )
+        });
+        painter.paint(
+            &scene.meshes,
+            scene.pixels_per_point,
+            width,
+            &mut frame.pixels,
+            rows,
+        );
+        frame.scene = Some(scene);
     } else {
         *frame = Frame::default();
     }

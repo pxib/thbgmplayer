@@ -9,7 +9,7 @@ use crate::playback::{
     Command, FadeOut, LoopCount, PlaybackMode, PlaybackSettings, PlaybackSnapshot, Transport,
 };
 use crate::player::{archive_playlist, directory_playlist, PlaylistEntry};
-use crate::search::TrackIndex;
+use crate::search::{library_queue, TrackIndex};
 use std::collections::HashSet;
 use std::error::Error;
 use std::num::NonZeroU32;
@@ -183,7 +183,7 @@ impl TouhouPlayerApp {
                 if crate::pc98::is_image(path) {
                     Some(path)
                 } else {
-                    path.parent()
+                    crate::new_classic::game_folder(path).or_else(|| path.parent())
                 }
             })
             .or_else(|| path.is_dir().then_some(path.as_path()))
@@ -498,8 +498,7 @@ impl TouhouPlayerApp {
             let launched = std::thread::Builder::new()
                 .name("library-shuffle".to_owned())
                 .spawn(move || {
-                    let result = TrackIndex::build(folders, || pending.strong_count() != 0)
-                        .map(TrackIndex::into_entries)
+                    let result = library_queue(folders, || pending.strong_count() != 0)
                         .filter(|entries| !entries.is_empty())
                         .ok_or_else(|| "No playable tracks were found in the library.".to_owned())
                         .and_then(|entries| {

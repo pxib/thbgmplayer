@@ -1,7 +1,7 @@
 //! Track indexing and audio streaming for Touhou archives.
 
 use crate::game_data::GameData;
-use crate::{archive_vorbis, tasofro};
+use crate::{archive_vorbis, new_classic, tasofro};
 use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
 use encoding_rs::SHIFT_JIS;
 use rodio::Source;
@@ -17,12 +17,14 @@ use std::time::Duration;
 
 const HEADER_SIZE: u64 = 16;
 const RECORD_SIZE: usize = 52;
+const UWABAMI_BGM: &str = "albgm.dat";
 
 #[derive(Clone, Copy, Debug)]
 enum Storage {
     Zwav,
     Wave,
     Vorbis(tasofro::Member, Option<&'static str>),
+    NewClassic(new_classic::OpusInfo),
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +82,21 @@ impl Track {
         )
     }
 
+    pub(crate) fn new_classic(
+        name: String,
+        info: new_classic::OpusInfo,
+        points: (u64, u64),
+    ) -> io::Result<Self> {
+        Self::member(
+            name,
+            info.channels(),
+            new_classic::SAMPLE_RATE,
+            info.frames(),
+            Some(points),
+            Storage::NewClassic(info),
+        )
+    }
+
     fn member(
         name: String,
         channels: u16,
@@ -134,6 +151,12 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 pub fn load_tracks(archive: &Path, index: Option<&Path>) -> io::Result<Vec<Track>> {
+    if new_classic::is_index(archive) {
+        if index.is_some() {
+            return Err(invalid("Track index overrides apply to ZWAV archives"));
+        }
+        return new_classic::load_tracks(archive);
+    }
     if let Some(game) = tasofro::Game::from_archive(archive) {
         if index.is_some() {
             return Err(invalid("Track index overrides apply to ZWAV archives"));
@@ -178,7 +201,11 @@ pub fn load_tracks(archive: &Path, index: Option<&Path>) -> io::Result<Vec<Track
         "albgm" => ("albgm.fmt", "musiccmt.txt"),
         _ => ("thbgm.fmt", "musiccmt.txt"),
     };
-    let mut game_stem = format!("th{:02x}{:02x}", header[9], header[8]);
+    let mut game_stem = if name == "albgm" {
+        "alcostg".to_owned()
+    } else {
+        format!("th{:02x}{:02x}", header[9], header[8])
+    };
     while game_stem.len() > 4 && game_stem.ends_with('0') {
         game_stem.pop();
     }
@@ -196,7 +223,7 @@ pub fn load_tracks(archive: &Path, index: Option<&Path>) -> io::Result<Vec<Track
             .unwrap_or("")
             .to_ascii_lowercase()
     };
-    // Prefer data archives from the game identified by the ZWAV header.
+    // Prefer the companion data archive for this soundtrack.
     archives.sort_by_key(|path| {
         let stem = candidate_name(path);
         (
@@ -245,13 +272,16 @@ fn archive_files(folder: &Path) -> io::Result<Vec<PathBuf>> {
 
 fn is_bgm_filename(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
-        ["thbgm.dat", "thbgm_tr.dat", "albgm.dat"]
+        ["thbgm.dat", "thbgm_tr.dat", UWABAMI_BGM]
             .iter()
             .any(|file| name.eq_ignore_ascii_case(file))
     })
 }
 
 pub fn find_bgm_archive(path: &Path) -> io::Result<Option<PathBuf>> {
+    if let Some(index) = new_classic::find_index(path) {
+        return Ok(Some(index));
+    }
     if crate::pc98::is_image(path)
         && (path.is_file() || crate::pc98::japanese_counterpart_name(path).is_some())
     {
@@ -290,8 +320,12 @@ pub fn find_bgm_archive(path: &Path) -> io::Result<Option<PathBuf>> {
             .unwrap_or(Path::new("."))
     };
     let files = archive_files(folder)?;
-    let mut names = ["thbgm.dat", "thbgm_tr.dat", "albgm.dat"];
-    if path
+    let mut names = ["thbgm.dat", "thbgm_tr.dat", UWABAMI_BGM];
+    if path.file_name().is_some_and(|name| {
+        name.eq_ignore_ascii_case("alcostg.exe") || name.eq_ignore_ascii_case("alcostg.dat")
+    }) {
+        names.rotate_right(1);
+    } else if path
         .file_stem()
         .is_some_and(|stem| stem.to_string_lossy().to_ascii_lowercase().ends_with("_tr"))
     {
@@ -351,12 +385,23 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
         let directory = entry.path();
         let classic = directory.join("bgm").join("th06_01.wav").is_file();
         let archive = find_bgm_archive(directory).ok().flatten();
+        if let Some(folder) = archive.as_deref().and_then(new_classic::game_folder) {
+            games.push(([6, 1], folder.to_owned()));
+            directories.skip_current_dir();
+            continue;
+        }
+        let uwabami = archive
+            .as_deref()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name.eq_ignore_ascii_case(UWABAMI_BGM));
         if classic {
             // A co-located archive takes precedence when opening the folder.
-            if archive.as_ref().is_some_and(|archive| {
-                tasofro::Game::from_archive(archive).is_some()
-                    || archive_header(archive).is_ok_and(|header| header[9] == 0x50)
-            }) {
+            if uwabami
+                || archive.as_ref().is_some_and(|archive| {
+                    tasofro::Game::from_archive(archive).is_some()
+                        || archive_header(archive).is_ok_and(|header| header[9] == 0x50)
+                })
+            {
                 spinoffs.insert(directory.to_owned());
             }
             games.push(([6, 0], directory.to_owned()));
@@ -376,8 +421,14 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
             .ok()
             .filter(|header| &header[..4] == b"ZWAV")
         {
-            games.push(([header[9], header[8]], directory.to_owned()));
-            if header[9] == 0x50 {
+            // Uwabami Breakers shares TH10's header ID and was released after it.
+            let number = if uwabami {
+                [0x10, 0x01]
+            } else {
+                [header[9], header[8]]
+            };
+            games.push((number, directory.to_owned()));
+            if uwabami || header[9] == 0x50 {
                 spinoffs.insert(directory.to_owned());
             }
             // A game folder may also contain installer or backup copies.
@@ -568,6 +619,16 @@ fn is_music_room_ruler(line: &str) -> bool {
 fn supplemental_title(filename: &str) -> Option<String> {
     // These tracks can be absent from the Music Room or listed under a different filename.
     let title = match filename.to_ascii_lowercase().as_str() {
+        // Uwabami Breakers' archive order differs from the order of the stages.
+        // https://d.namu.moe/w/%EB%8F%99%EB%B0%A9%20%ED%94%84%EB%A1%9C%EC%A0%9D%ED%8A%B8/%EA%B4%80%EB%A0%A8%20%EC%95%A8%EB%B2%94
+        // https://www.thpatch.net/wiki/Alcostg/Images
+        "alcostg01.wav" => "step u/b (lazy style)",
+        "alcostg02.wav" => "step u/b",
+        "alcostg03.wav" => "Valse Alcoholique",
+        "alcostg04.wav" => "Festiv-al-coholically",
+        "alcostg05.wav" => "chase the Twilight",
+        "alcostg06.wav" => "呑んべぇのレムリア",
+        "alcostg07.wav" => "絶対大丈夫だよ！！いくら飲んでも朝が来るよ！！",
         // https://www.thpatch.net/wiki/Touhou_Patch_Center:BGM_modding/en
         "th10_17.wav" | "th128_08.wav" => "プレイヤーズスコア (Player's Score)",
         // https://thwiki.cc/战斗前会话
@@ -669,10 +730,15 @@ pub fn is_archive_path(path: &Path) -> bool {
 pub enum TrackSource {
     Pcm(ArchiveSource),
     Vorbis(Box<archive_vorbis::VorbisSource>),
+    NewClassic(Box<new_classic::OpusSource>),
 }
 
 impl TrackSource {
     pub fn open_at(path: &Path, track: &Track, looping: bool, frame: u64) -> io::Result<Self> {
+        if let Storage::NewClassic(info) = track.storage {
+            return new_classic::OpusSource::open(path, track, info, looping, frame)
+                .map(|source| Self::NewClassic(Box::new(source)));
+        }
         if let Storage::Vorbis(member, secondary) = track.storage {
             let repeat = looping.then(|| track.loop_frame().unwrap_or(0));
             Ok(Self::Vorbis(Box::new(archive_vorbis::VorbisSource::open(
@@ -696,6 +762,7 @@ impl Iterator for TrackSource {
         match self {
             Self::Pcm(source) => source.next(),
             Self::Vorbis(source) => source.next(),
+            Self::NewClassic(source) => source.next(),
         }
     }
 }
@@ -709,6 +776,7 @@ impl Source for TrackSource {
         match self {
             Self::Pcm(source) => source.channels(),
             Self::Vorbis(source) => source.channels(),
+            Self::NewClassic(source) => source.channels(),
         }
     }
 
@@ -716,6 +784,7 @@ impl Source for TrackSource {
         match self {
             Self::Pcm(source) => source.sample_rate(),
             Self::Vorbis(source) => source.sample_rate(),
+            Self::NewClassic(source) => source.sample_rate(),
         }
     }
 
@@ -723,6 +792,7 @@ impl Source for TrackSource {
         match self {
             Self::Pcm(source) => source.total_duration(),
             Self::Vorbis(source) => source.total_duration(),
+            Self::NewClassic(source) => source.total_duration(),
         }
     }
 }
@@ -1062,6 +1132,44 @@ mod tests {
             &record(16, 2, 12)[..],
         ] {
             assert!(parse_index(bad_record, 32).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires THBGM_TEST_UWABAMI pointing to the installed game folder"]
+    fn loads_uwabami_breakers_from_the_original_archives() {
+        let folder = PathBuf::from(std::env::var_os("THBGM_TEST_UWABAMI").unwrap());
+        let archive = folder.join(UWABAMI_BGM);
+        for path in [
+            folder.clone(),
+            folder.join("alcostg.exe"),
+            folder.join("alcostg.dat"),
+            archive.clone(),
+        ] {
+            assert_eq!(find_bgm_archive(&path).unwrap(), Some(archive.clone()));
+        }
+        let scan = scan_library(&folder).unwrap();
+        assert_eq!(scan.games, std::slice::from_ref(&folder));
+        assert!(scan.spinoffs.contains(&folder));
+
+        let tracks = load_tracks(&archive, None).unwrap();
+        assert_eq!(tracks.len(), 7);
+        assert_eq!(tracks[2].title.as_deref(), Some("Valse Alcoholique"));
+        for (index, track) in tracks.iter().enumerate() {
+            assert_eq!(track.name, format!("alcostg{:02}.wav", index + 1));
+            assert!(track.title.is_some());
+            assert_eq!((track.channels(), track.sample_rate()), (2, 44_100));
+            let loop_frame = track.loop_frame().unwrap();
+            let expected: Vec<_> = TrackSource::open_at(&archive, track, false, loop_frame)
+                .unwrap()
+                .take(32)
+                .collect();
+            assert!(expected.iter().any(|&sample| sample != 0));
+            let repeated: Vec<_> = TrackSource::open_at(&archive, track, true, track.frames())
+                .unwrap()
+                .take(32)
+                .collect();
+            assert_eq!(repeated, expected);
         }
     }
 

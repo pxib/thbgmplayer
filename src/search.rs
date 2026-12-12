@@ -1,8 +1,32 @@
 use crate::bgm::{find_bgm_archive, game_label};
 use crate::character_themes;
 use crate::player::{archive_playlist, directory_playlist, PlaylistEntry};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+fn game_entries(folder: &Path) -> io::Result<Vec<PlaylistEntry>> {
+    match find_bgm_archive(folder)? {
+        Some(archive) => archive_playlist(&archive, None),
+        None => Ok(directory_playlist(folder)),
+    }
+}
+
+pub fn library_queue(
+    folders: Vec<PathBuf>,
+    keep_going: impl Fn() -> bool,
+) -> Option<Vec<PlaylistEntry>> {
+    let mut queue = Vec::new();
+    for folder in folders {
+        if !keep_going() {
+            return None;
+        }
+        if let Ok(entries) = game_entries(&folder) {
+            queue.extend(entries);
+        }
+    }
+    Some(queue)
+}
 
 pub struct IndexedGame {
     pub folder: PathBuf,
@@ -55,11 +79,7 @@ impl TrackIndex {
             if !keep_going() {
                 return None;
             }
-            let playlist = find_bgm_archive(&folder).and_then(|archive| match archive {
-                Some(archive) => archive_playlist(&archive, None),
-                None => Ok(directory_playlist(&folder)),
-            });
-            match playlist {
+            match game_entries(&folder) {
                 Ok(entries) if !entries.is_empty() => {
                     index.games.push(IndexedGame::new(folder, entries));
                 }
@@ -71,13 +91,6 @@ impl TrackIndex {
 
     pub fn game(&self, index: usize) -> &IndexedGame {
         &self.games[index]
-    }
-
-    pub fn into_entries(self) -> Vec<PlaylistEntry> {
-        self.games
-            .into_iter()
-            .flat_map(|game| game.entries.iter().cloned().collect::<Vec<_>>())
-            .collect()
     }
 
     pub fn matches(&self, query: &str) -> Vec<(usize, usize)> {

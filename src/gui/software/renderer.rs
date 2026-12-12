@@ -1,6 +1,65 @@
 use egui::epaint::{ClippedPrimitive, ImageDelta, Primitive, Vertex};
 use egui::{Color32, ImageData, Pos2, TextureFilter, TextureId};
 use std::collections::HashMap;
+use std::ops::Range;
+
+pub(super) fn changed_rows(
+    previous: &[ClippedPrimitive],
+    current: &[ClippedPrimitive],
+    scale: f32,
+    height: usize,
+) -> Range<usize> {
+    if previous.len() != current.len() {
+        return 0..height;
+    }
+    let mut rows = height..0;
+    for (before, after) in previous.iter().zip(current) {
+        let (Primitive::Mesh(old), Primitive::Mesh(new)) = (&before.primitive, &after.primitive)
+        else {
+            return 0..height;
+        };
+        if before.clip_rect != after.clip_rect || old.texture_id != new.texture_id {
+            return 0..height;
+        }
+        if old == new {
+            continue;
+        }
+        // Adjacent shapes with the same clip and texture share an egui mesh.
+        // Compare the referenced vertices so moved ranges can still match.
+        let old_triangles = old.indices.as_chunks::<3>().0;
+        let new_triangles = new.indices.as_chunks::<3>().0;
+        let same = |(a, b): (&[u32; 3], &[u32; 3])| {
+            a.iter()
+                .zip(b)
+                .all(|(&a, &b)| old.vertices[a as usize] == new.vertices[b as usize])
+        };
+        let start = old_triangles
+            .iter()
+            .zip(new_triangles)
+            .take_while(|&pair| same(pair))
+            .count();
+        let end = old_triangles[start..]
+            .iter()
+            .rev()
+            .zip(new_triangles[start..].iter().rev())
+            .take_while(|&pair| same(pair))
+            .count();
+        let clip_top = ((before.clip_rect.min.y * scale).round() as usize).min(height);
+        let clip_bottom = ((before.clip_rect.max.y * scale).round() as usize).min(height);
+        for (mesh, triangles) in [(old, old_triangles), (new, new_triangles)] {
+            for triangle in &triangles[start..triangles.len() - end] {
+                for &index in triangle {
+                    let y = mesh.vertices[index as usize].pos.y * scale;
+                    rows.start = rows
+                        .start
+                        .min((y.floor() as usize).max(clip_top).min(height));
+                    rows.end = rows.end.max((y.ceil() as usize).min(clip_bottom));
+                }
+            }
+        }
+    }
+    rows.start.min(rows.end)..rows.end
+}
 
 #[derive(Default)]
 pub(super) struct Painter {
@@ -42,8 +101,18 @@ impl Painter {
         self.textures.remove(&id);
     }
 
-    pub fn paint(&self, meshes: &[ClippedPrimitive], scale: f32, width: usize, pixels: &mut [u32]) {
-        pixels.fill(0x000c0c0c);
+    pub fn paint(
+        &self,
+        meshes: &[ClippedPrimitive],
+        scale: f32,
+        width: usize,
+        pixels: &mut [u32],
+        rows: Range<usize>,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        pixels[rows.start * width..rows.end * width].fill(0x000c0c0c);
         let height = pixels.len() / width;
         for ClippedPrimitive {
             clip_rect,
@@ -62,10 +131,13 @@ impl Painter {
                 right: ((clip_rect.max.x * scale).round() as usize).min(width),
                 bottom: ((clip_rect.max.y * scale).round() as usize).min(height),
             };
+            if rows.end <= clip.top || rows.start >= clip.bottom {
+                continue;
+            }
             for indices in mesh.indices.as_chunks::<3>().0 {
                 let vertices = indices.map(|index| mesh.vertices[index as usize]);
                 if let Some(triangle) = Triangle::new(vertices, scale, clip) {
-                    triangle.paint(texture, width, pixels);
+                    triangle.paint(texture, width, pixels, &rows);
                 }
             }
         }
@@ -262,15 +334,18 @@ impl Triangle {
         })
     }
 
-    fn paint(&self, texture: &Texture, width: usize, pixels: &mut [u32]) {
+    fn paint(&self, texture: &Texture, width: usize, pixels: &mut [u32], dirty: &Range<usize>) {
+        let bounds = self.bounds;
+        let top = bounds.top.max(dirty.start);
+        let bottom = bounds.bottom.min(dirty.end);
+        if top >= bottom {
+            return;
+        }
         let [a, b, c] = self.vertices;
         let uniform_color = (a.color == b.color && a.color == c.color).then(|| rgba(a.color));
         let uniform_texel = (a.uv == b.uv && a.uv == c.uv).then(|| texture.sample(a.uv));
-        let bounds = self.bounds;
-        let rows = pixels
-            .chunks_exact_mut(width)
-            .take(bounds.bottom)
-            .skip(bounds.top);
+        let rows = pixels.chunks_exact_mut(width).take(bottom).skip(top);
+        let y_offset = top - bounds.top;
         if let (Some(color), Some(texel)) = (uniform_color, uniform_texel) {
             let color = modulate(color, texel);
             for (y, row) in rows.enumerate() {
@@ -278,7 +353,7 @@ impl Triangle {
                 let mut start = 0;
                 let mut end = row.len();
                 for edge in self.edges {
-                    edge.clip_span(y as f32 + 0.5, &mut start, &mut end);
+                    edge.clip_span((y + y_offset) as f32 + 0.5, &mut start, &mut end);
                 }
                 if start >= end {
                     continue;
@@ -299,7 +374,7 @@ impl Triangle {
             for (x, pixel) in row[bounds.left..bounds.right].iter_mut().enumerate() {
                 let weights = self
                     .edges
-                    .map(|edge| edge.at(x as f32 + 0.5, y as f32 + 0.5));
+                    .map(|edge| edge.at(x as f32 + 0.5, (y + y_offset) as f32 + 0.5));
                 if !self
                     .edges
                     .iter()
@@ -374,7 +449,7 @@ mod tests {
             primitive: Primitive::Mesh(mesh),
         };
         let mut pixels = [0; 9];
-        painter.paint(&[draw], 1.0, 3, &mut pixels);
+        painter.paint(&[draw], 1.0, 3, &mut pixels, 0..3);
         assert_eq!(
             pixels,
             [
@@ -382,6 +457,53 @@ mod tests {
                 0x0c0c0c,
             ]
         );
+    }
+
+    #[test]
+    fn repainting_changed_rows_matches_a_full_frame() {
+        let mut painter = Painter::default();
+        let texture = TextureId::Managed(0);
+        painter.update_texture(
+            texture,
+            ImageDelta::full(
+                ColorImage::new([1, 1], Color32::WHITE),
+                TextureOptions::LINEAR,
+            ),
+        );
+        let bounds = Rect::from_min_max(pos2(0.0, 0.0), pos2(8.0, 8.0));
+        let scene = |y| {
+            let mut mesh = egui::Mesh::with_texture(texture);
+            mesh.add_colored_rect(bounds, Color32::from_gray(100));
+            if let Some(y) = y {
+                mesh.add_colored_rect(
+                    Rect::from_min_max(pos2(1.0, y), pos2(5.0, y + 1.0)),
+                    Color32::from_rgba_premultiplied(128, 0, 0, 128),
+                );
+            }
+            mesh.add_colored_rect(
+                Rect::from_min_max(pos2(3.0, 0.5), pos2(6.0, 6.5)),
+                Color32::from_rgba_premultiplied(0, 0, 64, 64),
+            );
+            mesh.vertices.last_mut().unwrap().color =
+                Color32::from_rgba_premultiplied(0, 0, 96, 96);
+            [ClippedPrimitive {
+                clip_rect: bounds,
+                primitive: Primitive::Mesh(mesh),
+            }]
+        };
+        let mut pixels = [0; 144];
+        let mut reference = [0; 144];
+        let mut previous = scene(Some(1.0));
+        painter.paint(&previous, 1.5, 12, &mut pixels, 0..12);
+        for y in [Some(2.5), None, None] {
+            let current = scene(y);
+            let rows = changed_rows(&previous, &current, 1.5, 12);
+            assert!(rows.len() < 12);
+            painter.paint(&current, 1.5, 12, &mut pixels, rows);
+            painter.paint(&current, 1.5, 12, &mut reference, 0..12);
+            assert_eq!(pixels, reference);
+            previous = current;
+        }
     }
 
     #[test]

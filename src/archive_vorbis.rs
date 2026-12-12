@@ -2,7 +2,7 @@ use crate::tasofro::{Member, MemberReader};
 use byteorder::{ByteOrder, LittleEndian as Le};
 use lewton::audio::{read_audio_packet_generic, PreviousWindowRight};
 use lewton::header::{read_header_ident, read_header_setup, IdentHeader, SetupHeader};
-use lewton::samples::InterleavedSamples;
+use lewton::samples::{Sample, Samples};
 use ogg::{Packet, PacketReader};
 use rodio::Source;
 use std::fs::File;
@@ -71,10 +71,28 @@ pub(crate) fn inspect(
 
 type Packets = PacketReader<MemberReader<BufReader<File>>>;
 
+struct DecodedPacket(Vec<Vec<f32>>);
+
+impl Samples for DecodedPacket {
+    fn num_samples(&self) -> usize {
+        self.0[0].len()
+    }
+
+    fn truncate(&mut self, limit: usize) {
+        for channel in &mut self.0 {
+            channel.truncate(limit);
+        }
+    }
+
+    fn from_floats(channels: Vec<Vec<f32>>) -> Self {
+        Self(channels)
+    }
+}
+
 struct PageAnchor {
     position: u64,
     decoded: u64,
-    next_samples: Vec<i16>,
+    next_packet: DecodedPacket,
 }
 
 pub(crate) struct VorbisSource {
@@ -83,7 +101,8 @@ pub(crate) struct VorbisSource {
     setup: SetupHeader,
     serial: u32,
     overlap: PreviousWindowRight,
-    buffer: std::vec::IntoIter<i16>,
+    buffer: Vec<i16>,
+    cursor: usize,
     position: u64,
     end: u64,
     repeat: Option<u64>,
@@ -137,7 +156,8 @@ impl VorbisSource {
             setup,
             serial,
             overlap: PreviousWindowRight::new(),
-            buffer: Vec::new().into_iter(),
+            buffer: Vec::new(),
+            cursor: 0,
             position: 0,
             end: frames,
             repeat,
@@ -160,24 +180,37 @@ impl VorbisSource {
         Ok(None)
     }
 
-    fn decode(&mut self, packet: &Packet) -> io::Result<Vec<i16>> {
-        read_audio_packet_generic::<InterleavedSamples<i16>>(
-            &self.ident,
-            &self.setup,
-            &packet.data,
-            &mut self.overlap,
-        )
-        .map(|packet| packet.samples)
-        .map_err(decode_error)
+    fn decode(&mut self, packet: &Packet) -> io::Result<DecodedPacket> {
+        read_audio_packet_generic(&self.ident, &self.setup, &packet.data, &mut self.overlap)
+            .map_err(decode_error)
+    }
+
+    fn buffer_packet(&mut self, packet: DecodedPacket, skip: usize) {
+        self.buffer.clear();
+        self.cursor = 0;
+        match packet.0.as_slice() {
+            [mono] => self
+                .buffer
+                .extend(mono[skip..].iter().copied().map(i16::from_float)),
+            [left, right] => {
+                self.buffer.reserve((left.len() - skip) * 2);
+                self.buffer.extend(
+                    left[skip..]
+                        .iter()
+                        .zip(&right[skip..])
+                        .flat_map(|(&l, &r)| [i16::from_float(l), i16::from_float(r)]),
+                );
+            }
+            _ => unreachable!("Vorbis headers restrict playback to mono or stereo"),
+        }
     }
 
     fn page_end(&mut self) -> io::Result<Option<PageAnchor>> {
-        let channels = usize::from(self.channels());
         let short = 1usize << self.ident.blocksize_0;
         let long = 1usize << self.ident.blocksize_1;
         let mut frames = 0;
         while let Some(packet) = self.packet()? {
-            let count = self.decode(&packet)?.len() / channels;
+            let count = self.decode(&packet)?.num_samples();
             frames += count as u64;
             if !packet.last_in_page() || count == 0 || packet.absgp_page() == u64::MAX {
                 continue;
@@ -186,10 +219,10 @@ impl VorbisSource {
                 break;
             }
             if let Some(next) = self.packet()? {
-                let samples = self.decode(&next)?;
+                let next_packet = self.decode(&next)?;
                 // Ogg timestamps are at window centers. Lewton joins packets
                 // at the start of the overlap and carries the rest forward.
-                let correction = if count > short / 2 && samples.len() / channels == short / 2 {
+                let correction = if count > short / 2 && next_packet.num_samples() == short / 2 {
                     ((long - short) / 4) as u64
                 } else {
                     0
@@ -198,7 +231,7 @@ impl VorbisSource {
                     PageAnchor {
                         position,
                         decoded: frames,
-                        next_samples: samples,
+                        next_packet,
                     }
                 }));
             }
@@ -208,7 +241,8 @@ impl VorbisSource {
 
     fn seek_frame(&mut self, frame: u64) -> io::Result<()> {
         let channels = u64::from(self.channels());
-        self.buffer = Vec::new().into_iter();
+        self.buffer.clear();
+        self.cursor = 0;
         if frame == self.end {
             self.position = frame * channels;
             return Ok(());
@@ -218,7 +252,7 @@ impl VorbisSource {
         // the overlap and give us an absolute position for the next packet.
         let preroll = 2 * u64::from(self.sample_rate());
         let mut cursor = 0;
-        let mut anchored = false;
+        let mut next_packet = None;
         if frame > preroll {
             if self.granule_offset.is_none() {
                 self.packets.seek_bytes(SeekFrom::Start(0))?;
@@ -243,32 +277,31 @@ impl VorbisSource {
                             .filter(|&pos| pos <= frame)
                         {
                             cursor = position;
-                            self.buffer = anchor.next_samples.into_iter();
-                            anchored = true;
+                            next_packet = Some(anchor.next_packet);
                         }
                     }
                 }
             }
         }
-        if !anchored {
+        if next_packet.is_none() {
             self.packets.seek_bytes(SeekFrom::Start(0))?;
             self.overlap = PreviousWindowRight::new();
         }
-        while cursor < frame {
-            if self.buffer.len() == 0 {
+        while cursor < frame || next_packet.is_some() {
+            let decoded = if let Some(packet) = next_packet.take() {
+                packet
+            } else {
                 let packet = self
                     .packet()?
                     .ok_or_else(|| invalid("Seek past Vorbis audio"))?;
-                self.buffer = self.decode(&packet)?.into_iter();
+                self.decode(&packet)?
+            };
+            let count = decoded.num_samples() as u64;
+            if cursor + count > frame {
+                self.buffer_packet(decoded, (frame - cursor) as usize);
+                break;
             }
-            let skip = self
-                .buffer
-                .len()
-                .min(((frame - cursor) * channels) as usize);
-            if skip != 0 {
-                self.buffer.nth(skip - 1);
-            }
-            cursor += skip as u64 / channels;
+            cursor += count;
         }
         self.position = frame * channels;
         Ok(())
@@ -283,14 +316,16 @@ impl VorbisSource {
             self.seek_frame(frame)?;
         }
         loop {
-            if let Some(sample) = self.buffer.next() {
+            if let Some(&sample) = self.buffer.get(self.cursor) {
+                self.cursor += 1;
                 self.position += 1;
                 return Ok(Some(sample));
             }
             let Some(packet) = self.packet()? else {
                 return Err(invalid("Unexpected end of Vorbis audio"));
             };
-            self.buffer = self.decode(&packet)?.into_iter();
+            let decoded = self.decode(&packet)?;
+            self.buffer_packet(decoded, 0);
         }
     }
 }

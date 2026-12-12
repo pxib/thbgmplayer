@@ -192,6 +192,13 @@ fn filename_stem(entry: &PlaylistEntry) -> String {
         .collect::<String>()
         .trim_matches([' ', '.'])
         .to_owned();
+    if crate::new_classic::is_index(entry.path())
+        && entry
+            .filename()
+            .is_some_and(|name| name.starts_with("bgm2/"))
+    {
+        stem.push_str(" (Classic)");
+    }
     let device = stem
         .split('.')
         .next()
@@ -817,6 +824,40 @@ mod tests {
             bitrate: 192,
             passes: NonZeroU32::new(2).unwrap(),
             fade_seconds: 3.0 / 8000.0,
+        }
+    }
+
+    #[test]
+    #[ignore = "requires THBGM_TEST_TH06NC pointing to the installed game folder"]
+    fn exports_new_classic_and_classic_opus_tracks() {
+        let game = PathBuf::from(std::env::var_os("THBGM_TEST_TH06NC").unwrap());
+        let index = bgm::find_bgm_archive(&game).unwrap().unwrap();
+        let playlist = archive_playlist(&index, None).unwrap();
+        let entries = [playlist[2].clone(), playlist[20].clone()];
+        let folder = Fixture::new();
+        let report = run(
+            &entries,
+            folder.path(),
+            Options {
+                fade_seconds: 0.0,
+                ..options(Format::Wav)
+            },
+            &AtomicBool::new(false),
+            &|_| {},
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.written, 2);
+        for (entry, name) in entries.iter().zip(["th06_03.wav", "th06_03 (Classic).wav"]) {
+            let PlaylistEntry::Archive { track, .. } = entry else {
+                panic!("Expected a New Classic archive track");
+            };
+            let output = hound::WavReader::open(folder.path().join(name)).unwrap();
+            assert_eq!(output.spec().sample_rate, 48_000);
+            assert_eq!(output.spec().channels, 2);
+            assert_eq!(
+                u64::from(output.duration()),
+                2 * track.frames() - track.loop_frame().unwrap()
+            );
         }
     }
 

@@ -109,6 +109,15 @@ impl PlaylistEntry {
             path, alternate, ..
         } = self
         {
+            if crate::new_classic::is_index(path) {
+                // New Classic inserts a track before the two ending themes.
+                match stem.as_str() {
+                    "th06_16" => return Some(("th06nc".to_owned(), stem)),
+                    "th06_17" => stem = "th06_16".to_owned(),
+                    "th06_18" => stem = "th06_17".to_owned(),
+                    _ => {}
+                }
+            }
             if let Some(game) = crate::tasofro::Game::from_archive(path) {
                 return Some((game.code().to_owned(), stem));
             }
@@ -259,17 +268,23 @@ struct Segment {
     pass: u64,
 }
 
+pub(crate) type SourceFinished = Arc<dyn Fn(&Arc<AtomicU64>) + Send + Sync>;
+
 pub struct Player {
     sink: Option<Sink>,
     playback: Option<Playback>,
     volume: f32,
     rendered_pmd: Option<(Arc<[u8]>, Arc<pmd::Rendered>)>,
+    source_finished: SourceFinished,
     stream_handle: OutputStreamHandle,
     _stream: OutputStream,
 }
 
 impl Player {
-    pub fn new_with_device(device_name: Option<&str>) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn new_with_device(
+        device_name: Option<&str>,
+        source_finished: SourceFinished,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let (stream, stream_handle) = if let Some(name) = device_name {
             let device = cpal::default_host()
                 .output_devices()?
@@ -284,6 +299,7 @@ impl Player {
             playback: None,
             volume: 1.0,
             rendered_pmd: None,
+            source_finished,
             stream_handle,
             _stream: stream,
         })
@@ -308,7 +324,8 @@ impl Player {
         let Some(playback) = &self.playback else {
             return Ok(());
         };
-        let mut replacement = Self::new_with_device(device_name)?;
+        let mut replacement =
+            Self::new_with_device(device_name, Arc::clone(&self.source_finished))?;
         replacement.volume = self.volume;
         replacement.rendered_pmd = self.rendered_pmd.clone();
         let paused = self.is_paused();
@@ -353,11 +370,14 @@ impl Player {
         let mut rendered_pmd = None;
         let mut arrangement = None;
         let looping = segment.options.repeats();
+        let source_finished = Some(&self.source_finished);
         let PreparedTrack {
             timeline,
             queued_source,
         } = match entry {
-            PlaylistEntry::File { path, .. } => append_file(&sink, path, seconds, segment)?,
+            PlaylistEntry::File { path, .. } => {
+                append_file(&sink, path, seconds, segment, source_finished)?
+            }
             PlaylistEntry::Archive {
                 path,
                 track,
@@ -385,10 +405,10 @@ impl Player {
                         frame,
                     )?;
                     arrangement = Some(selected);
-                    Timeline::append(&sink, source, frame, bounds, segment)
+                    Timeline::append(&sink, source, frame, bounds, segment, source_finished)
                 } else {
                     let source = bgm::TrackSource::open_at(path, normal, looping, frame)?;
-                    Timeline::append(&sink, source, frame, bounds, segment)
+                    Timeline::append(&sink, source, frame, bounds, segment, source_finished)
                 }
             }
             PlaylistEntry::Pc98 { path, score } => {
@@ -402,7 +422,7 @@ impl Player {
                 };
                 let frame = frame_at(seconds, pmd::RATE).min(audio.progress.seek_limit());
                 rendered_pmd = Some((Arc::clone(&score.data), Arc::clone(&audio)));
-                Timeline::append_pmd(&sink, audio, frame, segment)
+                Timeline::append_pmd(&sink, audio, frame, segment, source_finished)
             }
         };
         self.stream_handle.play_raw(output)?;
@@ -541,9 +561,13 @@ pub struct Timeline {
 }
 
 impl Timeline {
+    pub(crate) fn has_position(&self, position: &Arc<AtomicU64>) -> bool {
+        Arc::ptr_eq(&self.samples_read, position)
+    }
+
     #[cfg(test)]
     pub(crate) fn shares_position_with(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.samples_read, &other.samples_read)
+        self.has_position(&other.samples_read)
     }
 
     fn append(
@@ -552,6 +576,7 @@ impl Timeline {
         start_frame: u64,
         bounds: (Option<u64>, Option<u64>),
         segment: Segment,
+        source_finished: Option<&SourceFinished>,
     ) -> PreparedTrack {
         let timeline = Self {
             samples_read: Arc::new(AtomicU64::new(0)),
@@ -563,7 +588,7 @@ impl Timeline {
             pmd: None,
             segment,
         };
-        timeline.attach(sink, source)
+        timeline.attach(sink, source, source_finished)
     }
 
     fn append_pmd(
@@ -571,6 +596,7 @@ impl Timeline {
         audio: Arc<pmd::Rendered>,
         frame: u64,
         segment: Segment,
+        source_finished: Option<&SourceFinished>,
     ) -> PreparedTrack {
         let timeline = Self {
             samples_read: Arc::new(AtomicU64::new(0)),
@@ -594,13 +620,14 @@ impl Timeline {
             Arc::clone(&timeline.samples_read),
         )
         .with_lookahead(lookahead);
-        timeline.attach(sink, source)
+        timeline.attach(sink, source, source_finished)
     }
 
     fn attach(
         self,
         sink: &Sink,
         source: impl Source<Item = i16> + Send + 'static,
+        source_finished: Option<&SourceFinished>,
     ) -> PreparedTrack {
         let initial_frame_len = source.current_frame_len();
         // The player can drop the queued decoder until the mixer pulls its first
@@ -614,6 +641,7 @@ impl Timeline {
             count: 0,
             fade_frames: frame_at(self.segment.options.fade_seconds, self.sample_rate),
             schedule: self.schedule(),
+            source_finished: source_finished.cloned(),
         });
         PreparedTrack {
             timeline: self,
@@ -730,6 +758,18 @@ struct TrackSource<S> {
     count: u64,
     fade_frames: u64,
     schedule: Option<(u64, u64)>,
+    source_finished: Option<SourceFinished>,
+}
+
+impl<S> Drop for TrackSource<S> {
+    fn drop(&mut self) {
+        if let Some(notify) = &self.source_finished {
+            // Rodio updates the sink's sound count before dropping an exhausted
+            // source. The transport checks the identity and ignores replaced tracks.
+            drop(self.source.take());
+            notify(&self.timeline.samples_read);
+        }
+    }
 }
 
 impl<S: Iterator<Item = i16>> Iterator for TrackSource<S> {
@@ -811,6 +851,7 @@ fn append_file(
     path: &Path,
     seconds: f64,
     segment: Segment,
+    source_finished: Option<&SourceFinished>,
 ) -> Result<PreparedTrack, Box<dyn std::error::Error>> {
     let looping = segment.options.repeats();
     // Touhou 6 uses PCM WAV files, which can jump directly to the requested frame.
@@ -836,6 +877,7 @@ fn append_file(
                     frame,
                     (Some(u64::from(total)), Some(0)),
                     segment,
+                    source_finished,
                 ));
             }
         }
@@ -873,6 +915,7 @@ fn append_file(
             frame,
             (total, total.map(|_| 0)),
             segment,
+            source_finished,
         ));
     }
     let source = match source {
@@ -885,6 +928,7 @@ fn append_file(
         frame,
         (total, exact.then_some(0)),
         segment,
+        source_finished,
     ))
 }
 
@@ -950,6 +994,10 @@ mod tests {
                 assert_eq!(Arc::strong_count(&decoder), 1);
             },
         );
+        let (send, events) = std::sync::mpsc::channel();
+        let finished: SourceFinished = Arc::new(move |position| {
+            send.send(Arc::clone(position)).unwrap();
+        });
         let prepared = Timeline::append(
             &sink,
             source,
@@ -959,12 +1007,16 @@ mod tests {
                 options: PlayOptions::ONCE,
                 pass: 0,
             },
+            Some(&finished),
         );
+        let position = Arc::clone(&prepared.timeline.samples_read);
         assert!(decoder_ref.upgrade().is_some());
         drop(prepared);
         assert!(decoder_ref.upgrade().is_none());
+        assert!(events.try_recv().is_err());
         assert_eq!(output.next(), Some(0.0));
         assert!(sink.empty());
+        assert!(Arc::ptr_eq(&events.try_recv().unwrap(), &position));
     }
 
     #[test]
@@ -1011,6 +1063,7 @@ mod tests {
                 },
                 pass: 0,
             },
+            None,
         );
         assert_eq!(
             output.by_ref().take(8).collect::<Vec<_>>(),
@@ -1045,6 +1098,7 @@ mod tests {
                 },
                 pass: 1,
             },
+            None,
         );
         assert_eq!(timeline.cursor(), (2, 1));
         assert_eq!(
@@ -1074,6 +1128,7 @@ mod tests {
                 },
                 pass: 0,
             },
+            None,
         );
         assert_eq!(timeline.duration(), Some(1.0));
         assert_eq!(timeline.loop_start(), Some(0.3));

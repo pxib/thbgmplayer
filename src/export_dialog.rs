@@ -61,6 +61,11 @@ impl ExportDialog {
         }
     }
 
+    fn finish(&mut self, report: Report) {
+        self.entries = Arc::default();
+        self.state = State::Finished(report);
+    }
+
     fn poll(&mut self) {
         let State::Running(running) = &mut self.state else {
             return;
@@ -78,12 +83,12 @@ impl ExportDialog {
                 }
                 Ok(Event::Conflict(path, reply)) => running.conflict = Some((path, reply)),
                 Ok(Event::Finished(report)) => {
-                    self.state = State::Finished(report);
+                    self.finish(report);
                     return;
                 }
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.state = State::Finished(Report {
+                    self.finish(Report {
                         errors: vec!["The export worker stopped unexpectedly.".into()],
                         ..Report::default()
                     });
@@ -241,7 +246,7 @@ impl ExportDialog {
                         Ok(Some(path)) => self.folder = path.to_string_lossy().into_owned(),
                         Ok(None) => {}
                         Err(error) => {
-                            self.state = State::Finished(Report {
+                            self.finish(Report {
                                 errors: vec![error.to_string()],
                                 ..Report::default()
                             });
@@ -285,21 +290,23 @@ impl ExportDialog {
             .clicked()
         {
             let folder = PathBuf::from(self.folder.trim());
-            self.state = match Job::start(
+            match Job::start(
                 Arc::clone(&self.entries),
                 folder,
                 options.unwrap(),
                 ui.ctx().clone(),
             ) {
-                Ok(job) => State::Running(Running {
-                    job,
-                    index: 0,
-                    name: self.entries[0].name().to_owned(),
-                    fraction: None,
-                    conflict: None,
-                    cancelling: false,
-                }),
-                Err(error) => State::Finished(Report {
+                Ok(job) => {
+                    self.state = State::Running(Running {
+                        job,
+                        index: 0,
+                        name: self.entries[0].name().to_owned(),
+                        fraction: None,
+                        conflict: None,
+                        cancelling: false,
+                    });
+                }
+                Err(error) => self.finish(Report {
                     errors: vec![error.to_string()],
                     ..Report::default()
                 }),
@@ -312,5 +319,55 @@ impl Running {
     fn cancel(&mut self) {
         self.cancelling = true;
         self.job.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn finished_report_releases_the_export_playlist() {
+        let entries: Arc<[_]> = (0..2048)
+            .map(|index| PlaylistEntry::file(PathBuf::from(format!("track-{index}.wav"))))
+            .collect();
+        let playlist = Arc::downgrade(&entries);
+        let minimum_bytes = std::mem::size_of_val(entries.as_ref());
+        let job = Job::start(
+            Arc::default(),
+            std::env::temp_dir(),
+            Options {
+                format: Format::Wav,
+                bitrate: 192,
+                passes: NonZeroU32::MIN,
+                fade_seconds: 0.0,
+            },
+            egui::Context::default(),
+        )
+        .unwrap();
+        let mut dialog = ExportDialog {
+            entries,
+            state: State::Running(Running {
+                job,
+                index: 0,
+                name: String::new(),
+                fraction: None,
+                conflict: None,
+                cancelling: false,
+            }),
+            ..ExportDialog::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while dialog.busy() && Instant::now() < deadline {
+            dialog.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(dialog.state, State::Finished(_)));
+        assert_eq!(
+            playlist.strong_count(),
+            0,
+            "finished report retains at least {minimum_bytes} bytes of track entries"
+        );
     }
 }

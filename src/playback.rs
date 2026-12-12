@@ -1,10 +1,11 @@
 #[cfg(windows)]
 use crate::media_controls::MediaControls;
-use crate::player::{PlayOptions, Player, PlaylistEntry, Timeline};
+use crate::player::{PlayOptions, Player, PlaylistEntry, SourceFinished, Timeline};
 use parking_lot::Mutex;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::num::NonZeroU32;
+use std::sync::atomic::AtomicU64;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -190,8 +191,13 @@ struct Request {
     reply: Option<Reply>,
 }
 
+enum Message {
+    Request(Request),
+    SourceFinished(Arc<AtomicU64>),
+}
+
 pub struct Transport {
-    requests: mpsc::Sender<Request>,
+    requests: mpsc::Sender<Message>,
     snapshot: Arc<Mutex<PlaybackSnapshot>>,
 }
 
@@ -204,7 +210,11 @@ impl Transport {
         output_device: Option<String>,
         #[cfg(windows)] window: Option<windows::Win32::Foundation::HWND>,
     ) -> io::Result<Self> {
-        let (requests, receiver) = mpsc::channel::<Request>();
+        let (requests, receiver) = mpsc::channel();
+        let playback_requests = requests.clone();
+        let source_finished: SourceFinished = Arc::new(move |position| {
+            let _ = playback_requests.send(Message::SourceFinished(Arc::clone(position)));
+        });
         let snapshot = Arc::new(Mutex::new(PlaybackSnapshot::default()));
         let output = Arc::clone(&snapshot);
         #[cfg(windows)]
@@ -214,6 +224,7 @@ impl Transport {
             .spawn(move || {
                 let mut playback = Playback {
                     player: None,
+                    source_finished,
                     queue: None,
                     finished_timeline: None,
                     release_audio_at: None,
@@ -245,41 +256,32 @@ impl Transport {
                         let _ = reply.send(result);
                     }
                     ctx.request_repaint();
-                    // A minimized window may receive no repaint events. Check for the
-                    // end of the track on the playback thread while audio is running.
                     loop {
-                        let timeout =
-                            if playback.queue.as_ref().is_some_and(|queue| !queue.finished)
-                                && !playback.paused()
-                            {
-                                Some(Duration::from_millis(50))
-                            } else if let Some(deadline) = playback.release_audio_at {
-                                let remaining = deadline.saturating_duration_since(Instant::now());
-                                if remaining.is_zero() {
-                                    playback.player = None;
-                                    playback.release_audio_at = None;
-                                    None
-                                } else {
-                                    Some(remaining)
-                                }
-                            } else {
-                                None
-                            };
-                        let request = if let Some(timeout) = timeout {
+                        let message = if let Some(deadline) = playback.release_audio_at {
+                            let timeout = deadline.saturating_duration_since(Instant::now());
+                            if timeout.is_zero() {
+                                playback.player = None;
+                                playback.release_audio_at = None;
+                                continue;
+                            }
                             match receiver.recv_timeout(timeout) {
-                                Ok(request) => request,
+                                Ok(message) => message,
                                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                                Err(mpsc::RecvTimeoutError::Timeout) => {
-                                    if playback.advance_if_finished() {
-                                        break;
-                                    }
-                                    continue;
-                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
                             }
                         } else {
                             match receiver.recv() {
-                                Ok(request) => request,
+                                Ok(message) => message,
                                 Err(_) => return,
+                            }
+                        };
+                        let request = match message {
+                            Message::Request(request) => request,
+                            Message::SourceFinished(position) => {
+                                if playback.advance_if_finished(&position) {
+                                    break;
+                                }
+                                continue;
                             }
                         };
                         if matches!(request.command, Command::Shutdown) {
@@ -291,10 +293,10 @@ impl Transport {
                             .take_if(|_| matches!(&request.command, Command::Start(..)))
                             .and_then(|(window, media_requests)| {
                                 match MediaControls::new(window, move |command| {
-                                    let _ = media_requests.send(Request {
+                                    let _ = media_requests.send(Message::Request(Request {
                                         command,
                                         reply: None,
-                                    });
+                                    }));
                                 }) {
                                     Ok(controls) => {
                                         media = Some(controls);
@@ -333,10 +335,10 @@ impl Transport {
     ) -> Result<mpsc::Receiver<Result<(), String>>, String> {
         let (sender, receiver) = mpsc::sync_channel(1);
         self.requests
-            .send(Request {
+            .send(Message::Request(Request {
                 command,
                 reply: Some(sender),
-            })
+            }))
             .map_err(|_| "The playback thread stopped.".to_owned())?;
         Ok(receiver)
     }
@@ -354,15 +356,16 @@ impl Transport {
 
 impl Drop for Transport {
     fn drop(&mut self) {
-        let _ = self.requests.send(Request {
+        let _ = self.requests.send(Message::Request(Request {
             command: Command::Shutdown,
             reply: None,
-        });
+        }));
     }
 }
 
 struct Playback {
     player: Option<Player>,
+    source_finished: SourceFinished,
     queue: Option<PlayingPlaylist>,
     finished_timeline: Option<Timeline>,
     release_audio_at: Option<Instant>,
@@ -410,8 +413,11 @@ impl Playback {
         if let Some(player) = &mut self.player {
             player.play(entry, options).map_err(play_error)?;
         } else {
-            let mut player = Player::new_with_device(self.output_device.as_deref())
-                .map_err(|error| error.to_string())?;
+            let mut player = Player::new_with_device(
+                self.output_device.as_deref(),
+                Arc::clone(&self.source_finished),
+            )
+            .map_err(|error| error.to_string())?;
             player.set_volume(f32::from(self.volume) / 100.0);
             player.play(entry, options).map_err(play_error)?;
             self.player = Some(player);
@@ -453,16 +459,16 @@ impl Playback {
         last_error.map_or(Ok(false), Err)
     }
 
-    fn advance_if_finished(&mut self) -> bool {
-        if self.queue.as_ref().is_none_or(|queue| queue.finished) || self.active() {
+    fn advance_if_finished(&mut self, position: &Arc<AtomicU64>) -> bool {
+        let timeline = self.player.as_ref().and_then(Player::timeline);
+        if self.queue.as_ref().is_none_or(|queue| queue.finished)
+            || self.active()
+            || self.paused()
+            || timeline.is_none_or(|timeline| !timeline.has_position(position))
+        {
             return false;
         }
-        if let Some(error) = self
-            .player
-            .as_ref()
-            .and_then(Player::timeline)
-            .and_then(Timeline::render_error)
-        {
+        if let Some(error) = timeline.and_then(Timeline::render_error) {
             self.notice = Some(format!("Could not finish PC-98 playback: {error}"));
         }
         if self.mode.advances() {
