@@ -1,7 +1,7 @@
 //! Track indexing and audio streaming for Touhou archives.
 
 use crate::game_data::GameData;
-use crate::{archive_vorbis, new_classic, tasofro};
+use crate::{archive_vorbis, new_classic, seihou, tasofro};
 use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
 use encoding_rs::SHIFT_JIS;
 use rodio::Source;
@@ -25,6 +25,9 @@ enum Storage {
     Wave,
     Vorbis(tasofro::Member, Option<&'static str>),
     NewClassic(new_classic::OpusInfo),
+    SeihouWave,
+    SeihouVorbis(Option<seihou::pbg6::Member>),
+    SeihouMidi(seihou::midi::Member),
 }
 
 #[derive(Clone, Debug)]
@@ -98,6 +101,51 @@ impl Track {
         )
     }
 
+    pub(crate) fn loose_wave(
+        name: String,
+        offset: u64,
+        bytes: u64,
+        channels: u16,
+        rate: u32,
+        points: Option<(u64, u64)>,
+    ) -> io::Result<Self> {
+        let mut track = Self::wave(name, offset, bytes, channels, rate, points)?;
+        track.storage = Storage::SeihouWave;
+        Ok(track)
+    }
+
+    pub(crate) fn seihou_vorbis(
+        name: String,
+        member: Option<seihou::pbg6::Member>,
+        info: archive_vorbis::Info,
+        points: Option<(u64, u64)>,
+    ) -> io::Result<Self> {
+        Self::member(
+            name,
+            info.channels,
+            info.rate,
+            info.frames,
+            points,
+            Storage::SeihouVorbis(member),
+        )
+    }
+
+    pub(crate) fn seihou_midi(
+        name: String,
+        member: seihou::midi::Member,
+        frames: u64,
+        points: Option<(u64, u64)>,
+    ) -> io::Result<Self> {
+        Self::member(
+            name,
+            2,
+            seihou::midi::RATE,
+            frames,
+            points,
+            Storage::SeihouMidi(member),
+        )
+    }
+
     fn member(
         name: String,
         channels: u16,
@@ -143,6 +191,19 @@ impl Track {
         (self.intro_bytes < self.total_bytes).then(|| self.intro_bytes / self.frame_bytes())
     }
 
+    pub(crate) fn is_midi(&self) -> bool {
+        matches!(self.storage, Storage::SeihouMidi(_))
+    }
+
+    pub(crate) fn loose_audio_path(&self, source: &Path) -> Option<PathBuf> {
+        let directory = match self.storage {
+            Storage::SeihouWave => "WAVE",
+            Storage::SeihouVorbis(None) => "music",
+            _ => return None,
+        };
+        Some(seihou::loose_track(source, directory, &self.name))
+    }
+
     fn frame_bytes(&self) -> u64 {
         u64::from(self.channels) * 2
     }
@@ -153,6 +214,12 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 pub fn load_tracks(archive: &Path, index: Option<&Path>) -> io::Result<Vec<Track>> {
+    if let Some(game) = seihou::Game::from_source(archive) {
+        if index.is_some() {
+            return Err(invalid("Seihou soundtracks use their own track index"));
+        }
+        return seihou::load_tracks(archive, game);
+    }
     if new_classic::is_index(archive) {
         if index.is_some() {
             return Err(invalid("Track index overrides apply to ZWAV archives"));
@@ -289,6 +356,9 @@ pub fn find_bgm_archive(path: &Path) -> io::Result<Option<PathBuf>> {
     {
         return crate::pc98::japanese_source(path).map(Some);
     }
+    if seihou::Game::from_source(path).is_some() {
+        return Ok(Some(path.to_owned()));
+    }
     if is_archive_path(path) {
         if let Some(game) = tasofro::Game::from_archive(path) {
             let folder = path.parent().unwrap_or(Path::new("."));
@@ -345,6 +415,13 @@ pub fn find_bgm_archive(path: &Path) -> io::Result<Option<PathBuf>> {
                 .cloned()
         })
         .or_else(|| tasofro::find_archive(&files, path))
+        .or_else(|| {
+            files
+                .iter()
+                .filter_map(|file| Some((seihou::Game::from_source(file)?.number(), file)))
+                .max_by_key(|(number, _)| *number)
+                .map(|(_, file)| file.clone())
+        })
         .or_else(|| is_archive_path(path).then(|| path.to_owned())))
 }
 
@@ -387,6 +464,12 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
         let directory = entry.path();
         let classic = directory.join("bgm").join("th06_01.wav").is_file();
         let archive = find_bgm_archive(directory).ok().flatten();
+        if let Some(game) = archive.as_deref().and_then(seihou::Game::from_source) {
+            games.push((game.number(), directory.to_owned()));
+            spinoffs.insert(directory.to_owned());
+            directories.skip_current_dir();
+            continue;
+        }
         if let Some(folder) = archive.as_deref().and_then(new_classic::game_folder) {
             games.push(([6, 1], folder.to_owned()));
             directories.skip_current_dir();
@@ -733,6 +816,7 @@ pub fn is_archive_path(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("dat"))
         || tasofro::Game::from_archive(path).is_some()
+        || seihou::is_source_name(path)
 }
 
 // Playback creates a source per stream. Keeping PCM inline avoids a heap
@@ -742,16 +826,40 @@ pub enum TrackSource {
     Pcm(ArchiveSource),
     Vorbis(Box<archive_vorbis::VorbisSource>),
     NewClassic(Box<new_classic::OpusSource>),
+    Midi(Box<seihou::midi::MidiSource>),
 }
 
 impl TrackSource {
     pub fn open_at(path: &Path, track: &Track, looping: bool, frame: u64) -> io::Result<Self> {
+        let repeat = looping.then(|| track.loop_frame().unwrap_or(0));
+        if let Some(loose) = track.loose_audio_path(path) {
+            if matches!(track.storage, Storage::SeihouWave) {
+                return ArchiveSource::open_at(&loose, track, looping, frame).map(Self::Pcm);
+            }
+            let reader = BufReader::new(File::open(loose)?);
+            let source =
+                archive_vorbis::VorbisSource::from_reader(reader, track.frames(), repeat, frame)?;
+            return Ok(Self::Vorbis(Box::new(source)));
+        }
+        if let Storage::SeihouVorbis(Some(member)) = track.storage {
+            let data = member.read(&mut File::open(path)?)?;
+            let source = archive_vorbis::VorbisSource::from_reader(
+                std::io::Cursor::new(data),
+                track.frames(),
+                repeat,
+                frame,
+            )?;
+            return Ok(Self::Vorbis(Box::new(source)));
+        }
+        if let Storage::SeihouMidi(member) = track.storage {
+            return seihou::midi::MidiSource::open(path, member, track.frames(), repeat, frame)
+                .map(|source| Self::Midi(Box::new(source)));
+        }
         if let Storage::NewClassic(info) = track.storage {
             return new_classic::OpusSource::open(path, track, info, looping, frame)
                 .map(|source| Self::NewClassic(Box::new(source)));
         }
         if let Storage::Vorbis(member, secondary) = track.storage {
-            let repeat = looping.then(|| track.loop_frame().unwrap_or(0));
             Ok(Self::Vorbis(Box::new(archive_vorbis::VorbisSource::open(
                 path,
                 member,
@@ -774,6 +882,7 @@ impl Iterator for TrackSource {
             Self::Pcm(source) => source.next(),
             Self::Vorbis(source) => source.next(),
             Self::NewClassic(source) => source.next(),
+            Self::Midi(source) => source.next(),
         }
     }
 }
@@ -788,6 +897,7 @@ impl Source for TrackSource {
             Self::Pcm(source) => source.channels(),
             Self::Vorbis(source) => source.channels(),
             Self::NewClassic(source) => source.channels(),
+            Self::Midi(source) => source.channels(),
         }
     }
 
@@ -796,6 +906,7 @@ impl Source for TrackSource {
             Self::Pcm(source) => source.sample_rate(),
             Self::Vorbis(source) => source.sample_rate(),
             Self::NewClassic(source) => source.sample_rate(),
+            Self::Midi(source) => source.sample_rate(),
         }
     }
 
@@ -804,6 +915,7 @@ impl Source for TrackSource {
             Self::Pcm(source) => source.total_duration(),
             Self::Vorbis(source) => source.total_duration(),
             Self::NewClassic(source) => source.total_duration(),
+            Self::Midi(source) => source.total_duration(),
         }
     }
 }

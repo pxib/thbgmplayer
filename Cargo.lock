@@ -1317,6 +1317,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fluidsynth-rs"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b35b797dc05ca2bb6ce93e71885aedf97a5ae31879738e1c8b2bd8254abe80a7"
+dependencies = [
+ "lewton",
+]
+
+[[package]]
 name = "foreign-types"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2112,6 +2121,12 @@ dependencies = [
  "objc",
  "paste",
 ]
+
+[[package]]
+name = "midly"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "207d755f4cb882d20c4da58d707ca9130a0c9bc5061f657a4f299b8e36362b7a"
 
 [[package]]
 name = "minimal-lexical"
@@ -3433,10 +3448,12 @@ dependencies = [
  "egui-winit",
  "encoding_rs",
  "flate2",
+ "fluidsynth-rs",
  "hound",
  "image 0.25.10",
  "lewton",
  "memmap2",
+ "midly",
  "ogg",
  "parking_lot",
  "raw-window-handle 0.6.2",

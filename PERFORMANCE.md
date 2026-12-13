@@ -1,6 +1,101 @@
 # CPU and memory audit
 
-## Windows release benchmark
+## December 13, 2026 re-audit
+
+The Windows release built from `cb33322` plus the working-tree Seihou changes is **7,699,456 bytes (7.34 MiB)**. It is 814,080 bytes (11.8%) larger than the 6,885,376-byte executable preserved from the earlier audit. The new executable's SHA-256 is `91f27780da42b98b3c0e128353bc5ff63dc2fecccb540f82f74a06be39c78686`. The comparison spans intervening library, search, and playback changes as well as the Seihou support. The release was built offline with Rust 1.100.1.
+
+### Paired Windows PCM playback
+
+The benchmark ran three pairs of fresh launches on Windows build 26200, reversing the build order in the second pair. Each launch used isolated settings and the same 24-track looped stereo ZWAV fixture at 44.1 kHz. Playback ran at zero volume. The table shows the median of three eight-second samples per build. The script records sampled peaks for private commit and total working set, and an end-of-sample snapshot for private resident memory. Each switching sample completed four UI Automation-verified changes.
+
+| Scenario | CPU-ms/s previous → current | Private commit MiB previous → current | Private resident MiB previous → current | Total working set MiB previous → current |
+| --- | ---: | ---: | ---: | ---: |
+| Idle | 0.00 → 0.00 | 9.89 → 10.35 | 8.27 → 8.73 | 40.65 → 41.89 |
+| Visible playback | 5.70 → 7.60 | 10.80 → 11.15 | 8.91 → 9.36 | 43.28 → 44.45 |
+| Minimized playback | 7.58 → 1.90 | 8.38 → 8.66 | 6.51 → 6.87 | 40.83 → 41.97 |
+| Switching | 9.93 → 16.50 | 11.23 → 11.66 | 9.33 → 9.64 | 43.66 → 44.85 |
+| Stopped | 0.00 → 1.94 | 11.15 → 11.61 | 9.36 → 9.55 | 43.70 → 44.66 |
+
+Switching CPU was higher in all three pairs. The previous executable ranged from 9.86 to 11.54 CPU-ms/s and the current executable ranged from 14.78 to 28.13 CPU-ms/s. The median difference is 0.66 percentage points of one logical core. This workload includes painting, audio, settings writes, and the player's response to UI Automation. Attribution and switch latency require separate measurements. The visible, minimized, and stopped CPU ranges overlap between builds. Median private residency rose by 0.19 to 0.46 MiB across the five states.
+
+Three fresh current-build trials measured time from a posted native click to the first detected PCM frame in WASAPI process loopback. First play had a median of 55.32 ms (46.57–58.00 ms), and resume had a median of 51.14 ms (50.28–57.64 ms). Audio was present at all 205 minimized probes across three seven-second samples. The probes run roughly every 100 ms, so these samples can miss shorter gaps.
+
+On the interactive Explorer desktop, one eight-second tray-hidden run measured 35.01 MiB peak total working set, 6.47 MiB peak private commit, and 4.96 MiB private resident memory at the end of the sample. A separate seven-second run detected audio at all 67 tray-hidden probes. Both runs verified Explorer icon registration and restored the same playing track through the notification icon. These are current-build spot checks.
+
+```powershell
+./tools/benchmark-windows.ps1 -Exe ./target/release/touhou_bgm_player.exe -Seconds 8 -Trials 3 -PrivateWorkingSet
+./tools/benchmark-windows.ps1 -Exe ./target/release/touhou_bgm_player.exe -StartupLatency -Seconds 7 -Trials 3
+```
+
+### Seihou source costs
+
+An optimized probe measured the installed soundtracks with a warm filesystem cache and the default Windows General MIDI bank. Each value is the median of five runs after one warm-up. Playlist loading covers all tracks. The other columns use the first track with repeats enabled and measure the source directly, outside the UI and WASAPI.
+
+| Soundtrack | Tracks | Playlist load | Source open at start | Source open at 30 s | Decode first 10 s after open |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shuusou Gyoku MIDI | 20 | 17.87 ms | 51.30 ms | 297.67 ms | 70.16 ms |
+| Kioh Gyoku WAV | 10 | 0.42 ms | 0.03 ms | 0.07 ms | 5.61 ms |
+| Banshiryuu C67 loose Vorbis | 19 | 1.38 ms | 1.03 ms | 6.88 ms | 25.97 ms |
+| Banshiryuu C74 packed Vorbis | 32 | 1,974.28 ms | 27.45 ms | 31.86 ms | 23.47 ms |
+
+- **Shuusou Gyoku MIDI.** A new source loads the instrument bank and renders from the start of the score to reach a seek target. When repeats are enabled, it retains the loop's stereo PCM as it renders the first pass. The full sample payload ranges from 2.76 to 19.63 MiB across the 20 installed tracks, plus any spare vector capacity and synthesizer memory. Later passes read the cached samples. Preparing a replacement source can overlap the old source's lifetime.
+- **Banshiryuu C74 packed Vorbis.** Opening the playlist range-decodes and verifies 44.9 MiB of Ogg members to read their metadata. The direct Open path does this on the UI thread. The temporary buffers are processed one member at a time. Opening or seeking a track decodes its whole archive member again and keeps the resulting compressed Ogg in memory for the source's lifetime. The largest member in this installation is 3.23 MiB. C67 uses file-backed Vorbis readers.
+- **Existing Vorbis streams.** The shared decoder now boxes its backing reader to support both files and in-memory Ogg members. The source adds one reader allocation and dispatches reads and seeks through that reader. The isolated Vorbis timings further down describe the earlier buffer change.
+- **Library indexing and export.** Search and shuffle both load archive playlists. Their workers check cancellation between games, so an in-progress C74 playlist load can finish after cancellation. Archive export opens a fresh source for each pass. This reloads the MIDI bank and renders up to the loop point for later MIDI passes, or decompresses the full Ogg member for each C74 pass.
+
+### Library indexing and shuffle
+
+The same optimized probe measured current-build queue and index preparation over five warm runs. Library discovery and loading the Music Room catalog were outside the timed section. The query column is the median of the per-run means for two text queries (`reimu` and `imperishable night`) and the Boss themes filter, each performed 100 times per run.
+
+| Library | Folders | Tracks | Shuffle queue preparation | Search index build | Mean query time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Touhou Project | 34 | 896 | 255.47 ms | 257.37 ms | 6.75 µs |
+| Seihou Project | 4 | 81 | 2,009.35 ms | 1,995.81 ms | 0.59 µs |
+
+C74 playlist loading alone takes about as long as the full Seihou queue and index builds. The installed Touhou track count differs from the earlier shuffle workload.
+
+### Re-audit verification
+
+The Windows release built successfully. All 50 standard tests and 12 fixture tests passed, including playback advancement, seek and loop checks, export, and all four Seihou installations. Four PC-98 tests that require the matching PMDWin DLL were skipped.
+
+### Seihou optimization pass
+
+C74 now keeps the last successfully verified playlist in memory and reuses a single decompression buffer when building it. The cache checks the canonical path, file length, modification time, and freshly decoded member index. The first load still verifies every Ogg member. Each playback source also verifies its own member when it opens.
+
+On the installed C74 archive, a repeated load dropped from **1,789.35 ms to 0.31 ms**, using the median of five calls after the first load in each process. The first calls took 1,775.17 ms and 1,972.37 ms, respectively. The repeated-load speedup comes from skipping the Ogg member scan on a cache hit.
+
+MIDI loop playback now uses the same spill cache as PC-98. The longest installed loop kept **64 KiB** of its **19.63 MiB** PCM payload in memory and spilled 19.56 MiB to a temporary file. The synthesizer is released after the first pass finishes. If the spill file cannot be opened, the source falls back to storing the loop in memory.
+
+The longest MIDI loop produced identical PCM hashes on the first pass, the following full loop, and a sample window after a 30-second seek. These source-level timings are the median of three warm runs and include hashing for the full passes.
+
+| MIDI workload | Before | After |
+| --- | ---: | ---: |
+| Render first 122.5 seconds | 2,937.52 ms | 3,280.29 ms |
+| Replay 116.7 seconds from the loop cache | 32.14 ms | 48.01 ms |
+| Open source at 30 seconds | 1,215.87 ms | 1,358.83 ms |
+
+The MIDI change trades memory for temporary-file I/O. Rendering and playback measurements here were taken outside WASAPI. The paired PCM switching result above spans earlier revisions and still needs attribution.
+
+The optimized Windows release is 7,763,968 bytes (7.40 MiB) with SHA-256 `d5d235f2f8e2677817df9e9c4f226610e190e3741c7b6d3d7649dc025f51075c`. The release build, all 50 standard tests, and the installed Seihou fixture passed. The fixture checks that MIDI loop playback matches linear decoding beyond the spill boundary.
+
+### MIDI instrument-bank residency
+
+Interactive MIDI playback now renders ahead into the bounded PCM cache and releases the synthesizer and its instrument bank as soon as the render finishes. Seeks, loop-count changes, and output-device changes reuse that render while the track is active. Playback can begin from the first buffered frames. An early seek beyond the rendered audio waits at the requested position until those samples are ready. The cache stores the whole rendered track on disk, including the intro. If the spill file is unavailable, playback uses the direct synthesizer.
+
+A separate Windows process probe measured the instrument-bank load before rendering any MIDI. Loading the default Windows General MIDI DLS bank added 5.75 MiB of private commit on top of the synthesizer. Loading the tested GeneralUser GS SoundFont added 32.31 MiB. This accounts for the sustained memory difference even when the loop PCM is already on disk. The full bank is still needed temporarily while the score renders.
+
+The Windows player ran the first installed Shuusou Gyoku track at zero volume, with fresh launches of the previous and updated releases for each bank. The steady playback figures are the mean of the last four samples in one eight-second run per release and bank. Peak private commit is the highest sampled value during the run.
+
+| Instrument bank | Steady private commit before → after | Steady working set before → after | Peak private commit before → after |
+| --- | ---: | ---: | ---: |
+| Windows General MIDI DLS | 18.22 → 12.66 MiB | 49.83 → 45.68 MiB | 18.22 → 18.49 MiB |
+| GeneralUser GS SF2 | 45.78 → 12.44 MiB | 78.72 → 45.75 MiB | 45.78 → 45.97 MiB |
+
+The release build and all 50 standard tests passed. The installed Seihou fixture verified the new buffered playback path against linear MIDI decoding across the loop boundary and into the disk-backed portion of the cache.
+
+## Earlier audits
+
+### Windows release benchmark
 
 The baseline was built from the existing working tree, including the New Classic changes already present. The test used a 24-track synthetic stereo ZWAV archive at 44.1 kHz, with a one-second intro and a nonzero native loop point. Windows UI Automation drove the app at zero volume and confirmed playback, successive track changes, and stop. Each row is the median of three 12-second samples. CPU time is per second of elapsed time, so 10 CPU-ms/s is 1% of one logical core. The memory columns show the median of the peak sampled value in each run.
 
@@ -24,7 +119,7 @@ cargo build --release --offline
     Export-Csv -NoTypeInformation ./target/performance.csv
 ```
 
-## Shuffle library
+### Shuffle library
 
 The shuffle worker now loads playable entries directly into its queue. It previously built the search index, allocated normalized search keys for every track, and cloned the entries into a temporary list per game before discarding that index.
 
@@ -41,7 +136,7 @@ The approximately 3 KiB increase at return was measured before the worker's vect
 
 The final Windows executable started Shuffle library from the installed collection and returned to the starting track after Next followed by Previous.
 
-## Remaining costs
+### Remaining costs
 
 | Area | Finding and disposition |
 | --- | --- |
@@ -57,13 +152,13 @@ The final Windows executable started Shuffle library from the installed collecti
 
 The benchmark covers the Windows software renderer and PCM playback on one host. Standard minimize was verified. The baseline window stayed visible to Windows when the tray option was exercised in this desktop session, so a tray-specific sample could not be collected. The non-Windows renderer, paused-output overhead, active Discord IPC, PMDWin rendering, and export throughput need separate quantitative coverage.
 
-## Verification
+### Verification
 
 The Windows release build succeeded. The 41 standard tests and 11 additional fixture tests passed. The fixture tests covered track advancement without GUI frames, Spirit World switching, the installed Opus and Vorbis soundtracks, Touhou 6 loop points, Uwabami Breakers, FLAC PCM round-tripping, Touhou 1 looped export, and library navigation during playback.
 
-## Follow-up audit
+### Follow-up audit
 
-### Packet allocation and buffer lifetime
+#### Packet allocation and buffer lifetime
 
 Vorbis now converts only the frames playback will consume and reuses one interleaved PCM buffer. Seek and loop preroll still decode all required packets to preserve the overlap state. The release comparison alternated the two implementations in one executable and hashed every emitted sample from four installed Touhou 15.5 tracks. Allocation counts include decode scratch, compressed packets, and output buffers. Timing is the median of eight runs per implementation.
 
@@ -78,11 +173,11 @@ New Classic now initializes its Opus decoder once on open. On 120 opens across f
 
 Finished export reports now release the export dialog's playlist reference as soon as the report arrives. The regression test found one owner retaining 2,048 entries before the fix and zero afterward, releasing 245,760 bytes of entry storage when the report is the last owner, plus the track data those entries own.
 
-### Playback completion notifications
+#### Playback completion notifications
 
 Rodio's source teardown wakes the transport after the sink has accounted for completion. A position identity associates each message with its current track, seek, or output-device instance. The transport retains the single output drain deadline so submitted audio can finish playing. In 20 end-seek trials on WASAPI, median time to an inactive playback snapshot fell from 62.82 to 9.58 ms, including the seek and audio callback. The running transport has no periodic completion timer.
 
-### Renderer residency and tray measurement
+#### Renderer residency and tray measurement
 
 Page-level snapshots of the pre-renderer and current-baseline executables reproduced a 2.42 MiB idle working-set increase. The mapped executable image accounted for 2.34 MiB of it and private pages accounted for 0.08 MiB. These snapshots attribute the reproduced difference to residency in the executable image. The larger difference in the earlier playback samples remains specific to those samples. [Windows working-set snapshots](https://learn.microsoft.com/en-us/windows/win32/psapi/working-set-information)
 
@@ -90,7 +185,7 @@ In repeat launches with isolated settings, executable residency varied even with
 
 The benchmark now finds the player by process ID and window title, avoiding untitled Windows input windows. The `-Tray` run requires an Explorer taskbar, waits for the player to hide, checks that it stays hidden through the sample, restores it through the tray callback, and verifies the same track is still playing. This bench session exposes no Explorer taskbar, so there are no tray-specific numbers. The `-Archive`, `-TrackIndex`, `-FirstTrack`, and `-SecondTrack` options allow attribution runs with installed audio.
 
-### Follow-up Windows playback sample
+#### Follow-up Windows playback sample
 
 The same benchmark script ran against the preserved baseline and the final executable, using the synthetic looped ZWAV archive. Each build ran one eight-second sample per state and completed four verified switches. Private and total working-set figures are sampled peaks.
 
@@ -106,7 +201,7 @@ These short process-level samples include the mixer, UI rendering, and Windows U
 
 The release build, 42 standard tests, and four installed-fixture tests passed. The fixture checks covered auto-advance without GUI frames, the Spirit World timeline, New Classic seek and loop samples, and the installed Twilight Frontier streams. The benchmark also ran successfully with an explicit archive and track index.
 
-## Hidden playback and startup latency
+### Hidden playback and startup latency
 
 The startup probe plays a quiet synthetic 1 kHz ZWAV tone with a phase-aligned native loop. It prepares process-filtered WASAPI capture before issuing Play, verifies silence before each command, and measures from posting the click to the first timestamped PCM frame above the signal threshold. The probe reads audio from the benchmark player process and saves timing data only. First-play trials each use a fresh player process. Resume trials pause and resume within that process. [Process loopback API](https://learn.microsoft.com/en-us/windows/win32/api/mmdeviceapi/nf-mmdeviceapi-activateaudiointerfaceasync) · [WASAPI packet timestamps](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer)
 
@@ -132,7 +227,7 @@ The sandbox desktop has no Explorer taskbar. The Win32-hidden run tests playback
 ./tools/benchmark-windows.ps1 -Exe ./target/release/touhou_bgm_player.exe -StartupLatency -HiddenWindow -Seconds 7
 ```
 
-## Final release size and Explorer tray verification
+### Release size and Explorer tray verification
 
 The Windows release executable is **6,885,376 bytes (6.57 MiB)**. Its SHA-256 is `60ff41edd1ff0457bd2dcd2071751f2eeda867389d6f6b7d70ecb404af36934e`.
 

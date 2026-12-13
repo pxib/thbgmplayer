@@ -316,7 +316,7 @@ impl<'a> BitReader<'a> {
     }
 }
 
-fn decompress(data: &[u8], size: usize) -> io::Result<Vec<u8>> {
+pub(crate) fn decompress(data: &[u8], size: usize) -> io::Result<Vec<u8>> {
     const WINDOW: usize = 8192;
     let mut output = Vec::new();
     let mut window = [0; WINDOW];

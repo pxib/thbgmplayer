@@ -18,10 +18,12 @@ mod music_context;
 mod music_room;
 mod new_classic;
 mod pc98;
+mod pcm_cache;
 mod playback;
 mod player;
 mod pmd;
 mod search;
+mod seihou;
 mod tasofro;
 mod themes;
 

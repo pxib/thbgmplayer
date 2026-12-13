@@ -496,7 +496,7 @@ impl Playback {
             return false;
         }
         if let Some(error) = timeline.and_then(Timeline::render_error) {
-            self.notice = Some(format!("Could not finish PC-98 playback: {error}"));
+            self.notice = Some(format!("Could not finish rendering audio: {error}"));
         }
         if self.current_mode().advances() {
             match self.step(true) {

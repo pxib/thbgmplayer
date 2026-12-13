@@ -84,6 +84,19 @@ Hisoutensoku lists the tracks shipped in its own archive. Open Scarlet Weather R
 
 Track lists show the Japanese Music Room titles. Titles and commentary from the game catalogs take precedence over the bundled title mappings.
 
+## Seihou Project
+
+Choose the **Seihou Project** folder under **Settings → Library** to discover all four installations, including Banshiryuu C67 and C74 in nested folders. You can also open an individual game folder or executable.
+
+| Game | Soundtrack source |
+| --- | --- |
+| Shuusou Gyoku | Original MIDI in `MUSIC.DAT` |
+| Kioh Gyoku | `WAVE/kog_*.wav` with loop points from `MUSIC.DAT` |
+| Banshiryuu C67 | `music/bsr_*.ogg` beside `bgdat.ac5` |
+| Banshiryuu C74 | Vorbis tracks in `music.ac6` |
+
+Shuusou Gyoku uses the Windows General MIDI bank by default. To choose a different instrument bank or play on another platform, place a General MIDI SoundFont named `gm.sf2` beside `MUSIC.DAT` or set `THBGM_MIDI_BANK` to the path of an SF2 or DLS file. The instrument bank determines how the MIDI sounds.
+
 ## PC-98 music
 
 THBGM reads the FM tracks directly from Touhou 1–5 `.hdi` images. The library lists the original Japanese editions from collections with separate English and Japanese images. Opening an English image from such a collection opens the matching Japanese image in the same folder. The track list shows Music Room titles and labels alternate FM versions. Hover over a title to see the score filename.

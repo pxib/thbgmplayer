@@ -123,7 +123,15 @@ fn run(
     };
     let inputs: HashSet<_> = entries
         .iter()
-        .filter_map(|entry| entry.path().canonicalize().ok())
+        .flat_map(|entry| {
+            let loose = match entry {
+                PlaylistEntry::Archive { path, track, .. } => track.loose_audio_path(path),
+                _ => None,
+            };
+            std::iter::once(entry.path().canonicalize())
+                .chain(loose.map(|path| path.canonicalize()))
+        })
+        .filter_map(Result::ok)
         .map(|path| path_key(&path))
         .collect();
     let mut used = HashSet::new();

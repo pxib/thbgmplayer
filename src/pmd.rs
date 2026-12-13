@@ -1,8 +1,7 @@
 use crate::pc98::Score;
+use crate::pcm_cache::{PcmCache, MEMORY_BYTES};
 use byteorder::{ByteOrder, LittleEndian};
 use rodio::Source;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
@@ -14,8 +13,6 @@ pub const RATE: u32 = 44_100;
 const CHUNK_FRAMES: usize = 2048;
 const CHUNK_SAMPLES: usize = CHUNK_FRAMES * 2;
 const CHUNK_BYTES: usize = CHUNK_SAMPLES * 2;
-// Keep eight render chunks (about 370 ms) in RAM for immediate playback.
-const MEMORY_BYTES: usize = 8 * CHUNK_BYTES;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
@@ -83,65 +80,61 @@ impl Rendered {
     }
 }
 
-#[derive(Default)]
-struct PcmCache {
-    // Keep startup audio in memory and spill the rest to retain random access.
-    head: Vec<u8>,
-    tail: Option<File>,
-}
-
-impl PcmCache {
-    fn write(&mut self, offset: usize, bytes: &[u8]) -> io::Result<()> {
-        let head = MEMORY_BYTES.saturating_sub(offset).min(bytes.len());
-        self.head.extend_from_slice(&bytes[..head]);
-        if head < bytes.len() {
-            if self.tail.is_none() {
-                self.tail = Some(Self::open_tail()?);
+/// Buffer a source with known boundaries so its decoder can be dropped as soon
+/// as it has generated the score. The mixer shares the cache across seeks.
+pub(crate) fn buffer_source<S: Iterator<Item = i16> + Send + 'static>(
+    open: impl FnOnce() -> io::Result<S>,
+    timing: Timing,
+) -> io::Result<Option<Arc<Rendered>>> {
+    let Ok(pcm) = PcmCache::with_spill(timing.frames as usize * 4) else {
+        return Ok(None);
+    };
+    let mut source = open()?;
+    let rendered = Arc::new(Rendered {
+        pcm: Mutex::new(pcm),
+        ..Rendered::default()
+    });
+    let mut samples = Vec::with_capacity(CHUNK_SAMPLES);
+    let read =
+        move |source: &mut S, samples: &mut Vec<i16>, rendered: &Rendered| -> io::Result<bool> {
+            let remaining =
+                timing.frames - rendered.progress.buffered_frames.load(Ordering::Relaxed);
+            let count = ((remaining * 2) as usize).min(CHUNK_SAMPLES);
+            samples.clear();
+            samples.extend(source.take(count));
+            if samples.len() != count {
+                return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            let tail = self.tail.as_mut().unwrap();
-            tail.seek(SeekFrom::Start((offset + head - MEMORY_BYTES) as u64))?;
-            tail.write_all(&bytes[head..])?;
+            rendered.push(samples)?;
+            Ok(count as u64 == remaining * 2)
+        };
+    // Queue half the memory head before playback starts to absorb scheduling
+    // delays without blocking the mixer on synthesis.
+    for _ in 0..MEMORY_BYTES / CHUNK_BYTES / 2 {
+        if read(&mut source, &mut samples, &rendered)? {
+            rendered.finish(Ok(timing));
+            return Ok(Some(rendered));
         }
-        Ok(())
     }
-
-    fn read(&mut self, offset: usize, bytes: &mut [u8]) -> io::Result<()> {
-        let head = MEMORY_BYTES.saturating_sub(offset).min(bytes.len());
-        if head != 0 {
-            bytes[..head].copy_from_slice(&self.head[offset..offset + head]);
-        }
-        if head < bytes.len() {
-            let tail = self.tail.as_mut().ok_or(io::ErrorKind::UnexpectedEof)?;
-            tail.seek(SeekFrom::Start((offset + head - MEMORY_BYTES) as u64))?;
-            tail.read_exact(&mut bytes[head..])?;
-        }
-        Ok(())
-    }
-
-    fn open_tail() -> io::Result<File> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
-            options.custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0);
-        }
-        loop {
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("thbgm-{}-{id}.pcm", std::process::id()));
-            match options.open(&path) {
-                Ok(file) => {
-                    #[cfg(not(windows))]
-                    std::fs::remove_file(path)?;
-                    return Ok(file);
+    let target = Arc::downgrade(&rendered);
+    std::thread::Builder::new()
+        .name("midi-render".into())
+        .spawn(move || {
+            while let Some(rendered) = target.upgrade() {
+                match read(&mut source, &mut samples, &rendered) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        rendered.finish(Ok(timing));
+                        break;
+                    }
+                    Err(error) => {
+                        rendered.finish(Err(error));
+                        break;
+                    }
                 }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
             }
-        }
-    }
+        })?;
+    Ok(Some(rendered))
 }
 
 #[derive(Default)]
@@ -327,8 +320,8 @@ mod tests {
         assert_eq!(audio.progress.seek_limit(), split + 1);
         assert_eq!(live.by_ref().take(4).collect::<Vec<_>>(), [-2, 3, -4, 5]);
         let pcm = audio.pcm.lock().unwrap();
-        assert_eq!(pcm.head.len(), MEMORY_BYTES);
-        assert_eq!(pcm.tail.as_ref().unwrap().metadata().unwrap().len(), 8);
+        assert_eq!(pcm.resident_bytes(), MEMORY_BYTES);
+        assert_eq!(pcm.spilled_bytes(), 8);
         drop(pcm);
         audio.finish(Ok(Timing {
             frames: split + 2,

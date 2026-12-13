@@ -1,4 +1,4 @@
-use crate::tasofro::{Member, MemberReader};
+use crate::tasofro::Member;
 use byteorder::{ByteOrder, LittleEndian as Le};
 use lewton::audio::{read_audio_packet_generic, PreviousWindowRight};
 use lewton::header::{read_header_ident, read_header_setup, IdentHeader, SetupHeader};
@@ -69,7 +69,10 @@ pub(crate) fn inspect(
     })
 }
 
-type Packets = PacketReader<MemberReader<BufReader<File>>>;
+trait AudioReader: Read + Seek + Send {}
+impl<T: Read + Seek + Send> AudioReader for T {}
+
+type Packets = PacketReader<Box<dyn AudioReader>>;
 
 struct DecodedPacket(Vec<Vec<f32>>);
 
@@ -128,6 +131,16 @@ impl VorbisSource {
             ));
         }
         let reader = member.open(BufReader::new(file))?;
+        Self::from_reader(reader, frames, repeat, frame)
+    }
+
+    pub(crate) fn from_reader(
+        reader: impl Read + Seek + Send + 'static,
+        frames: u64,
+        repeat: Option<u64>,
+        frame: u64,
+    ) -> io::Result<Self> {
+        let reader: Box<dyn AudioReader> = Box::new(reader);
         let mut packets = PacketReader::new(reader);
         let identification = packets.read_packet_expected().map_err(decode_error)?;
         let ident = read_header_ident(&identification.data).map_err(decode_error)?;

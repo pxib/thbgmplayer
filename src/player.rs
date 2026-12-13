@@ -106,6 +106,9 @@ impl PlaylistEntry {
             return Some((format!("th{:02}", pc98::game_number(path)?), stem));
         }
         if let Self::Archive { path, .. } = self {
+            if let Some(game) = crate::seihou::track_game(path, &stem) {
+                return Some((game.to_owned(), stem));
+            }
             if crate::new_classic::is_index(path) {
                 // New Classic inserts a track before the two ending themes.
                 match stem.as_str() {
@@ -267,11 +270,19 @@ struct Segment {
 
 pub(crate) type SourceFinished = Arc<dyn Fn(&Arc<AtomicU64>) + Send + Sync>;
 
+#[derive(Clone)]
+struct RenderedMidi {
+    path: Arc<Path>,
+    track: Arc<Track>,
+    audio: Arc<pmd::Rendered>,
+}
+
 pub struct Player {
     sink: Option<Sink>,
     playback: Option<Playback>,
     volume: f32,
     rendered_pmd: Option<(Arc<[u8]>, Arc<pmd::Rendered>)>,
+    rendered_midi: Option<RenderedMidi>,
     source_finished: SourceFinished,
     stream_handle: OutputStreamHandle,
     _stream: OutputStream,
@@ -296,6 +307,7 @@ impl Player {
             playback: None,
             volume: 1.0,
             rendered_pmd: None,
+            rendered_midi: None,
             source_finished,
             stream_handle,
             _stream: stream,
@@ -325,6 +337,7 @@ impl Player {
             Self::new_with_device(device_name, Arc::clone(&self.source_finished))?;
         replacement.volume = self.volume;
         replacement.rendered_pmd = self.rendered_pmd.clone();
+        replacement.rendered_midi = self.rendered_midi.clone();
         let paused = self.is_paused();
         let (frame, pass) = playback.timeline.cursor();
         replacement.start(
@@ -365,6 +378,7 @@ impl Player {
         sink.set_volume(self.volume);
         sink.pause();
         let mut rendered_pmd = None;
+        let mut rendered_midi = None;
         let mut arrangement = None;
         let looping = segment.options.repeats();
         let source_finished = Some(&self.source_finished);
@@ -394,6 +408,20 @@ impl Player {
                     )?;
                     arrangement = Some(selected);
                     Timeline::append(&sink, source, frame, bounds, segment, source_finished)
+                } else if let Some((audio, timing)) = self.buffered_midi(path, track)? {
+                    rendered_midi = Some(RenderedMidi {
+                        path: path.clone(),
+                        track: Arc::clone(track),
+                        audio: Arc::clone(&audio),
+                    });
+                    Timeline::append_rendered(
+                        &sink,
+                        audio,
+                        frame,
+                        Some(timing),
+                        segment,
+                        source_finished,
+                    )
                 } else {
                     let source = bgm::TrackSource::open_at(path, track, looping, frame)?;
                     Timeline::append(&sink, source, frame, bounds, segment, source_finished)
@@ -410,12 +438,13 @@ impl Player {
                 };
                 let frame = frame_at(seconds, pmd::RATE).min(audio.progress.seek_limit());
                 rendered_pmd = Some((Arc::clone(&score.data), Arc::clone(&audio)));
-                Timeline::append_pmd(&sink, audio, frame, segment, source_finished)
+                Timeline::append_rendered(&sink, audio, frame, None, segment, source_finished)
             }
         };
         self.stream_handle.play_raw(output)?;
         self.stop();
         self.rendered_pmd = rendered_pmd;
+        self.rendered_midi = rendered_midi;
         if !paused {
             sink.play();
         }
@@ -427,6 +456,31 @@ impl Player {
             _queued_source: queued_source,
         });
         Ok(())
+    }
+
+    fn buffered_midi(
+        &self,
+        path: &Arc<Path>,
+        track: &Arc<Track>,
+    ) -> std::io::Result<Option<(Arc<pmd::Rendered>, pmd::Timing)>> {
+        if !track.is_midi() {
+            return Ok(None);
+        }
+        let timing = pmd::Timing {
+            frames: track.frames(),
+            loop_frame: Some(track.loop_frame().unwrap_or(0)),
+        };
+        if let Some(rendered) = &self.rendered_midi {
+            if rendered.path == *path
+                && Arc::ptr_eq(&rendered.track, track)
+                && rendered.audio.progress.error().is_none()
+            {
+                return Ok(Some((Arc::clone(&rendered.audio), timing)));
+            }
+        }
+        let audio =
+            pmd::buffer_source(|| bgm::TrackSource::open_at(path, track, false, 0), timing)?;
+        Ok(audio.map(|audio| (audio, timing)))
     }
 
     pub fn timeline(&self) -> Option<&Timeline> {
@@ -521,6 +575,7 @@ impl Player {
         }
         self.playback = None;
         self.rendered_pmd = None;
+        self.rendered_midi = None;
     }
 }
 
@@ -544,7 +599,7 @@ pub struct Timeline {
     start_frame: u64,
     total_frames: Option<u64>,
     loop_frame: Option<u64>,
-    pmd: Option<Arc<pmd::Progress>>,
+    buffered: Option<Arc<pmd::Progress>>,
     segment: Segment,
 }
 
@@ -573,16 +628,17 @@ impl Timeline {
             start_frame,
             total_frames: bounds.0,
             loop_frame: bounds.1,
-            pmd: None,
+            buffered: None,
             segment,
         };
         timeline.attach(sink, source, source_finished)
     }
 
-    fn append_pmd(
+    fn append_rendered(
         sink: &Sink,
         audio: Arc<pmd::Rendered>,
         frame: u64,
+        timing: Option<pmd::Timing>,
         segment: Segment,
         source_finished: Option<&SourceFinished>,
     ) -> PreparedTrack {
@@ -591,12 +647,12 @@ impl Timeline {
             channels: 2,
             sample_rate: pmd::RATE,
             start_frame: frame,
-            total_frames: None,
-            loop_frame: None,
-            pmd: Some(Arc::clone(&audio.progress)),
+            total_frames: timing.map(|timing| timing.frames),
+            loop_frame: timing.and_then(|timing| timing.loop_frame),
+            buffered: Some(Arc::clone(&audio.progress)),
             segment,
         };
-        let lookahead = if segment.options.passes.is_some() {
+        let lookahead = if timing.is_none() && segment.options.passes.is_some() {
             frame_at(segment.options.fade_seconds, pmd::RATE)
         } else {
             0
@@ -638,7 +694,10 @@ impl Timeline {
     }
 
     fn boundaries(&self) -> (Option<u64>, Option<u64>) {
-        if let Some(audio) = &self.pmd {
+        if self.total_frames.is_some() {
+            return (self.total_frames, self.loop_frame);
+        }
+        if let Some(audio) = &self.buffered {
             let Some(timing) = audio.timing() else {
                 return (None, None);
             };
@@ -689,7 +748,12 @@ impl Timeline {
         self.boundaries()
             .0
             .map(|frame| self.seconds(frame))
-            .or_else(|| self.pmd.as_ref()?.preview().map(|timing| timing.seconds()))
+            .or_else(|| {
+                self.buffered
+                    .as_ref()?
+                    .preview()
+                    .map(|timing| timing.seconds())
+            })
     }
 
     /// Elapsed and total playback time for finite playback, including repeated passes.
@@ -704,7 +768,10 @@ impl Timeline {
         if !self.segment.options.repeats() {
             return None;
         }
-        if let Some(audio) = &self.pmd {
+        if self.total_frames.is_some() {
+            return self.loop_frame.map(|frame| self.seconds(frame));
+        }
+        if let Some(audio) = &self.buffered {
             return audio
                 .timing()
                 .or_else(|| audio.preview())?
@@ -715,20 +782,25 @@ impl Timeline {
     }
 
     pub fn seek_limit(&self) -> Option<f64> {
-        match &self.pmd {
+        if self.total_frames.is_some() {
+            return self.duration();
+        }
+        match &self.buffered {
             Some(audio) => Some(self.seconds(audio.seek_limit())),
             None => self.duration(),
         }
     }
 
     pub fn is_measuring(&self) -> bool {
-        self.pmd
-            .as_ref()
-            .is_some_and(|audio| audio.timing().is_none())
+        self.total_frames.is_none()
+            && self
+                .buffered
+                .as_ref()
+                .is_some_and(|audio| audio.timing().is_none())
     }
 
     pub fn render_error(&self) -> Option<&std::io::Error> {
-        self.pmd.as_ref()?.error()
+        self.buffered.as_ref()?.error()
     }
 
     fn seconds(&self, frame: u64) -> f64 {
@@ -766,7 +838,7 @@ impl<S: Iterator<Item = i16>> Iterator for TrackSource<S> {
     fn next(&mut self) -> Option<i16> {
         let mut fade = None;
         if self.schedule.is_none()
-            && self.timeline.pmd.is_some()
+            && self.timeline.buffered.is_some()
             && self.timeline.segment.options.passes.is_some()
         {
             self.schedule = self.timeline.schedule();
@@ -780,8 +852,8 @@ impl<S: Iterator<Item = i16>> Iterator for TrackSource<S> {
             self.source = queued_source.upgrade()?.lock().take();
         }
         let sample = self.source.as_mut()?.next()?;
-        if self.timeline.pmd.is_some() {
-            // Temporary PMD underruns emit silence without advancing the score.
+        if self.timeline.buffered.is_some() {
+            // Temporary render underruns emit silence without advancing the score.
             self.count = self.timeline.samples_read.load(Ordering::Relaxed);
         } else {
             self.count += 1;

@@ -532,19 +532,19 @@ fn ini_loop(reader: impl Read) -> io::Result<Option<(u64, u64)>> {
 }
 
 #[derive(Default)]
-struct Riff {
-    format: Option<(u16, u32)>,
-    data: Option<(u64, u64)>,
-    loop_points: Option<(u64, u64)>,
+pub(crate) struct Riff {
+    pub format: Option<(u16, u32)>,
+    pub data: Option<(u64, u64)>,
+    pub loop_points: Option<(u64, u64)>,
 }
 
-fn riff(mut reader: impl Read + Seek, kind: &[u8; 4]) -> io::Result<Riff> {
+pub(crate) fn riff(mut reader: impl Read + Seek, kind: &[u8; 4]) -> io::Result<Riff> {
     let size = reader.seek(SeekFrom::End(0))?;
     reader.rewind()?;
     let mut header = [0; 12];
     reader.read_exact(&mut header)?;
     if &header[..4] != b"RIFF" || &header[8..] != kind {
-        return Err(invalid("Invalid Twilight Frontier RIFF member"));
+        return Err(invalid("Invalid RIFF header"));
     }
     let end = (8 + u64::from(Le::read_u32(&header[4..]))).min(size);
     let mut riff = Riff::default();
