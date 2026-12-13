@@ -87,6 +87,7 @@ struct TouhouPlayerApp {
     open_game_dialog: bool,
     input_path: String,
     index_path: String,
+    pending_game: Option<PendingGame>,
     playlist: Arc<[PlaylistEntry]>,
     selected_tracks: HashSet<usize>,
     track_selection_anchor: Option<usize>,
@@ -153,9 +154,42 @@ struct GameSelection {
     track: usize,
 }
 
-impl TouhouPlayerApp {
-    fn load(&mut self) -> Result<(), Box<dyn Error>> {
-        let input = self.input_path.trim();
+struct OpenedGame {
+    selection: GameSelection,
+    folder: Option<PathBuf>,
+    playlist: Arc<[PlaylistEntry]>,
+    durations: Vec<String>,
+}
+
+struct PendingGame {
+    receiver: mpsc::Receiver<Result<OpenedGame, String>>,
+    restore: Option<GameSelection>,
+}
+
+impl OpenedGame {
+    fn new(
+        selection: GameSelection,
+        folder: Option<PathBuf>,
+        playlist: Arc<[PlaylistEntry]>,
+    ) -> Self {
+        let durations = playlist
+            .iter()
+            .map(|entry| {
+                entry
+                    .duration()
+                    .map_or_else(|| "--:--".to_owned(), track_time)
+            })
+            .collect();
+        Self {
+            selection,
+            folder,
+            playlist,
+            durations,
+        }
+    }
+
+    fn open(input: &str, index: &str, track: usize) -> Result<Self, Box<dyn Error>> {
+        let input = input.trim();
         if input.is_empty() {
             return Err(
                 "Choose a game folder, BGM archive, PC-98 disk image, or audio file.".into(),
@@ -168,7 +202,7 @@ impl TouhouPlayerApp {
                 path.display()
             )
         })?;
-        let index = self.index_path.trim();
+        let index = index.trim();
         let index_path = (!index.is_empty())
             .then(|| std::path::absolute(index))
             .transpose()?;
@@ -193,7 +227,7 @@ impl TouhouPlayerApp {
             return Err("The track index contains no playable tracks.".into());
         }
 
-        let loaded_game = archive
+        let folder = archive
             .as_deref()
             .and_then(|path| {
                 if crate::pc98::is_image(path) {
@@ -207,36 +241,32 @@ impl TouhouPlayerApp {
         let selection = GameSelection {
             path,
             index_path,
-            track: 0,
+            track: if track < playlist.len() { track } else { 0 },
         };
-        self.input_path = selection.path.to_string_lossy().into_owned();
-        self.set_playlist(selection, loaded_game, playlist.into());
-        Ok(())
+        Ok(Self::new(selection, folder, playlist.into()))
     }
+}
 
-    fn set_playlist(
-        &mut self,
-        selection: GameSelection,
-        loaded_game: Option<PathBuf>,
-        playlist: Arc<[PlaylistEntry]>,
-    ) {
+impl TouhouPlayerApp {
+    fn set_playlist(&mut self, game: OpenedGame) {
+        let OpenedGame {
+            selection,
+            folder,
+            playlist,
+            durations,
+        } = game;
+        self.pending_game = None;
         self.duration_updates = None;
         self.open_game_search_index = None;
         if self.search_results.this_game_only {
             self.search_results = SearchResults::default();
         }
-        self.loaded_game = loaded_game;
+        self.input_path = selection.path.to_string_lossy().into_owned();
+        self.loaded_game = folder;
         self.current_index = selection.track;
         self.reveal_selection = true;
         self.loaded_input = Some(selection);
-        self.track_durations = playlist
-            .iter()
-            .map(|entry| {
-                entry
-                    .duration()
-                    .map_or_else(|| "--:--".to_owned(), track_time)
-            })
-            .collect();
+        self.track_durations = durations;
         self.playlist = playlist;
         self.status = if self.playlist.is_empty() {
             "No audio files found.".to_owned()
@@ -349,9 +379,58 @@ impl TouhouPlayerApp {
         }
     }
 
-    fn load_input(&mut self) {
-        match self.load() {
-            Ok(()) => {
+    fn load_input(&mut self, restore: Option<GameSelection>) {
+        self.pending_game = None;
+        self.status.clear();
+        let track = restore.as_ref().map_or(0, |selection| selection.track);
+        let input = self.input_path.clone();
+        let index = self.index_path.clone();
+        let ctx = self.ctx.clone();
+        let (sender, receiver) = mpsc::channel();
+        match std::thread::Builder::new()
+            .name("open-game".to_owned())
+            .spawn(move || {
+                let result =
+                    OpenedGame::open(&input, &index, track).map_err(|error| error.to_string());
+                let _ = sender.send(result);
+                ctx.request_repaint();
+            }) {
+            Ok(_) => self.pending_game = Some(PendingGame { receiver, restore }),
+            Err(error) => {
+                self.finish_game_load(
+                    Err(format!("Could not start loading the game: {error}")),
+                    restore,
+                );
+            }
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn update_game_load(&mut self) {
+        let Some(pending) = &self.pending_game else {
+            return;
+        };
+        let result = match pending.receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("The game loader stopped.".to_owned()),
+        };
+        let pending = self.pending_game.take().unwrap();
+        self.finish_game_load(result, pending.restore);
+    }
+
+    fn finish_game_load(
+        &mut self,
+        result: Result<OpenedGame, String>,
+        restore: Option<GameSelection>,
+    ) {
+        if let Some(selection) = restore {
+            self.finish_restore(result, selection);
+            return;
+        }
+        match result {
+            Ok(game) => {
+                self.set_playlist(game);
                 self.open_game_dialog = false;
                 self.close_collection();
                 if !self.searches_open_game() {
@@ -360,7 +439,7 @@ impl TouhouPlayerApp {
                 }
                 self.save_settings();
             }
-            Err(error) => self.status = error.to_string(),
+            Err(error) => self.status = error,
         }
     }
 
@@ -857,6 +936,13 @@ impl TouhouPlayerApp {
     }
 
     fn restore_selection(&mut self, selection: GameSelection) -> bool {
+        self.set_input_selection(&selection);
+        let result = OpenedGame::open(&self.input_path, &self.index_path, selection.track)
+            .map_err(|error| error.to_string());
+        self.finish_restore(result, selection)
+    }
+
+    fn set_input_selection(&mut self, selection: &GameSelection) {
         self.input_path = selection.path.to_string_lossy().into_owned();
         self.index_path = selection
             .index_path
@@ -864,11 +950,16 @@ impl TouhouPlayerApp {
             .map(Path::to_string_lossy)
             .unwrap_or_default()
             .into_owned();
-        match self.load() {
-            Ok(()) => {
-                if selection.track < self.playlist.len() {
-                    self.select_track(selection.track);
-                }
+    }
+
+    fn finish_restore(
+        &mut self,
+        result: Result<OpenedGame, String>,
+        selection: GameSelection,
+    ) -> bool {
+        match result {
+            Ok(game) => {
+                self.set_playlist(game);
                 true
             }
             Err(error) => {
@@ -879,13 +970,14 @@ impl TouhouPlayerApp {
                 self.track_durations.clear();
                 self.duration_updates = None;
                 self.current_index = 0;
-                self.status = error.to_string();
+                self.status = error;
                 false
             }
         }
     }
 
     fn refresh_library(&mut self) {
+        self.pending_game = None;
         self.reload_music_room();
         if !self.library_input.trim().is_empty() {
             self.scan_library(true);
@@ -1424,7 +1516,7 @@ impl TouhouPlayerApp {
                 if let Some(folder) = selected {
                     self.input_path = folder.to_string_lossy().into_owned();
                     self.index_path.clear();
-                    self.load_input();
+                    self.load_input(None);
                 }
                 if let Some(folder) = launch {
                     self.status = match bgm::game_executable(&folder) {
@@ -2526,9 +2618,8 @@ impl TouhouPlayerApp {
 
     fn play_indexed_track(&mut self, folder: PathBuf, entries: Arc<[PlaylistEntry]>, track: usize) {
         self.close_collection();
-        self.input_path = folder.to_string_lossy().into_owned();
         self.index_path.clear();
-        self.set_playlist(
+        self.set_playlist(OpenedGame::new(
             GameSelection {
                 path: folder.clone(),
                 index_path: None,
@@ -2536,7 +2627,7 @@ impl TouhouPlayerApp {
             },
             Some(folder),
             Arc::clone(&entries),
-        );
+        ));
         self.play_track(entries, track);
     }
 
@@ -2769,13 +2860,14 @@ impl TouhouPlayerApp {
             });
         self.open_game_dialog = open;
         if open && load {
-            self.load_input();
+            self.load_input(None);
         }
     }
 }
 
 impl TouhouPlayerApp {
     fn update(&mut self, ctx: &egui::Context) {
+        self.update_game_load();
         self.update_output_devices();
         self.update_library_shuffle();
         self.sync_playback();
@@ -2803,7 +2895,7 @@ impl TouhouPlayerApp {
             }
         }
         if !inputs.is_empty() || (!index_files.is_empty() && !self.input_path.is_empty()) {
-            self.load_input();
+            self.load_input(None);
         }
 
         self.library_panel(ctx);
@@ -2912,6 +3004,9 @@ impl TouhouPlayerApp {
                 }
             });
 
+            if self.pending_game.is_some() {
+                ui.label("Loading game…");
+            }
             if !self.status.is_empty() {
                 ui.label(&self.status);
             }
@@ -3317,7 +3412,9 @@ impl TouhouPlayerApp {
             app.scan_library(false);
         }
         if let Some(selection) = settings.and_then(|settings| settings.selection) {
-            app.restore_selection(selection);
+            app.loaded_input = Some(selection.clone());
+            app.set_input_selection(&selection);
+            app.load_input(Some(selection));
         }
         app
     }
@@ -3370,6 +3467,49 @@ fn add_japanese_font(ctx: &egui::Context) {
 mod tests {
     use super::*;
 
+    fn load(app: &mut TouhouPlayerApp) {
+        app.set_playlist(OpenedGame::open(&app.input_path, &app.index_path, 0).unwrap());
+    }
+
+    #[test]
+    fn pending_game_load_keeps_rendering_and_discards_replaced_results() {
+        let ctx = egui::Context::default();
+        let (old_sender, receiver) = mpsc::channel();
+        let mut app = TouhouPlayerApp {
+            ctx: ctx.clone(),
+            pending_game: Some(PendingGame {
+                receiver,
+                restore: None,
+            }),
+            ..Default::default()
+        };
+        let frame = ctx.run(Default::default(), |ctx| app.update(ctx));
+        assert!(frame.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Loading game…")
+        }));
+
+        let selection = GameSelection {
+            path: PathBuf::from("missing-th06-test-folder"),
+            index_path: None,
+            track: 5,
+        };
+        app.set_input_selection(&selection);
+        app.load_input(Some(selection.clone()));
+        assert!(old_sender.send(Err("Stale result".to_owned())).is_err());
+        let result = app
+            .pending_game
+            .as_ref()
+            .unwrap()
+            .receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(result.is_err());
+        let pending = app.pending_game.take().unwrap();
+        app.finish_game_load(result, pending.restore);
+        assert_eq!(app.loaded_input.as_ref(), Some(&selection));
+        assert!(app.status.contains("Could not open"));
+    }
+
     #[test]
     fn replacing_a_queued_duration_scan_releases_its_playlist() {
         let mut app = TouhouPlayerApp::default();
@@ -3388,7 +3528,7 @@ mod tests {
                     loop_frame: None,
                 })),
             };
-            app.set_playlist(
+            app.set_playlist(OpenedGame::new(
                 GameSelection {
                     path: path.clone(),
                     index_path: None,
@@ -3396,7 +3536,7 @@ mod tests {
                 },
                 Some(path.clone()),
                 Arc::from([PlaylistEntry::Pc98 { path, score }]),
-            );
+            ));
             assert!(previous.is_none_or(|playlist| playlist.upgrade().is_none()));
         }
         drop(scan);
@@ -3427,7 +3567,7 @@ mod tests {
             let start = std::time::Instant::now();
             let english = path.with_file_name(format!("th0{game}e.hdi"));
             app.input_path = english.to_string_lossy().into_owned();
-            app.load().unwrap();
+            load(&mut app);
             assert_eq!(app.loaded_game.as_deref(), Some(path.as_path()));
             let mut old_entry = app.playlist[0].clone();
             if let PlaylistEntry::Pc98 { path, .. } = &mut old_entry {
@@ -3746,7 +3886,7 @@ mod tests {
             library_input: root.to_string_lossy().into_owned(),
             ..TouhouPlayerApp::default()
         };
-        app.load().unwrap();
+        load(&mut app);
         app.collections
             .favourites
             .push(SavedTrack::new(&app.playlist[0], Some(&old), None));
@@ -3900,7 +4040,7 @@ mod tests {
         render(&mut app);
         assert_eq!(app.search_results.rows, [(0, 0)]);
 
-        app.set_playlist(
+        app.set_playlist(OpenedGame::new(
             GameSelection {
                 path: other.clone(),
                 index_path: None,
@@ -3908,7 +4048,7 @@ mod tests {
             },
             Some(other),
             other_entries,
-        );
+        ));
         render(&mut app);
         assert!(app.search_results.rows.is_empty());
         app.games.clear();
@@ -3932,7 +4072,7 @@ mod tests {
             search_query: "th19_90.wav".to_owned(),
             ..TouhouPlayerApp::default()
         };
-        app.load().unwrap();
+        load(&mut app);
         app.send_playback(Command::Start(Arc::clone(&app.playlist), 0))
             .unwrap();
         let ctx = egui::Context::default();
@@ -4021,7 +4161,7 @@ mod tests {
                 .into_owned(),
             ..TouhouPlayerApp::default()
         };
-        app.load().unwrap();
+        load(&mut app);
         let first_playlist = Arc::clone(&app.playlist);
         app.send_playback(Command::Start(Arc::clone(&first_playlist), 1))
             .unwrap();
@@ -4033,7 +4173,7 @@ mod tests {
             .join("Touhou 9 - Phantasmagoria of Flower View")
             .to_string_lossy()
             .into_owned();
-        app.load().unwrap();
+        load(&mut app);
 
         assert!(app.playback.active);
         assert!(app.playback.paused);
@@ -4050,7 +4190,7 @@ mod tests {
             .join("Touhou 8 - Imperishable Night")
             .to_string_lossy()
             .into_owned();
-        app.load().unwrap();
+        load(&mut app);
         assert!(app.playback.active);
         assert!(!app.playback.paused);
         assert!(timeline.shares_position_with(app.playback.timeline.as_ref().unwrap()));
