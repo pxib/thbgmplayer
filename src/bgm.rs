@@ -270,14 +270,11 @@ pub fn load_tracks(archive: &Path, index: Option<&Path>) -> io::Result<Vec<Track
         "albgm" => ("albgm.fmt", "musiccmt.txt"),
         _ => ("thbgm.fmt", "musiccmt.txt"),
     };
-    let mut game_stem = if name == "albgm" {
+    let game_stem = if name == "albgm" {
         "alcostg".to_owned()
     } else {
-        format!("th{:02x}{:02x}", header[9], header[8])
+        zwav_game_stem(&header)
     };
-    while game_stem.len() > 4 && game_stem.ends_with('0') {
-        game_stem.pop();
-    }
     let mut archives = match archive_files(folder) {
         Ok(archives) => archives,
         Err(_) if external_tracks.is_some() => Vec::new(),
@@ -440,6 +437,81 @@ pub fn game_label(path: &Path) -> std::borrow::Cow<'_, str> {
         },
         std::borrow::Cow::Owned,
     )
+}
+
+pub fn game_executable(folder: &Path) -> io::Result<Option<PathBuf>> {
+    if crate::pc98::is_image(folder) {
+        return Ok(None);
+    }
+    let archive = find_bgm_archive(folder)?;
+    let mut preferred = Vec::new();
+    if let Some(archive) = archive {
+        if new_classic::is_index(&archive) {
+            preferred.push("th06nc".to_owned());
+        } else if let Some(game) = tasofro::Game::from_archive(&archive) {
+            preferred.push(game.code().to_owned());
+            if game == tasofro::Game::Th175 {
+                preferred.push("game".to_owned());
+            }
+        } else if archive
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(UWABAMI_BGM))
+        {
+            preferred.push("alcostg".to_owned());
+        } else if let Ok(header) = archive_header(&archive) {
+            if &header[..4] == b"ZWAV" {
+                let stem = zwav_game_stem(&header);
+                if archive
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("thbgm_tr.dat"))
+                {
+                    preferred.push(format!("{stem}_tr"));
+                }
+                preferred.push(stem);
+            }
+        }
+    } else if folder.join("bgm").join("th06_01.wav").is_file() {
+        preferred.push("th06".to_owned());
+        preferred.push("東方紅魔郷".to_owned());
+    }
+
+    let mut executables = std::fs::read_dir(folder)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                && path.is_file()
+        })
+        .collect::<Vec<_>>();
+    executables.sort();
+    for stem in preferred {
+        if let Some(path) = executables.iter().find(|path| {
+            path.file_stem()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&stem))
+        }) {
+            return Ok(Some(path.clone()));
+        }
+    }
+    executables.retain(|path| {
+        let stem = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        !["config", "custom", "setup", "unins", "update"]
+            .iter()
+            .any(|prefix| stem.starts_with(prefix))
+    });
+    Ok((executables.len() == 1).then(|| executables.remove(0)))
+}
+
+fn zwav_game_stem(header: &[u8; HEADER_SIZE as usize]) -> String {
+    let mut stem = format!("th{:02x}{:02x}", header[9], header[8]);
+    while stem.len() > 4 && stem.ends_with('0') {
+        stem.pop();
+    }
+    stem
 }
 
 pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {

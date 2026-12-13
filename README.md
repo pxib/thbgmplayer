@@ -136,7 +136,7 @@ On Windows, enable **Minimize to system tray** under **Settings → Window** to 
 
 ### Discord Rich Presence (Windows)
 
-Enable **Discord Rich Presence** under **Settings → Playback** to share the current track title and game name, when available, through the Discord desktop app. Pausing, stopping, or closing the player clears the activity.
+Enable **Discord Rich Presence** under **Settings → Playback** to share the current track title and game name, when available, through the Discord desktop app. Under **Settings → Music Room → Track titles**, **English** shares the English title, and **Japanese** and **Both** share the Japanese title, using the usual fallbacks when a title is unavailable. Discord updates during playback when you change the language or reload translations. Pausing, stopping, or closing the player clears the activity.
 
 The player comes with a Discord Application ID. To use a custom application, set `THBGM_DISCORD_APP_ID` to its Application ID before launching the player or building a release.
 

@@ -465,8 +465,13 @@ impl TouhouPlayerApp {
                     .timeline
                     .as_ref()
                     .and_then(crate::player::Timeline::finite_progress);
+                let language = match self.title_language {
+                    TitleLanguage::English => TitleLanguage::English,
+                    TitleLanguage::Japanese | TitleLanguage::Both => TitleLanguage::Japanese,
+                };
+                let title = self.music_room.display_title(entry, language);
                 Activity::new(
-                    entry.name(),
+                    title.as_ref(),
                     game.as_deref(),
                     image_key.as_deref(),
                     progress,
@@ -1177,6 +1182,8 @@ impl TouhouPlayerApp {
         self.search_index = SearchIndex::Idle;
         self.open_game_search_index = None;
         self.search_results = SearchResults::default();
+        #[cfg(windows)]
+        self.sync_discord_presence();
     }
 
     fn music_room_settings(&mut self, ui: &mut egui::Ui) {
@@ -1191,6 +1198,8 @@ impl TouhouPlayerApp {
             });
         if self.title_language != before {
             self.save_settings();
+            #[cfg(windows)]
+            self.sync_discord_presence();
         }
 
         ui.horizontal(|ui| {
@@ -1354,6 +1363,7 @@ impl TouhouPlayerApp {
                     ui.checkbox(&mut self.hide_spinoffs, "Hide spinoffs");
                 });
                 let mut selected = None;
+                let mut launch = None;
                 let visible = |folder: &&PathBuf| match (self.hide_main_games, self.hide_spinoffs) {
                     (false, false) => true,
                     (true, false) => self.spinoffs.contains(*folder),
@@ -1388,21 +1398,53 @@ impl TouhouPlayerApp {
                             );
                             let active = self.collection_view.is_none()
                                 && self.loaded_game.as_deref() == Some(folder.as_path());
-                            if ui
-                                .selectable_label(active, label)
-                                .on_hover_ui(|ui| {
-                                    ui.label(folder.to_string_lossy());
-                                })
-                                .clicked()
-                            {
+                            let response = ui.selectable_label(active, label).on_hover_ui(|ui| {
+                                ui.label(folder.to_string_lossy());
+                            });
+                            if response.clicked() {
                                 selected = Some(folder.clone());
                             }
+                            response.context_menu(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !crate::pc98::is_image(folder),
+                                        egui::Button::new("Launch Game"),
+                                    )
+                                    .on_disabled_hover_text(
+                                        "PC-98 disk images require an emulator.",
+                                    )
+                                    .clicked()
+                                {
+                                    launch = Some(folder.clone());
+                                    ui.close_menu();
+                                }
+                            });
                         }
                     });
                 if let Some(folder) = selected {
                     self.input_path = folder.to_string_lossy().into_owned();
                     self.index_path.clear();
                     self.load_input();
+                }
+                if let Some(folder) = launch {
+                    self.status = match bgm::game_executable(&folder) {
+                        Ok(Some(executable)) => {
+                            match std::process::Command::new(&executable)
+                                .current_dir(&folder)
+                                .spawn()
+                            {
+                                Ok(_) => String::new(),
+                                Err(error) => {
+                                    format!("Could not launch {}: {error}", executable.display())
+                                }
+                            }
+                        }
+                        Ok(None) => format!(
+                            "Could not identify a game executable in {}.",
+                            folder.display()
+                        ),
+                        Err(error) => format!("Could not launch {}: {error}", folder.display()),
+                    };
                 }
             });
     }
@@ -1599,6 +1641,19 @@ impl TouhouPlayerApp {
     }
 
     fn track_details_menu(&self, ui: &mut egui::Ui, entry: &PlaylistEntry) -> Option<TrackAction> {
+        if ui.button("Copy name").clicked() {
+            ui.output_mut(|output| output.copied_text = self.title(entry).into_owned());
+            ui.close_menu();
+            return None;
+        }
+        if let Some(filename) = entry.filename() {
+            if ui.button("Copy file name").clicked() {
+                ui.output_mut(|output| output.copied_text = filename.to_owned());
+                ui.close_menu();
+                return None;
+            }
+        }
+        ui.separator();
         if entry
             .original_key()
             .is_some_and(|(game, track)| themes::version_for((&game, &track)).is_some())
@@ -3595,6 +3650,69 @@ mod tests {
             let _ = frame(pointer(option, egui::PointerButton::Primary, true));
             let _ = frame(pointer(option, egui::PointerButton::Primary, false));
             assert!(text_position(&frame(vec![]), content).is_some());
+        }
+        assert!(!app.playback.active);
+    }
+
+    #[test]
+    fn copies_song_names_from_the_track_context_menu() {
+        let mut app = TouhouPlayerApp {
+            playlist: Arc::from([PlaylistEntry::File {
+                path: PathBuf::from("music").join("th06_05.wav"),
+                title: Some("Music Room title".to_owned()),
+                commentary: None,
+            }]),
+            track_durations: vec!["0:30".to_owned()],
+            ..TouhouPlayerApp::default()
+        };
+        for (action, expected) in [
+            ("Copy name", "Music Room title"),
+            ("Copy file name", "th06_05.wav"),
+        ] {
+            let ctx = egui::Context::default();
+            let mut frame = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(650.0, 480.0),
+                        )),
+                        events,
+                        ..egui::RawInput::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| app.track_list(ui));
+                    },
+                )
+            };
+            let text_position = |output: &egui::FullOutput, label| {
+                output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.pos + egui::vec2(5.0, 5.0))
+                    }
+                    _ => None,
+                })
+            };
+            let pointer = |pos, button, pressed| {
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            let row = text_position(&frame(vec![]), "1. Music Room title · Cirno’s theme").unwrap();
+            let _ = frame(vec![egui::Event::PointerMoved(row)]);
+            let _ = frame(pointer(row, egui::PointerButton::Secondary, true));
+            let _ = frame(pointer(row, egui::PointerButton::Secondary, false));
+            let menu = frame(vec![]);
+            let option = text_position(&menu, action).unwrap();
+            let _ = frame(pointer(option, egui::PointerButton::Primary, true));
+            let copied = frame(pointer(option, egui::PointerButton::Primary, false));
+            assert_eq!(copied.platform_output.copied_text, expected);
         }
         assert!(!app.playback.active);
     }
