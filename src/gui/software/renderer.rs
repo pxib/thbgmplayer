@@ -149,7 +149,26 @@ impl Painter {
         self.textures.remove(&id);
     }
 
-    pub fn paint(
+    pub fn paint_strips(
+        &self,
+        meshes: &[ClippedPrimitive],
+        scale: f32,
+        width: usize,
+        pixels: &mut [u32],
+        rows: Range<usize>,
+        mut present: impl FnMut(usize, &[u32]) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let strip_height = pixels.len() / width;
+        for top in (rows.start..rows.end).step_by(strip_height) {
+            let bottom = (top + strip_height).min(rows.end);
+            let strip = &mut pixels[..(bottom - top) * width];
+            self.paint(meshes, scale, width, strip, top..bottom);
+            present(top, strip)?;
+        }
+        Ok(())
+    }
+
+    fn paint(
         &self,
         meshes: &[ClippedPrimitive],
         scale: f32,
@@ -160,8 +179,9 @@ impl Painter {
         if rows.is_empty() {
             return;
         }
-        pixels[rows.start * width..rows.end * width].fill(0x000c0c0c);
-        let height = pixels.len() / width;
+        debug_assert_eq!(pixels.len(), rows.len() * width);
+        pixels.fill(0x000c0c0c);
+        let height = rows.end;
         for ClippedPrimitive {
             clip_rect,
             primitive,
@@ -398,7 +418,10 @@ impl Triangle {
         let [a, b, c] = self.vertices;
         let uniform_color = (a.color == b.color && a.color == c.color).then(|| rgba(a.color));
         let uniform_texel = (a.uv == b.uv && a.uv == c.uv).then(|| texture.sample(a.uv));
-        let rows = pixels.chunks_exact_mut(width).take(bottom).skip(top);
+        let rows = pixels
+            .chunks_exact_mut(width)
+            .skip(top - dirty.start)
+            .take(bottom - top);
         let y_offset = top - bounds.top;
         if let (Some(color), Some(texel)) = (uniform_color, uniform_texel) {
             let color = modulate(color, texel);
@@ -547,13 +570,25 @@ mod tests {
         };
         let mut pixels = [0; 144];
         let mut reference = [0; 144];
+        let paint_strips = |scene: &[ClippedPrimitive], pixels: &mut [u32], rows: Range<usize>| {
+            let mut strip = [0; 12 * 3];
+            painter
+                .paint_strips(scene, 1.5, 12, &mut strip, rows, |top, strip| {
+                    let start = top * 12;
+                    pixels[start..start + strip.len()].copy_from_slice(strip);
+                    Ok(())
+                })
+                .unwrap();
+        };
         let mut previous = scene(Some(1.0));
-        painter.paint(&previous, 1.5, 12, &mut pixels, 0..12);
+        paint_strips(&previous, &mut pixels, 0..12);
+        painter.paint(&previous, 1.5, 12, &mut reference, 0..12);
+        assert_eq!(pixels, reference);
         for y in [Some(2.5), None, None] {
             let current = scene(y);
             let rows = changed_rows(&previous, &current, 1.5, 12);
             assert!(rows.len() < 12);
-            painter.paint(&current, 1.5, 12, &mut pixels, rows);
+            paint_strips(&current, &mut pixels, rows);
             painter.paint(&current, 1.5, 12, &mut reference, 0..12);
             assert_eq!(pixels, reference);
             previous = current;
@@ -573,7 +608,7 @@ mod tests {
         foreground.clip_rect = Rect::from_min_max(pos2(0.0, 3.0), pos2(4.0, 6.0));
         let base = [background.clone(), foreground.clone()];
         let expanded = [background, overlay, foreground];
-        painter.paint(&base, 1.5, 12, &mut pixels, 0..12);
+        paint_strips(&base, &mut pixels, 0..12);
         let mut moved = expanded.clone();
         moved[1].clip_rect = moved[1].clip_rect.translate(egui::vec2(0.0, 1.0));
         for (before, after, expected) in [
@@ -583,7 +618,7 @@ mod tests {
         ] {
             let rows = changed_rows(before, after, 1.5, 12);
             assert_eq!(rows, expected);
-            painter.paint(after, 1.5, 12, &mut pixels, rows);
+            paint_strips(after, &mut pixels, rows);
             painter.paint(after, 1.5, 12, &mut reference, 0..12);
             assert_eq!(pixels, reference);
         }

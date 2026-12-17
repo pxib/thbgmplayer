@@ -4,6 +4,11 @@ A Rust desktop player for Touhou music. It streams tracks directly from game arc
 
 On Windows, build with `cargo build --release`, then open `target\release\touhou_bgm_player.exe` to launch the player without a console window.
 
+## Inspiration
+
+- [DTM9025/musicroom](https://github.com/DTM9025/musicroom) — inspiration for the block-based renderer!! <3
+- [BearKidsTeam/thplayer](https://github.com/BearKidsTeam/thplayer) — the original inspiration for this project!!!!! <333
+
 ## Open a game
 
 Open **Settings → Library** and choose the folder containing your games, or paste the folder path and click **Apply**. Click a game in the sidebar to browse its tracks while the current song keeps playing. Use **Refresh** or press **F5** to rescan the library and reload the open game.

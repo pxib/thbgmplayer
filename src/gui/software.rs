@@ -3,11 +3,16 @@ use egui::{epaint::ClippedPrimitive, ViewportId};
 use egui_winit::accesskit_winit::ActionRequestEvent;
 use std::error::Error;
 use std::io;
+use std::ops::Range;
+use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     GetDC, ReleaseDC, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+};
+use windows::Win32::System::Memory::{
+    VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -20,11 +25,82 @@ mod renderer;
 mod tray;
 
 const SOFTWARE_REPAINT_INTERVAL: Duration = Duration::from_millis(33);
+const STRIP_HEIGHT: usize = 64;
+const MAX_FONT_ATLAS_SIDE: usize = 4096;
+
+struct FontAtlasSize {
+    side: usize,
+    pixels_per_point: f32,
+}
+
+impl FontAtlasSize {
+    fn new(pixels_per_point: f32) -> Self {
+        // Larger glyphs at high DPI need more room before the first layout.
+        let side = if pixels_per_point >= 4.0 {
+            MAX_FONT_ATLAS_SIDE
+        } else if pixels_per_point >= 2.5 {
+            2048
+        } else {
+            1024
+        };
+        Self {
+            side,
+            pixels_per_point,
+        }
+    }
+
+    fn update_scale(&mut self, pixels_per_point: f32) {
+        if self.pixels_per_point != pixels_per_point {
+            *self = Self::new(pixels_per_point);
+        }
+    }
+
+    fn grow_if_needed(&mut self, fill_ratio: f32) -> bool {
+        // Repack before egui reaches its atlas reset threshold (80%).
+        if fill_ratio > 0.5 && self.side < MAX_FONT_ATLAS_SIDE {
+            self.side *= 2;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 #[derive(Default)]
 struct Frame {
-    pixels: Vec<u32>,
+    strip: Option<StripBuffer>,
     scene: Option<Scene>,
+}
+
+struct StripBuffer {
+    pixels: NonNull<u32>,
+    len: usize,
+}
+
+impl StripBuffer {
+    fn new(len: usize) -> io::Result<Self> {
+        let bytes = len
+            .checked_mul(std::mem::size_of::<u32>())
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or_else(|| io::Error::other("Strip buffer is too large"))?;
+        // Give the strip its own pages so minimizing releases its entire allocation.
+        let pixels = NonNull::new(unsafe {
+            VirtualAlloc(None, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast()
+        })
+        .ok_or_else(io::Error::last_os_error)?;
+        Ok(Self { pixels, len })
+    }
+
+    fn pixels(&mut self) -> &mut [u32] {
+        // VirtualAlloc returns aligned, zero-initialized pages owned by this buffer.
+        unsafe { std::slice::from_raw_parts_mut(self.pixels.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for StripBuffer {
+    fn drop(&mut self) {
+        let _ = unsafe { VirtualFree(self.pixels.as_ptr().cast(), 0, MEM_RELEASE) };
+    }
 }
 
 struct Scene {
@@ -48,16 +124,19 @@ impl From<ActionRequestEvent> for WindowMessage {
 pub fn run() -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoopBuilder::<WindowMessage>::with_user_event().build()?;
     let ctx = egui::Context::default();
+    // Rasterize the glyphs needed by the actual UI instead of preloading all styles.
+    ctx.options_mut(|options| options.preload_font_glyphs = false);
     let window = egui_winit::create_window(&ctx, &event_loop, &viewport().with_visible(false))?;
     let handle =
         hwnd(&window).ok_or_else(|| io::Error::other("Could not get the player window"))?;
     apply_theme(&ctx, window.theme().unwrap_or(Theme::Dark));
+    let mut font_atlas = FontAtlasSize::new(window.scale_factor() as f32 * ctx.zoom_factor());
     let mut input = egui_winit::State::new(
         ctx.clone(),
         ViewportId::ROOT,
         &window,
         Some(window.scale_factor() as f32),
-        Some(4096),
+        Some(font_atlas.side),
     );
 
     let proxy = event_loop.create_proxy();
@@ -87,6 +166,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut render_error = None;
     event_loop.run(|event, target| {
         let show_window = matches!(event, Event::NewEvents(StartCause::Init));
+        let native_redraw = matches!(
+            event,
+            Event::WindowEvent {
+                event: WindowEvent::RedrawRequested,
+                ..
+            }
+        );
         let mut closing = false;
         match event {
             Event::NewEvents(StartCause::Init) => {}
@@ -120,7 +206,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     }
                     _ => {
                         if response.repaint {
-                            window.request_redraw();
+                            let now = Instant::now();
+                            repaint_at = Some(now);
+                            next_scheduled_frame = now;
                         }
                         return;
                     }
@@ -134,7 +222,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 if event.window_id == window.id() =>
             {
                 input.on_accesskit_action_request(event.request);
-                window.request_redraw();
+                let now = Instant::now();
+                repaint_at = Some(now);
+                next_scheduled_frame = now;
                 return;
             }
             Event::UserEvent(WindowMessage::Tray(event)) => {
@@ -209,24 +299,33 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 if !due {
                     return;
                 }
-                if window.is_visible() == Some(true) && window.is_minimized() != Some(true) {
-                    window.request_redraw();
-                    return;
-                }
-                // A minimized window may never get a redraw event. Still let
-                // the app receive updates, including completion of a cancelled export.
+                // Draw app-driven updates directly. A native redraw request can
+                // arrive when the window's surface needs a complete repaint.
+                // Hidden windows still receive app updates without drawing.
             }
             _ => return,
         }
 
         next_scheduled_frame = Instant::now() + SOFTWARE_REPAINT_INTERVAL;
         let mut raw = input.take_egui_input(&window);
+        font_atlas.update_scale(window.scale_factor() as f32 * ctx.zoom_factor());
+        raw.max_texture_side = Some(font_atlas.side);
         let viewport = raw.viewports.entry(ViewportId::ROOT).or_default();
         egui_winit::update_viewport_info(viewport, &ctx, &window);
         if closing {
             viewport.events.push(egui::ViewportEvent::Close);
         }
         let mut output = ctx.run(raw, |ctx| app.update(ctx));
+        let mut atlas_overflowed = false;
+        if font_atlas.side < MAX_FONT_ATLAS_SIDE {
+            let fill_ratio = ctx.fonts(|fonts| fonts.font_atlas_fill_ratio());
+            if font_atlas.grow_if_needed(fill_ratio) {
+                // If a single busy screen overflowed, wait for the larger atlas
+                // to be rebuilt before drawing its glyphs. UI actions run once.
+                atlas_overflowed = fill_ratio >= 1.0;
+                ctx.request_repaint();
+            }
+        }
         if let Some(link) = output.platform_output.open_url.take() {
             if let Err(error) = open_link(handle, &link.url) {
                 app.status = format!("Could not open the link: {error}");
@@ -259,6 +358,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             &ctx,
             output,
             show_window,
+            native_redraw,
+            atlas_overflowed,
         ) {
             render_error = Some(error);
             target.exit();
@@ -321,6 +422,8 @@ fn paint(
     ctx: &egui::Context,
     output: egui::FullOutput,
     show_window: bool,
+    native_redraw: bool,
+    atlas_overflowed: bool,
 ) -> io::Result<()> {
     let textures_changed = !output.textures_delta.set.is_empty();
     for (id, delta) in output.textures_delta.set {
@@ -331,7 +434,12 @@ fn paint(
         && size.height != 0
         && (show_window
             || (window.is_visible() == Some(true) && window.is_minimized() != Some(true)));
-    if drawable {
+    if show_window {
+        // The strip buffer is drawn directly to the visible window surface.
+        window.set_visible(true);
+        window.request_redraw();
+    }
+    if drawable && !atlas_overflowed {
         let scene = Scene {
             size,
             pixels_per_point: output.pixels_per_point,
@@ -339,13 +447,15 @@ fn paint(
         };
         let width = size.width as usize;
         let height = size.height as usize;
-        let area = width * height;
-        if frame.pixels.capacity() / 2 > area {
-            frame.pixels = Vec::new();
+        let area = width
+            .checked_mul(height.min(STRIP_HEIGHT))
+            .ok_or_else(|| io::Error::other("Strip buffer is too large"))?;
+        if frame.strip.as_ref().is_none_or(|strip| strip.len != area) {
+            frame.strip = Some(StripBuffer::new(area)?);
         }
-        frame.pixels.resize(area, 0);
         let previous = frame.scene.as_ref().filter(|previous| {
-            !textures_changed
+            !native_redraw
+                && !textures_changed
                 && previous.size == scene.size
                 && previous.pixels_per_point == scene.pixels_per_point
         });
@@ -357,26 +467,23 @@ fn paint(
                 height,
             )
         });
-        painter.paint(
-            &scene.meshes,
-            scene.pixels_per_point,
-            width,
-            &mut frame.pixels,
-            rows,
-        );
+        if !rows.is_empty() {
+            window.pre_present_notify();
+            present(
+                handle,
+                painter,
+                &scene,
+                frame.strip.as_mut().unwrap().pixels(),
+                rows,
+            )?;
+        }
         frame.scene = Some(scene);
+    } else if drawable {
+        // The next frame uses a fresh font atlas. Keep the displayed pixels
+        // until it can repaint the entire client area.
+        frame.scene = None;
     } else {
         *frame = Frame::default();
-    }
-    if show_window {
-        // Prepare the first frame offscreen, then show the window for the GDI blit.
-        window.set_visible(true);
-        window.request_redraw();
-    }
-    if drawable {
-        // Windows may be asking us to restore exposed pixels from the cached frame.
-        window.pre_present_notify();
-        present(handle, size.width as i32, size.height as i32, &frame.pixels)?;
     }
     if !output.textures_delta.free.is_empty() {
         frame.scene = None;
@@ -387,46 +494,112 @@ fn paint(
     Ok(())
 }
 
-fn present(handle: HWND, width: i32, height: i32, pixels: &[u32]) -> io::Result<()> {
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            biHeight: -height, // top-down, in the same order as the renderer
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    // The DC is borrowed and released on this thread. GDI reads the bitmap
-    // synchronously using the dimensions and stride specified above.
-    let lines = unsafe {
-        let dc = GetDC(handle);
-        if dc.is_invalid() {
-            return Err(io::Error::last_os_error());
-        }
-        let lines = StretchDIBits(
-            dc,
-            0,
-            0,
-            width,
-            height,
-            0,
-            0,
-            width,
-            height,
-            Some(pixels.as_ptr().cast()),
-            &info,
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        );
-        ReleaseDC(handle, dc);
-        lines
-    };
-    if lines == -1 {
-        return Err(io::Error::other("Could not draw the player window"));
+fn present(
+    handle: HWND,
+    painter: &renderer::Painter,
+    scene: &Scene,
+    pixels: &mut [u32],
+    rows: Range<usize>,
+) -> io::Result<()> {
+    let dc = unsafe { GetDC(handle) };
+    if dc.is_invalid() {
+        return Err(io::Error::last_os_error());
     }
-    Ok(())
+    let width = scene.size.width as usize;
+    let result = painter.paint_strips(
+        &scene.meshes,
+        scene.pixels_per_point,
+        width,
+        pixels,
+        rows,
+        |top, strip| {
+            let height = (strip.len() / width) as i32;
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            // GDI consumes each top-down strip before its pixels are reused.
+            let lines = unsafe {
+                StretchDIBits(
+                    dc,
+                    0,
+                    top as i32,
+                    width as i32,
+                    height,
+                    0,
+                    0,
+                    width as i32,
+                    height,
+                    Some(strip.as_ptr().cast()),
+                    &info,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                )
+            };
+            if lines == -1 {
+                return Err(io::Error::other("Could not draw the player window"));
+            }
+            Ok(())
+        },
+    );
+    unsafe { ReleaseDC(handle, dc) };
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_atlas_grows_with_demand_and_resets_for_new_scale() {
+        let mut atlas = FontAtlasSize::new(1.0);
+        assert_eq!(atlas.side, 1024);
+        assert!(!atlas.grow_if_needed(0.5));
+        assert!(atlas.grow_if_needed(0.75));
+        assert_eq!(atlas.side, 2048);
+        assert!(atlas.grow_if_needed(1.0));
+        assert_eq!(atlas.side, 4096);
+        assert!(!atlas.grow_if_needed(1.0));
+        atlas.update_scale(1.0);
+        assert_eq!(atlas.side, 4096);
+        atlas.update_scale(3.0);
+        assert_eq!(atlas.side, 2048);
+        atlas.update_scale(1.5);
+        assert_eq!(atlas.side, 1024);
+        atlas.update_scale(4.0);
+        assert_eq!(atlas.side, 4096);
+    }
+
+    #[test]
+    fn resizing_font_atlas_replaces_the_renderer_texture() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.preload_font_glyphs = false);
+        for side in [1024, 2048, 1024] {
+            let output = ctx.run(
+                egui::RawInput {
+                    max_texture_side: Some(side),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.label("Touhou BGM Player");
+                    });
+                },
+            );
+            assert_eq!(ctx.fonts(|fonts| fonts.font_image_size()[0]), side);
+            assert!(output.textures_delta.set.iter().any(|(id, delta)| {
+                *id == egui::TextureId::default()
+                    && delta.pos.is_none()
+                    && delta.image.size()[0] == side
+            }));
+        }
+    }
 }
