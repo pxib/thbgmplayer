@@ -27,7 +27,7 @@ enum Storage {
     NewClassic(new_classic::OpusInfo),
     SeihouWave,
     SeihouVorbis(Option<seihou::pbg6::Member>),
-    SeihouMidi(seihou::midi::Member),
+    Midi(seihou::midi::Member),
 }
 
 #[derive(Clone, Debug)]
@@ -130,7 +130,7 @@ impl Track {
         )
     }
 
-    pub(crate) fn seihou_midi(
+    pub(crate) fn midi(
         name: String,
         member: seihou::midi::Member,
         frames: u64,
@@ -142,7 +142,7 @@ impl Track {
             seihou::midi::RATE,
             frames,
             points,
-            Storage::SeihouMidi(member),
+            Storage::Midi(member),
         )
     }
 
@@ -192,7 +192,11 @@ impl Track {
     }
 
     pub(crate) fn is_midi(&self) -> bool {
-        matches!(self.storage, Storage::SeihouMidi(_))
+        matches!(self.storage, Storage::Midi(_))
+    }
+
+    pub(crate) fn is_touhou_midi(&self) -> bool {
+        matches!(self.storage, Storage::Midi(seihou::midi::Member::Touhou(_)))
     }
 
     pub(crate) fn loose_audio_path(&self, source: &Path) -> Option<PathBuf> {
@@ -231,6 +235,30 @@ pub fn load_tracks(archive: &Path, index: Option<&Path>) -> io::Result<Vec<Track
             return Err(invalid("Track index overrides apply to ZWAV archives"));
         }
         return tasofro::load_tracks(archive, game);
+    }
+    if let Some(mut data) = touhou_midi_data(archive) {
+        if index.is_some() {
+            return Err(invalid("MIDI soundtracks use their own loop points"));
+        }
+        let mut tracks = seihou::midi::touhou_tracks(&mut data)?;
+        if !apply_music_room(&mut data, "musiccmt.txt", &mut tracks) {
+            apply_music_room(&mut data, "musiccmt_tr.txt", &mut tracks);
+        }
+        if tracks.iter().any(|track| track.commentary.is_none()) {
+            if let Some(folder) = archive.parent() {
+                for path in archive_files(folder).unwrap_or_default() {
+                    if path != archive {
+                        if let Ok(mut data) = GameData::open(&path) {
+                            if apply_music_room(&mut data, "musiccmt.txt", &mut tracks) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tracks.sort_by_key(|track| track.music_room_number.unwrap_or(u16::MAX));
+        return Ok(tracks);
     }
     let mut file = File::open(archive)?;
     let archive_len = file.metadata()?.len();
@@ -328,11 +356,60 @@ pub fn load_tracks(archive: &Path, index: Option<&Path>) -> io::Result<Vec<Track
     }))
 }
 
+fn touhou_midi_data(path: &Path) -> Option<GameData> {
+    // Only game data archives can contain these scores. Avoid parsing the PCM archives.
+    if !is_archive_path(path) || is_bgm_filename(path) {
+        return None;
+    }
+    let mut data = GameData::open(path).ok()?;
+    data.midi_members()
+        .into_iter()
+        .any(|(index, _)| {
+            data.midi_member(index)
+                .is_ok_and(|bytes| seihou::midi::has_notes(&bytes))
+        })
+        .then_some(data)
+}
+
+pub(crate) fn midi_archive(folder: &Path) -> Option<PathBuf> {
+    find_midi_archive(&archive_files(folder).ok()?).cloned()
+}
+
+fn find_midi_archive(files: &[PathBuf]) -> Option<&PathBuf> {
+    files
+        .iter()
+        .find(|path| midi_candidate(path) && touhou_midi_data(path).is_some())
+}
+
+fn midi_candidate(path: &Path) -> bool {
+    let stem = path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    stem.starts_with("th06")
+        || stem.starts_with("th07")
+        || stem.starts_with("th08")
+        || stem.starts_with("th09")
+        || stem.ends_with("md")
+}
+
 fn archive_files(folder: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(std::fs::read_dir(folder)?
         .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file() && is_archive_path(path))
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !is_archive_path(&path) {
+                return None;
+            }
+            // Directory enumeration already supplies the file type. Follow
+            // links as before, including when the type could not be read.
+            let file = match entry.file_type() {
+                Ok(kind) if !kind.is_symlink() => kind.is_file(),
+                _ => path.is_file(),
+            };
+            file.then_some(path)
+        })
         .collect())
 }
 
@@ -357,6 +434,9 @@ pub fn find_bgm_archive(path: &Path) -> io::Result<Option<PathBuf>> {
         return Ok(Some(path.to_owned()));
     }
     if is_archive_path(path) {
+        if touhou_midi_data(path).is_some() {
+            return Ok(Some(path.to_owned()));
+        }
         if let Some(game) = tasofro::Game::from_archive(path) {
             let folder = path.parent().unwrap_or(Path::new("."));
             return Ok(Some(
@@ -373,7 +453,8 @@ pub fn find_bgm_archive(path: &Path) -> io::Result<Option<PathBuf>> {
             }
         }
     }
-    if !path.is_dir()
+    let is_directory = path.is_dir();
+    if !is_directory
         && !is_archive_path(path)
         && !path
             .extension()
@@ -381,7 +462,7 @@ pub fn find_bgm_archive(path: &Path) -> io::Result<Option<PathBuf>> {
     {
         return Ok(None);
     }
-    let folder = if path.is_dir() {
+    let folder = if is_directory {
         path
     } else {
         path.parent()
@@ -418,6 +499,13 @@ pub fn find_bgm_archive(path: &Path) -> io::Result<Option<PathBuf>> {
                 .filter_map(|file| Some((seihou::Game::from_source(file)?.number(), file)))
                 .max_by_key(|(number, _)| *number)
                 .map(|(_, file)| file.clone())
+        })
+        .or_else(|| {
+            (files.iter().any(|path| midi_candidate(path))
+                && !folder.join("bgm/th06_01.wav").is_file()
+                && !folder.join("th06_01.wav").is_file())
+            .then(|| find_midi_archive(&files).cloned())
+            .flatten()
         })
         .or_else(|| is_archive_path(path).then(|| path.to_owned())))
 }
@@ -573,6 +661,19 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
             spinoffs.insert(directory.to_owned());
             directories.skip_current_dir();
             continue;
+        }
+        if let Some(mut data) = touhou_midi_data(&archive) {
+            if let Some(number) = data.midi_members().iter().find_map(|(index, name)| {
+                let number = name.get(2..4)?.parse::<u8>().ok()?;
+                data.midi_member(*index)
+                    .ok()
+                    .filter(|bytes| seihou::midi::has_notes(bytes))
+                    .map(|_| number)
+            }) {
+                games.push(([number, 0], directory.to_owned()));
+                directories.skip_current_dir();
+                continue;
+            }
         }
         if let Some(header) = archive_header(&archive)
             .ok()
@@ -923,7 +1024,7 @@ impl TrackSource {
             )?;
             return Ok(Self::Vorbis(Box::new(source)));
         }
-        if let Storage::SeihouMidi(member) = track.storage {
+        if let Storage::Midi(member) = track.storage {
             return seihou::midi::MidiSource::open(path, member, track.frames(), repeat, frame)
                 .map(|source| Self::Midi(Box::new(source)));
         }
@@ -994,39 +1095,72 @@ impl Source for TrackSource {
 
 pub struct ArchiveSource<R = BufReader<File>> {
     reader: R,
-    track: Track,
+    offset: u64,
+    total_bytes: u64,
+    frames: u64,
+    loop_frame: u64,
+    channels: u16,
+    sample_rate: u32,
     position: u64,
     looping: bool,
 }
 
 impl ArchiveSource {
     pub fn open_at(path: &Path, track: &Track, looping: bool, frame: u64) -> io::Result<Self> {
-        let mut reader = BufReader::new(File::open(path)?);
-        let mut magic = [0; 4];
-        let mut valid = true;
-        if matches!(track.storage, Storage::Zwav) {
-            reader.read_exact(&mut magic)?;
-            valid = &magic == b"ZWAV";
-        }
-        if !valid || reader.get_ref().metadata()?.len() < track.offset + track.total_bytes {
+        let mut file = File::open(path)?;
+        let valid_header = if matches!(track.storage, Storage::Zwav) {
+            // The seek to the selected track would discard a buffered read.
+            let mut magic = [0; 4];
+            file.read_exact(&mut magic)?;
+            &magic == b"ZWAV"
+        } else {
+            true
+        };
+        if !valid_header || file.metadata()?.len() < track.offset + track.total_bytes {
             return Err(invalid(
                 "The BGM archive changed since the tracks were loaded. Refresh the library.",
             ));
         }
-        Self::new(reader, track.clone(), looping, frame)
+        Self::new(BufReader::new(file), track, looping, frame)
     }
 }
 
 impl<R: Read + Seek> ArchiveSource<R> {
-    fn new(mut reader: R, track: Track, looping: bool, frame: u64) -> io::Result<Self> {
+    fn new(mut reader: R, track: &Track, looping: bool, frame: u64) -> io::Result<Self> {
         let position = frame.min(track.frames()) * track.frame_bytes();
         reader.seek(SeekFrom::Start(track.offset + position))?;
         Ok(Self {
             reader,
-            track,
+            offset: track.offset,
+            total_bytes: track.total_bytes,
+            frames: track.frames(),
+            loop_frame: track.loop_frame().unwrap_or(0),
+            channels: track.channels(),
+            sample_rate: track.sample_rate(),
             position,
             looping,
         })
+    }
+
+    fn restart_loop(&mut self) -> io::Result<()> {
+        let position = self.loop_frame * u64::from(self.channels) * 2;
+        self.reader.seek(SeekFrom::Start(self.offset + position))?;
+        self.position = position;
+        Ok(())
+    }
+
+    /// Blocks must fit within a pass. Start the next pass on a block boundary.
+    pub(crate) fn read_samples(&mut self, samples: &mut [i16]) -> io::Result<()> {
+        if self.position == self.total_bytes && self.looping {
+            self.restart_loop()?;
+        }
+        let bytes = std::mem::size_of_val(samples) as u64;
+        if bytes > self.total_bytes - self.position {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        self.reader.read_i16_into::<LittleEndian>(samples)?;
+        self.position += bytes;
+        Ok(())
     }
 }
 
@@ -1034,19 +1168,14 @@ impl<R: Read + Seek> Iterator for ArchiveSource<R> {
     type Item = i16;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.position == self.track.total_bytes {
+        if self.position == self.total_bytes {
             if !self.looping {
                 return None;
             }
-            let loop_position = self.track.loop_frame().unwrap_or(0) * self.track.frame_bytes();
-            self.looping = self
-                .reader
-                .seek(SeekFrom::Start(self.track.offset + loop_position))
-                .is_ok();
-            if !self.looping {
+            if self.restart_loop().is_err() {
+                self.looping = false;
                 return None;
             }
-            self.position = loop_position;
         }
         match self.reader.read_i16::<LittleEndian>() {
             Ok(sample) => {
@@ -1054,7 +1183,7 @@ impl<R: Read + Seek> Iterator for ArchiveSource<R> {
                 Some(sample)
             }
             Err(_) => {
-                self.position = self.track.total_bytes;
+                self.position = self.total_bytes;
                 self.looping = false;
                 None
             }
@@ -1068,20 +1197,19 @@ impl<R: Read + Seek> Source for ArchiveSource<R> {
     }
 
     fn channels(&self) -> u16 {
-        self.track.channels
+        self.channels
     }
 
     fn sample_rate(&self) -> u32 {
-        self.track.sample_rate
+        self.sample_rate
     }
 
     fn total_duration(&self) -> Option<Duration> {
         if self.looping {
             return None;
         }
-        let frames = self.track.frames();
         Some(Duration::from_secs_f64(
-            frames as f64 / f64::from(self.track.sample_rate),
+            self.frames as f64 / f64::from(self.sample_rate),
         ))
     }
 }
@@ -1092,8 +1220,9 @@ pub struct SpiritSource<R = BufReader<File>> {
     selected: Arc<AtomicBool>,
     mix: f32,
     mix_step: f32,
+    half_rate: bool,
     cached: Option<(u64, [i16; 2], [i16; 2])>,
-    spirit_frame: [f32; 2],
+    pending_right: Option<i16>,
 }
 
 impl SpiritSource {
@@ -1117,17 +1246,19 @@ impl<R: Read + Seek> SpiritSource<R> {
     fn new(normal: ArchiveSource<R>, spirit: ArchiveSource<R>, selected: Arc<AtomicBool>) -> Self {
         Self {
             mix_step: 1.0 / (normal.sample_rate() as f32 * 0.020).max(1.0),
+            half_rate: normal.frames == 2 * spirit.frames
+                && normal.loop_frame == 2 * spirit.loop_frame,
             normal,
             spirit,
             mix: f32::from(selected.load(Ordering::Relaxed)),
             selected,
             cached: None,
-            spirit_frame: [0.0; 2],
+            pending_right: None,
         }
     }
 
     fn read_spirit_frame(&mut self, frame: u64) -> Option<[i16; 2]> {
-        let position = frame * self.spirit.track.frame_bytes();
+        let position = frame * u64::from(self.spirit.channels) * 2;
         if position != self.spirit.position {
             self.spirit
                 .reader
@@ -1135,34 +1266,39 @@ impl<R: Read + Seek> SpiritSource<R> {
                 .ok()?;
             self.spirit.position = position;
         }
-        let left = self.spirit.next()?;
-        let right = if self.spirit.channels() == 2 {
-            self.spirit.next()?
+        if self.spirit.channels == 2 {
+            let mut samples = [0; 2];
+            self.spirit.read_samples(&mut samples).ok()?;
+            Some(samples)
         } else {
-            left
-        };
-        Some([left, right])
+            Some([self.spirit.next()?; 2])
+        }
     }
 
-    fn update_spirit_frame(&mut self, frame: u64) -> Option<()> {
+    fn spirit_frame(&mut self, frame: u64) -> Option<[f32; 2]> {
         // Map the intro and loop separately so both arrangements line up at
         // the loop boundary, including when their PCM sample rates differ.
-        let normal_loop = self.normal.track.loop_frame().unwrap_or(0);
-        let spirit_loop = self.spirit.track.loop_frame().unwrap_or(0);
-        let position = if frame < normal_loop {
-            frame as f64 * spirit_loop as f64 / normal_loop as f64
+        let normal_loop = self.normal.loop_frame;
+        let spirit_loop = self.spirit.loop_frame;
+        let (index, fraction) = if self.half_rate {
+            // Ten Desires stores one alternate frame per two normal frames.
+            (frame / 2, if frame.is_multiple_of(2) { 0.0 } else { 0.5 })
         } else {
-            spirit_loop as f64
-                + (frame - normal_loop) as f64 * (self.spirit.track.frames() - spirit_loop) as f64
-                    / (self.normal.track.frames() - normal_loop) as f64
+            let position = if frame < normal_loop {
+                frame as f64 * spirit_loop as f64 / normal_loop as f64
+            } else {
+                spirit_loop as f64
+                    + (frame - normal_loop) as f64 * (self.spirit.frames - spirit_loop) as f64
+                        / (self.normal.frames - normal_loop) as f64
+            };
+            (position as u64, position.fract() as f32)
         };
-        let index = position as u64;
         if self.cached.is_none_or(|(cached, ..)| cached != index) {
             let current = match self.cached {
                 Some((previous, _, next)) if previous + 1 == index => next,
                 _ => self.read_spirit_frame(index)?,
             };
-            let next = if index + 1 < self.spirit.track.frames() {
+            let next = if index + 1 < self.spirit.frames {
                 self.read_spirit_frame(index + 1)?
             } else {
                 current
@@ -1170,12 +1306,10 @@ impl<R: Read + Seek> SpiritSource<R> {
             self.cached = Some((index, current, next));
         }
         let (_, current, next) = self.cached?;
-        let fraction = position.fract() as f32;
-        self.spirit_frame = std::array::from_fn(|channel| {
+        Some(std::array::from_fn(|channel| {
             let start = f32::from(current[channel]);
             start + (f32::from(next[channel]) - start) * fraction
-        });
-        Some(())
+        }))
     }
 }
 
@@ -1183,23 +1317,35 @@ impl<R: Read + Seek> Iterator for SpiritSource<R> {
     type Item = i16;
 
     fn next(&mut self) -> Option<i16> {
-        let normal = self.normal.next()?;
-        let byte = self.normal.position - 2;
-        let frame_bytes = self.normal.track.frame_bytes();
-        let channel = ((byte % frame_bytes) / 2) as usize;
-        if channel == 0 {
-            let target = f32::from(self.selected.load(Ordering::Relaxed));
+        if let Some(right) = self.pending_right.take() {
+            return Some(right);
+        }
+        // Mix a whole frame so a toggle always affects both channels together.
+        let stereo = self.normal.channels == 2;
+        let mut normal = [0; 2];
+        if stereo {
+            self.normal.read_samples(&mut normal).ok()?;
+        } else {
+            normal[0] = self.normal.next()?;
+        }
+        let target = f32::from(self.selected.load(Ordering::Relaxed));
+        if self.mix != target {
             self.mix += (target - self.mix).clamp(-self.mix_step, self.mix_step);
-            if self.mix > 0.0 {
-                self.update_spirit_frame(byte / frame_bytes)?;
+        }
+        if self.mix > 0.0 {
+            let frame_bytes = if stereo { 4 } else { 2 };
+            let [left, right] = self.spirit_frame(self.normal.position / frame_bytes - 1)?;
+            let mix = |sample: i16, alternate: f32| {
+                (f32::from(sample) * (1.0 - self.mix) + alternate * self.mix).round() as i16
+            };
+            if stereo {
+                normal = [mix(normal[0], left), mix(normal[1], right)];
+            } else {
+                normal[0] = mix(normal[0], (left + right) * 0.5);
             }
         }
-        let spirit = if self.channels() == 1 {
-            (self.spirit_frame[0] + self.spirit_frame[1]) * 0.5
-        } else {
-            self.spirit_frame[channel]
-        };
-        Some((f32::from(normal) * (1.0 - self.mix) + spirit * self.mix).round() as i16)
+        self.pending_right = stereo.then_some(normal[1]);
+        Some(normal[0])
     }
 }
 
@@ -1261,14 +1407,14 @@ mod tests {
         };
         let normal = ArchiveSource::new(
             pcm(&[1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8, -8]),
-            track(100, 8, 32),
+            &track(100, 8, 32),
             true,
             0,
         )
         .unwrap();
         let spirit = ArchiveSource::new(
             pcm(&[100, -100, 200, -200, 300, -300, 400, -400]),
-            track(50, 4, 16),
+            &track(50, 4, 16),
             false,
             0,
         )
@@ -1294,6 +1440,23 @@ mod tests {
             source.by_ref().take(4).collect::<Vec<_>>(),
             [127, -127, 5, -5]
         );
+
+        // Even at half the sample rate, the loop can start at a different
+        // fraction of the track. Map both regions independently in that case.
+        let normal = ArchiveSource::new(pcm(&[0; 16]), &track(100, 16, 32), true, 2).unwrap();
+        let spirit = ArchiveSource::new(
+            pcm(&[100, -100, 200, -200, 300, -300, 400, -400]),
+            &track(50, 4, 16),
+            false,
+            0,
+        )
+        .unwrap();
+        selected.store(true, Ordering::Relaxed);
+        let source = SpiritSource::new(normal, spirit, selected);
+        assert_eq!(
+            source.take(14).collect::<Vec<_>>(),
+            [150, -150, 175, -175, 200, -200, 275, -275, 350, -350, 400, -400, 200, -200]
+        );
     }
 
     #[test]
@@ -1307,17 +1470,26 @@ mod tests {
         for sample in [1i16, 2, 3, 4, 5, 6, 77, 88] {
             archive.extend(sample.to_le_bytes());
         }
-        let looping =
-            ArchiveSource::new(Cursor::new(&archive), tracks[0].clone(), true, 0).unwrap();
+        let looping = ArchiveSource::new(Cursor::new(&archive), &tracks[0], true, 0).unwrap();
         assert_eq!(
             looping.take(12).collect::<Vec<_>>(),
             [1, 2, 3, 4, 5, 6, 3, 4, 5, 6, 3, 4]
         );
-        let once = ArchiveSource::new(Cursor::new(&archive), tracks[0].clone(), false, 0).unwrap();
+        let once = ArchiveSource::new(Cursor::new(&archive), &tracks[0], false, 0).unwrap();
         assert_eq!(once.collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
 
-        let seek = ArchiveSource::new(Cursor::new(&archive), tracks[0].clone(), true, 2).unwrap();
+        let seek = ArchiveSource::new(Cursor::new(&archive), &tracks[0], true, 2).unwrap();
         assert_eq!(seek.take(6).collect::<Vec<_>>(), [5, 6, 3, 4, 5, 6]);
+
+        let mut block = ArchiveSource::new(Cursor::new(&archive), &tracks[0], false, 1).unwrap();
+        let mut samples = [0; 4];
+        assert_eq!(
+            block.read_samples(&mut [0; 5]).unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+        block.read_samples(&mut samples).unwrap();
+        assert_eq!(samples, [3, 4, 5, 6]);
+        assert_eq!(block.next(), None);
     }
 
     #[test]
@@ -1432,5 +1604,60 @@ mod tests {
             tracks[0].title.as_deref(),
             Some("Stage theme (Spirit World)")
         );
+    }
+
+    #[test]
+    #[ignore = "requires THBGM_TEST_COLLECTION with early Windows games"]
+    fn early_windows_midi_soundtracks() {
+        let root = PathBuf::from(std::env::var_os("THBGM_TEST_COLLECTION").unwrap());
+        for entry in std::fs::read_dir(root).unwrap().flatten() {
+            let label = entry.file_name().to_string_lossy().into_owned();
+            if !["Touhou 6 ", "Touhou 7 ", "Touhou 8 ", "Touhou 9 "]
+                .iter()
+                .any(|prefix| label.starts_with(prefix))
+            {
+                continue;
+            }
+            let path = entry.path();
+            let archive = midi_archive(&path);
+            assert!(archive.is_some(), "Missing MIDI archive for {label}");
+            if let Some(archive) = archive {
+                let tracks = load_tracks(&archive, None).unwrap();
+                eprintln!("{label}: {} MIDI tracks", tracks.len());
+                if label.starts_with("Touhou 6 ") {
+                    assert_eq!(tracks.len(), 17);
+                } else if label.starts_with("Touhou 7 ") {
+                    assert_eq!(tracks.len(), 20);
+                } else if label.starts_with("Touhou 8 ") {
+                    assert_eq!(tracks.len(), 21);
+                } else if label.starts_with("Touhou 9 ") {
+                    assert_eq!(tracks.len(), 7);
+                }
+                let track = &tracks[0];
+                assert!(track.is_touhou_midi());
+                assert_eq!(track.music_room_number, Some(1));
+                assert!(track.title.is_some());
+                assert!(track.commentary.is_some());
+                let start = track.loop_frame().unwrap();
+                let samples: Vec<_> = TrackSource::open_at(&archive, track, false, start)
+                    .unwrap()
+                    .take(8192)
+                    .collect();
+                assert_eq!(samples.len(), 8192);
+                let wrapped: Vec<_> =
+                    TrackSource::open_at(&archive, track, true, track.frames() - 1)
+                        .unwrap()
+                        .skip(2)
+                        .take(8192)
+                        .collect();
+                assert_eq!(samples, wrapped);
+                let source = TrackSource::open_at(&archive, track, false, 0).unwrap();
+                let first_sound = source
+                    .take(30 * 2 * track.sample_rate() as usize)
+                    .position(|sample| sample != 0);
+                eprintln!("{} first sound: {first_sound:?}", track.name);
+                assert!(first_sound.is_some());
+            }
+        }
     }
 }

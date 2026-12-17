@@ -107,6 +107,16 @@ Touhou 2–5 playback on Windows requires C60’s [PMDWin 0.52](https://c60.la.c
 
 Touhou 1 uses a built-in MDRV98 score decoder and software synthesizer. Open `th01j.hdi` to play or export its MDT scores. The synthesizer approximates the PC-98 sound and uses the collection’s `2608_*.WAV` rhythm samples when present.
 
+## Windows MIDI soundtracks
+
+Open Touhou 6, 7, 8 or 9 and choose **MIDI** beside **WAV** above the track list when playable MIDI scores are present in the original data archive. The selection changes the soundtrack being browsed; select a track to play it. MIDI tracks also appear in library search and shuffle, and can be saved to playlists or exported as audio.
+
+The player uses the original MIDI loop controller events where available. Some editions contain empty MIDI placeholders, which are omitted. Tracks without loop events repeat from the beginning.
+
+Touhou 8's full MIDI soundtrack and the seven MIDI arrangements retained in Touhou 9's game data are supported, including their empty key-signature metadata events.
+
+MIDI playback uses the Windows General MIDI DLS bank by default. Place `gm.sf2` beside the game data archive or set `THBGM_MIDI_BANK` to a compatible SF2 or DLS file to choose a different instrument bank. The original MIDI arrangements were written for the Roland SC-88Pro, so the selected bank affects their sound.
+
 ## Playback
 
 Click a track or press **Play** to start. Previous and Next follow the game or saved playlist you started playing from. Use the seek bar during playback or while paused. The loop marker shows where playback returns at the end of the track.

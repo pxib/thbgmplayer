@@ -305,22 +305,29 @@ fn export_one(
     let mut last_update = Instant::now();
     progress(Some(0.0));
     let mut block = vec![0; 1024 * usize::from(audio.channels)];
+    check_cancel(cancel)?;
+    let mut source = audio.open(options.passes.get() > 1)?;
     for pass in 0..options.passes.get() {
-        check_cancel(cancel)?;
         let start = if pass == 0 { 0 } else { audio.loop_frame };
-        let mut source = audio.open(start)?;
         for offset in (start..audio.frames).step_by(1024) {
             check_cancel(cancel)?;
             let channels = usize::from(audio.channels);
             let frames_in_block = (audio.frames - offset).min(1024) as usize;
             let samples = &mut block[..frames_in_block * channels];
-            for frame in samples.chunks_exact_mut(channels) {
-                let remaining = frames - position - 1;
+            source(samples, pass != 0 && offset == start)?;
+            let end = position + frames_in_block as u64;
+            let fade_start = (frames - fade).clamp(position, end);
+            let first_sample = (fade_start - position) as usize * channels;
+            for (frame, index) in samples[first_sample..]
+                .chunks_exact_mut(channels)
+                .zip(fade_start..end)
+            {
+                let remaining = frames - index - 1;
                 for sample in frame {
-                    *sample = fade_sample(source()?, remaining, fade);
+                    *sample = fade_sample(*sample, remaining, fade);
                 }
-                position += 1;
             }
+            position = end;
             encoder.write(samples)?;
             if last_update.elapsed() >= Duration::from_millis(50) {
                 progress(Some((position as f64 / frames as f64) as f32));
@@ -328,6 +335,7 @@ fn export_one(
             }
         }
     }
+    drop(source);
     encoder.finish(cancel)?;
     progress(Some(1.0));
     check_cancel(cancel)?;
@@ -429,6 +437,10 @@ struct Audio<'a> {
     loop_frame: u64,
 }
 
+// The second argument marks the first block of a repeated pass. Standalone
+// readers seek explicitly. Archive sources already implement native looping.
+type ReadSamples = Box<dyn FnMut(&mut [i16], bool) -> io::Result<()>>;
+
 impl<'a> Audio<'a> {
     fn prepare(
         entry: &'a PlaylistEntry,
@@ -499,19 +511,23 @@ impl<'a> Audio<'a> {
         })
     }
 
-    fn open(&self, frame: u64) -> io::Result<Box<dyn FnMut() -> io::Result<i16>>> {
+    fn open(&self, looping: bool) -> io::Result<ReadSamples> {
         match &self.input {
             Input::Archive(path, track) => {
-                let mut source = TrackSource::open_at(path, track, false, frame)?;
+                let mut source = TrackSource::open_at(path, track, looping, 0)?;
                 if source.channels() != self.channels || source.sample_rate() != self.rate {
                     return Err(io::Error::other(
                         "The archive audio format changed during export",
                     ));
                 }
-                Ok(Box::new(move || {
-                    source
-                        .next()
-                        .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+                if let TrackSource::Pcm(mut pcm) = source {
+                    return Ok(Box::new(move |block, _| pcm.read_samples(block)));
+                }
+                Ok(Box::new(move |block, _| {
+                    for sample in block {
+                        *sample = source.next().ok_or(io::ErrorKind::UnexpectedEof)?;
+                    }
+                    Ok(())
                 }))
             }
             Input::Wav(path) => {
@@ -523,20 +539,31 @@ impl<'a> Audio<'a> {
                 {
                     return Err(io::Error::other("The WAV source changed during export"));
                 }
-                reader.seek(frame as u32).map_err(io::Error::other)?;
-                let mut samples = reader.into_samples::<i16>();
-                Ok(Box::new(move || {
-                    samples
-                        .next()
-                        .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?
-                        .map_err(io::Error::other)
+                let loop_frame = self.loop_frame as u32;
+                Ok(Box::new(move |block, restart| {
+                    if restart {
+                        reader.seek(loop_frame)?;
+                    }
+                    let mut samples = reader.samples::<i16>();
+                    for sample in block {
+                        *sample = samples
+                            .next()
+                            .ok_or(io::ErrorKind::UnexpectedEof)?
+                            .map_err(io::Error::other)?;
+                    }
+                    Ok(())
                 }))
             }
             Input::Pcm(path) => {
                 let file = File::open(path)?;
                 let mut reader = BufReader::new(file);
-                reader.seek(SeekFrom::Start(frame * u64::from(self.channels) * 2))?;
-                Ok(Box::new(move || reader.read_i16::<LittleEndian>()))
+                let loop_offset = self.loop_frame * u64::from(self.channels) * 2;
+                Ok(Box::new(move |block, restart| {
+                    if restart {
+                        reader.seek(SeekFrom::Start(loop_offset))?;
+                    }
+                    reader.read_i16_into::<LittleEndian>(block)
+                }))
             }
         }
     }
@@ -867,6 +894,39 @@ mod tests {
                 2 * track.frames() - track.loop_frame().unwrap()
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires THBGM_TEST_COLLECTION with Touhou 6 and a MIDI instrument bank"]
+    fn exports_original_touhou_midi_with_native_loop() {
+        let root = PathBuf::from(std::env::var_os("THBGM_TEST_COLLECTION").unwrap());
+        let game = fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .find(|entry| entry.file_name().to_string_lossy().starts_with("Touhou 6 "))
+            .unwrap()
+            .path();
+        let archive = bgm::midi_archive(&game).unwrap();
+        let playlist = archive_playlist(&archive, None).unwrap();
+        let entry = &playlist[0];
+        let PlaylistEntry::Archive { track, .. } = entry else {
+            panic!("Expected a MIDI archive track")
+        };
+        let folder = Fixture::new();
+        let report = run(
+            std::slice::from_ref(entry),
+            folder.path(),
+            options(Format::Wav),
+            &AtomicBool::new(false),
+            &|_| {},
+        );
+        assert_eq!(report.written, 1, "{:?}", report.errors);
+        let mut output = hound::WavReader::open(folder.path().join("th06_01.wav")).unwrap();
+        assert_eq!(
+            u64::from(output.duration()),
+            2 * track.frames() - track.loop_frame().unwrap()
+        );
+        assert!(output.samples::<i16>().any(|sample| sample.unwrap() != 0));
     }
 
     #[test]

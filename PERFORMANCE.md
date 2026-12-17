@@ -1,5 +1,30 @@
 # CPU and memory audit
 
+## December 17, 2026 performance pass
+
+Windows release probes compared `c20f90a` with the updated player. Each figure below is the median of three runs per build. Each run used one warm-up and seven timed iterations. The second pair reversed the build order.
+
+| Workload | Before | After | Time saved |
+| --- | ---: | ---: | ---: |
+| Scan the 34-folder Touhou library | 10.63 ms | 3.24 ms | 69.5% |
+| Prepare the library queue after discovery | 235.41 ms | 230.40 ms | 2.1% |
+| Read 50 seconds of Ten Desires with Spirit World off | 35.18 ms | 22.19 ms | 36.9% |
+| Read the same track with Spirit World on | 56.83 ms | 38.39 ms | 32.5% |
+| Export three passes of the PCM track to WAV | 246.72 ms | 74.39 ms | 69.8% |
+| Paint 100 changes to a small overlay | 134.37 ms | 9.47 ms | 93.0% |
+
+Archive discovery uses directory entry types and checks metadata separately for links and unknown types. The game data reader extracts bit fields from buffered bytes. Queue preparation still loads every playlist, and its timing ranges overlapped.
+
+The audio probe opened `th13_01.wav` and hashed 4,410,000 interleaved samples per mode outside the Windows mixer. Both hashes matched the original build. The player now mixes stereo channels together and uses the exact 2:1 mapping when both the intro and loop lengths support it.
+
+Exports read PCM in blocks, apply gain only within the fade, and reuse the open source for repeated passes. In a separate Shuusou Gyoku test, exporting three passes of `sh01_01.mid` to WAV fell from **2,149 ms to 736 ms** (median of three warm exports per build). The MIDI loop uses the existing temporary PCM cache. Both export probes used a 2.5-second fade and produced matching file checksums across builds for each track.
+
+The renderer probe alternated adding and removing an 80 × 20 overlay on a 640 × 480 scene containing 22 text rows. It measured geometry comparison and software painting. The final pixel hashes matched. A fractional-DPI test also compares each incremental frame against a full repaint as a layer appears, its clipping rectangle moves, and the layer disappears.
+
+The Windows desktop benchmark ran twice per release in alternating pair order with four seconds per state. Each run verified playback, minimize and restore, 11 or 12 switches, and stop. CPU readings varied widely, including at idle. During switching, the sampled peak working set rose from 32.9–33.1 MiB to 37.2–37.4 MiB. Peak private commit was 9.53–9.58 MiB before and 9.45–9.48 MiB after. These short runs leave the cause of the working set difference unresolved.
+
+The release build, 53 standard tests and 12 installed-fixture tests passed. Four more tests require the PMDWin DLL, which was unavailable.
+
 ## December 13, 2026 re-audit
 
 The Windows release built from `cb33322` plus the working-tree Seihou changes is **7,699,456 bytes (7.34 MiB)**. It is 814,080 bytes (11.8%) larger than the 6,885,376-byte executable preserved from the earlier audit. The new executable's SHA-256 is `91f27780da42b98b3c0e128353bc5ff63dc2fecccb540f82f74a06be39c78686`. The comparison spans intervening library, search, and playback changes as well as the Seihou support. The release was built offline with Rust 1.100.1.

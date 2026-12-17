@@ -84,6 +84,8 @@ struct TouhouPlayerApp {
     export_dialog: ExportDialog,
     loaded_game: Option<PathBuf>,
     loaded_input: Option<GameSelection>,
+    midi_archive: Option<PathBuf>,
+    wav_soundtrack: Option<PathBuf>,
     open_game_dialog: bool,
     input_path: String,
     index_path: String,
@@ -159,6 +161,8 @@ struct OpenedGame {
     folder: Option<PathBuf>,
     playlist: Arc<[PlaylistEntry]>,
     durations: Vec<String>,
+    midi_archive: Option<PathBuf>,
+    wav_soundtrack: Option<PathBuf>,
 }
 
 struct PendingGame {
@@ -180,11 +184,40 @@ impl OpenedGame {
                     .map_or_else(|| "--:--".to_owned(), track_time)
             })
             .collect();
+        let midi_archive = playlist.first().and_then(|entry| {
+            let (game, _) = entry.original_key()?;
+            if !matches!(game.as_str(), "th06" | "th07" | "th08" | "th09")
+                || crate::new_classic::is_index(entry.path())
+            {
+                return None;
+            }
+            if matches!(entry, PlaylistEntry::Archive { track, .. } if track.is_touhou_midi()) {
+                Some(entry.path().to_owned())
+            } else {
+                bgm::midi_archive(folder.as_deref()?)
+            }
+        });
+        let wav_soundtrack = midi_archive.as_ref().and_then(|midi| {
+            let folder = folder.as_ref()?;
+            if !matches!(playlist.first(), Some(PlaylistEntry::Archive { track, .. }) if track.is_touhou_midi()) {
+                return Some(selection.path.clone());
+            }
+            let trial_bgm = folder.join("thbgm_tr.dat");
+            if midi.file_stem().is_some_and(|stem| stem.to_string_lossy().to_ascii_lowercase().ends_with("_tr")) && trial_bgm.is_file() {
+                return Some(trial_bgm);
+            }
+            if folder.join("bgm/th06_01.wav").is_file() || folder.join("th06_01.wav").is_file() {
+                return Some(folder.clone());
+            }
+            bgm::find_bgm_archive(folder).ok().flatten().filter(|path| path != midi)
+        });
         Self {
             selection,
             folder,
             playlist,
             durations,
+            midi_archive,
+            wav_soundtrack,
         }
     }
 
@@ -254,6 +287,8 @@ impl TouhouPlayerApp {
             folder,
             playlist,
             durations,
+            midi_archive,
+            wav_soundtrack,
         } = game;
         self.pending_game = None;
         self.duration_updates = None;
@@ -263,6 +298,8 @@ impl TouhouPlayerApp {
         }
         self.input_path = selection.path.to_string_lossy().into_owned();
         self.loaded_game = folder;
+        self.midi_archive = midi_archive;
+        self.wav_soundtrack = wav_soundtrack;
         self.current_index = selection.track;
         self.reveal_selection = true;
         self.loaded_input = Some(selection);
@@ -2057,6 +2094,31 @@ impl TouhouPlayerApp {
         if self.playlist.is_empty() {
             return;
         }
+        if let Some(midi) = &self.midi_archive {
+            let is_midi = matches!(self.playlist.first(), Some(PlaylistEntry::Archive { track, .. }) if track.is_touhou_midi());
+            let mut choice = None;
+            ui.horizontal(|ui| {
+                ui.label("Soundtrack");
+                if ui
+                    .add_enabled(
+                        self.wav_soundtrack.is_some(),
+                        egui::SelectableLabel::new(!is_midi, "WAV"),
+                    )
+                    .clicked()
+                    && is_midi
+                {
+                    choice = self.wav_soundtrack.clone();
+                }
+                if ui.selectable_label(is_midi, "MIDI").clicked() && !is_midi {
+                    choice = Some(midi.clone());
+                }
+            });
+            if let Some(path) = choice {
+                self.input_path = path.to_string_lossy().into_owned();
+                self.index_path.clear();
+                self.load_input(None);
+            }
+        }
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
             egui::Layout::right_to_left(egui::Align::Center),
@@ -2435,6 +2497,10 @@ impl TouhouPlayerApp {
                     let selected = if filter == BrowseFilter::All {
                         (this_game_only || self.loaded_game.as_ref() == Some(&game.folder))
                             && track == self.current_index
+                            && self.playlist.get(track).is_some_and(|current| {
+                                current.path() == entry.path()
+                                    && current.filename() == entry.filename()
+                            })
                     } else {
                         self.playback.playing.as_ref().is_some_and(|playing| {
                             let playing = &playing.entries[playing.index];
@@ -2619,9 +2685,15 @@ impl TouhouPlayerApp {
     fn play_indexed_track(&mut self, folder: PathBuf, entries: Arc<[PlaylistEntry]>, track: usize) {
         self.close_collection();
         self.index_path.clear();
+        let path = match entries.get(track) {
+            Some(PlaylistEntry::Archive { path, track, .. }) if track.is_touhou_midi() => {
+                path.to_path_buf()
+            }
+            _ => folder.clone(),
+        };
         self.set_playlist(OpenedGame::new(
             GameSelection {
-                path: folder.clone(),
+                path,
                 index_path: None,
                 track,
             },
@@ -3062,6 +3134,13 @@ fn track_title_layout(
     if let Some(theme) = entry.and_then(character_themes::subtitle) {
         label.append(
             &format!(" · {theme}"),
+            0.0,
+            egui::TextFormat::simple(font.clone(), ui.visuals().weak_text_color()),
+        );
+    }
+    if matches!(entry, Some(PlaylistEntry::Archive { track, .. }) if track.is_touhou_midi()) {
+        label.append(
+            " · MIDI",
             0.0,
             egui::TextFormat::simple(font.clone(), ui.visuals().weak_text_color()),
         );
@@ -4057,6 +4136,72 @@ mod tests {
         app.search_query = "lovestruck".to_owned();
         render(&mut app);
         assert_eq!(app.search_results.rows, [(0, 0)]);
+    }
+
+    #[test]
+    #[ignore = "requires THBGM_TEST_COLLECTION with Touhou 6 and 7"]
+    fn early_windows_soundtrack_selector_and_search_resolve_midi() {
+        let root = PathBuf::from(std::env::var_os("THBGM_TEST_COLLECTION").unwrap());
+        let folder = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .find(|entry| entry.file_name().to_string_lossy().starts_with("Touhou 7 "))
+            .unwrap()
+            .path();
+        let wav = OpenedGame::open(&folder.to_string_lossy(), "", 0).unwrap();
+        assert_eq!(wav.playlist[0].filename(), Some("th07_01.wav"));
+        let archive = wav.midi_archive.unwrap();
+        let midi = OpenedGame::open(&archive.to_string_lossy(), "", 0).unwrap();
+        assert_eq!(midi.playlist[0].filename(), Some("th07_01.mid"));
+        assert_eq!(midi.folder.as_ref(), Some(&folder));
+        let wav_path = midi.wav_soundtrack.unwrap();
+        assert_eq!(
+            OpenedGame::open(&wav_path.to_string_lossy(), "", 0)
+                .unwrap()
+                .playlist[0]
+                .filename(),
+            Some("th07_01.wav")
+        );
+        let index =
+            TrackIndex::build(vec![folder.clone()], &MusicRoom::default(), || true).unwrap();
+        let results = index.matches("th07_01.mid");
+        assert_eq!(results.len(), 1);
+        let (game, track) = results[0];
+        assert_eq!(index.game(game).entries[track].path(), archive);
+        let saved = SavedTrack::new(&midi.playlist[0], Some(&folder), None);
+        assert_eq!(
+            collections::resolve_tracks(&[saved], &[folder])[0]
+                .as_ref()
+                .unwrap()
+                .filename(),
+            Some("th07_01.mid")
+        );
+        for (game_folder, filename, count) in [
+            ("Touhou 8 - Imperishable Night", "th08_01.mid", 21),
+            ("Touhou 9 - Phantasmagoria of Flower View", "th09_00.mid", 7),
+        ] {
+            let folder = root.join(game_folder);
+            let wav = OpenedGame::open(&folder.to_string_lossy(), "", 0).unwrap();
+            let archive = wav.midi_archive.unwrap();
+            let midi = OpenedGame::open(&archive.to_string_lossy(), "", 0).unwrap();
+            assert_eq!(midi.playlist.len(), count);
+            assert_eq!(midi.playlist[0].filename(), Some(filename));
+            let index =
+                TrackIndex::build(vec![folder.clone()], &MusicRoom::default(), || true).unwrap();
+            assert_eq!(index.matches(filename).len(), 1);
+            if count == 21 {
+                let index = TrackIndex::for_game(folder, midi.playlist, &MusicRoom::default());
+                let route = ImperishableRoute::default();
+                let entries: Vec<_> = index
+                    .browse("", BrowseFilter::Route(route))
+                    .into_iter()
+                    .map(|(game, track)| index.game(game).entries[track].filename().unwrap())
+                    .collect();
+                assert_eq!(entries.len(), route.numbers().len());
+                assert_eq!(entries[0], "th08_00.mid");
+                assert!(entries.contains(&"th08_13b.mid"));
+            }
+        }
     }
 
     #[test]

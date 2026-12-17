@@ -128,6 +128,39 @@ impl GameData {
         else {
             return Ok(Vec::new());
         };
+        self.read_music_member(index, name)
+    }
+
+    pub(crate) fn midi_members(&self) -> Vec<(usize, String)> {
+        self.members
+            .iter()
+            .enumerate()
+            .filter_map(|(index, member)| {
+                let name = std::str::from_utf8(&member.name).ok()?;
+                let filename = name.rsplit(['/', '\\']).next()?;
+                let stem = filename.to_ascii_lowercase();
+                (stem.ends_with(".mid")
+                    && ["th06_", "th07_", "th08_", "th09_"]
+                        .iter()
+                        .any(|prefix| stem.starts_with(prefix)))
+                .then(|| (index, filename.to_owned()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn midi_member(&mut self, index: usize) -> io::Result<Vec<u8>> {
+        let name = self.members.get(index).ok_or_else(invalid)?.name.clone();
+        let name = std::str::from_utf8(&name).map_err(|_| invalid())?;
+        let mut bytes = self
+            .read_music_member(index, name)?
+            .into_iter()
+            .find(|bytes| bytes.starts_with(b"MThd"))
+            .ok_or_else(invalid)?;
+        repair_empty_key_signatures(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn read_music_member(&mut self, index: usize, name: &str) -> io::Result<Vec<Vec<u8>>> {
         let member = &self.members[index];
         let end = self
             .members
@@ -185,6 +218,44 @@ impl GameData {
                     .collect();
                 Ok(candidates)
             }
+        }
+    }
+}
+
+// TH08 and TH09 omit the two bytes of the key-signature meta event. The
+// games accept it, but midly stops parsing the rest of that track. Treat the
+// empty metadata as an empty text event, preserving its delta and byte count.
+fn repair_empty_key_signatures(bytes: &mut [u8]) -> io::Result<()> {
+    loop {
+        let (_, tracks) = midly::parse(bytes).map_err(|_| invalid())?;
+        let mut repair = None;
+        for track in tracks {
+            let mut track = track.map_err(|_| invalid())?;
+            while !track.unread().is_empty() {
+                let unread = track.unread();
+                match track.next() {
+                    Some(Ok(_)) => continue,
+                    _ => {}
+                }
+                let delta_bytes = unread
+                    .iter()
+                    .take(4)
+                    .position(|byte| byte & 0x80 == 0)
+                    .ok_or_else(invalid)?
+                    + 1;
+                if !unread[delta_bytes..].starts_with(&[0xff, 0x59, 0]) {
+                    return Err(invalid());
+                }
+                repair = Some(unread.as_ptr() as usize - bytes.as_ptr() as usize + delta_bytes + 1);
+                break;
+            }
+            if repair.is_some() {
+                break;
+            }
+        }
+        match repair {
+            Some(offset) => bytes[offset] = 0x01,
+            None => return Ok(()),
         }
     }
 }
@@ -292,22 +363,30 @@ fn decipher(data: &mut [u8], (mut key, step, block, limit): Cipher) {
 
 struct BitReader<'a> {
     data: &'a [u8],
-    bit: usize,
+    buffered: u64,
+    bits: usize,
 }
 
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, bit: 0 }
+        Self {
+            data,
+            buffered: 0,
+            bits: 0,
+        }
     }
 
     fn read(&mut self, width: usize) -> io::Result<usize> {
-        let mut value = 0;
-        for _ in 0..width {
-            let byte = self.data.get(self.bit / 8).ok_or_else(invalid)?;
-            value = (value << 1) | usize::from((byte >> (7 - self.bit % 8)) & 1);
-            self.bit += 1;
+        // Fields are MSB-first and at most 32 bits wide. Keep the unused
+        // low bits for the next field, including across byte boundaries.
+        while self.bits < width {
+            let (&byte, rest) = self.data.split_first().ok_or_else(invalid)?;
+            self.data = rest;
+            self.buffered = (self.buffered << 8) | u64::from(byte);
+            self.bits += 8;
         }
-        Ok(value)
+        self.bits -= width;
+        Ok(((self.buffered >> self.bits) & ((1u64 << width) - 1)) as usize)
     }
 
     fn packed_u32(&mut self) -> io::Result<usize> {
@@ -348,6 +427,31 @@ pub(crate) fn decompress(data: &[u8], size: usize) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repairs_empty_key_signature_before_note_events() {
+        let mut bytes = b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk\0\0\0\x10\0\xff\x59\0\0\x90\x3c\x64\x60\x80\x3c\0\0\xff\x2f\0".to_vec();
+        assert!(!crate::seihou::midi::has_notes(&bytes));
+        repair_empty_key_signatures(&mut bytes).unwrap();
+        assert!(crate::seihou::midi::has_notes(&bytes));
+    }
+
+    #[test]
+    fn reads_unaligned_archive_fields_through_the_last_bit() {
+        let data = [0xb6, 0x8d, 0xea, 0x28, 0x1f, 0xc3];
+        let mut reader = BitReader::new(&data);
+        let mut bits = data
+            .iter()
+            .flat_map(|byte| (0..8).rev().map(move |i| (byte >> i) & 1));
+        for width in [1, 32, 13, 2] {
+            let expected = bits
+                .by_ref()
+                .take(width)
+                .fold(0usize, |v, bit| (v << 1) | usize::from(bit));
+            assert_eq!(reader.read(width).unwrap(), expected);
+        }
+        assert!(reader.read(1).is_err());
+    }
 
     #[test]
     fn decodes_the_encrypted_pbgz_member_table() {

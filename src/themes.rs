@@ -145,6 +145,9 @@ pub fn aliases(key: (&str, &str)) -> &'static str {
 }
 
 pub fn edition(entry: &PlaylistEntry) -> Option<&'static str> {
+    if matches!(entry, PlaylistEntry::Archive { track, .. } if track.is_touhou_midi()) {
+        return Some("MIDI soundtrack");
+    }
     if !crate::new_classic::is_index(entry.path()) {
         return None;
     }

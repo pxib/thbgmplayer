@@ -66,6 +66,23 @@ fn game_entries(folder: &Path) -> io::Result<Vec<PlaylistEntry>> {
     }
 }
 
+fn midi_entries(folder: &Path, entries: &[PlaylistEntry]) -> Vec<PlaylistEntry> {
+    let Some(entry) = entries.first() else {
+        return Vec::new();
+    };
+    if matches!(entry, PlaylistEntry::Archive { track, .. } if track.is_touhou_midi())
+        || crate::new_classic::is_index(entry.path())
+        || !entry
+            .original_key()
+            .is_some_and(|(game, _)| matches!(game.as_str(), "th06" | "th07" | "th08" | "th09"))
+    {
+        return Vec::new();
+    }
+    crate::bgm::midi_archive(folder)
+        .and_then(|path| archive_playlist(&path, None).ok())
+        .unwrap_or_default()
+}
+
 pub fn library_queue(
     folders: Vec<PathBuf>,
     keep_going: impl Fn() -> bool,
@@ -76,7 +93,9 @@ pub fn library_queue(
             return None;
         }
         if let Ok(entries) = game_entries(&folder) {
+            let midi = midi_entries(&folder, &entries);
             queue.extend(entries);
+            queue.extend(midi);
         }
     }
     Some(queue)
@@ -104,7 +123,11 @@ impl IndexedGame {
         music_room: &MusicRoom,
     ) -> Self {
         let entries = entries.into();
-        let name = game_label(&folder).into_owned();
+        let mut name = game_label(&folder).into_owned();
+        if matches!(entries.first(), Some(PlaylistEntry::Archive { track, .. }) if track.is_touhou_midi())
+        {
+            name.push_str(" · MIDI");
+        }
         let original_name = folder
             .file_name()
             .unwrap_or(folder.as_os_str())
@@ -122,12 +145,28 @@ impl IndexedGame {
                     if let Some(version) = themes::version_for(key) {
                         versions.push((index, version));
                     }
-                    context.role = music_context::role(&game, &track);
+                    // Early Windows archives use internal filenames that do not
+                    // always match the Music Room's stage order.
+                    let slot = match entry {
+                        PlaylistEntry::Archive { track, .. }
+                            if matches!(game.as_str(), "th07" | "th08") =>
+                        {
+                            track.music_room_number
+                        }
+                        _ => None,
+                    };
+                    let role_track = slot.map(|number| format!("{game}_{number:02}"));
+                    context.role =
+                        music_context::role(&game, role_track.as_deref().unwrap_or(&track));
                     context.character = character_themes::for_track(&game, &track, entry.name());
                     if game == "th08" {
-                        context.th08_number = track
-                            .strip_prefix("th08_")
-                            .and_then(|slot| slot.parse().ok());
+                        context.th08_number = slot
+                            .and_then(|number| u8::try_from(number).ok())
+                            .or_else(|| {
+                                track
+                                    .strip_prefix("th08_")
+                                    .and_then(|slot| slot.parse().ok())
+                            });
                     }
                     translated_titles = music_room.titles(entry, &game, &track);
                     themes::aliases(key)
@@ -196,9 +235,17 @@ impl TrackIndex {
             }
             match game_entries(&folder) {
                 Ok(entries) if !entries.is_empty() => {
-                    index
-                        .games
-                        .push(IndexedGame::with_music_room(folder, entries, music_room));
+                    let midi = midi_entries(&folder, &entries);
+                    index.games.push(IndexedGame::with_music_room(
+                        folder.clone(),
+                        entries,
+                        music_room,
+                    ));
+                    if !midi.is_empty() {
+                        index
+                            .games
+                            .push(IndexedGame::with_music_room(folder, midi, music_room));
+                    }
                 }
                 _ => index.unavailable_games += 1,
             }

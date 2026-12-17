@@ -9,17 +9,47 @@ pub(super) fn changed_rows(
     scale: f32,
     height: usize,
 ) -> Range<usize> {
-    if previous.len() != current.len() {
-        return 0..height;
-    }
     let mut rows = height..0;
+    if previous.len() != current.len() {
+        // Opening a tooltip or menu can add a mesh anywhere in paint order.
+        // Only the region occupied by the unmatched meshes needs repainting.
+        let same = |(a, b): (&ClippedPrimitive, &ClippedPrimitive)| {
+            a.clip_rect == b.clip_rect
+                && matches!((&a.primitive, &b.primitive), (Primitive::Mesh(a), Primitive::Mesh(b)) if a == b)
+        };
+        let prefix = previous
+            .iter()
+            .zip(current)
+            .take_while(|&pair| same(pair))
+            .count();
+        let previous = &previous[prefix..];
+        let current = &current[prefix..];
+        let suffix = previous
+            .iter()
+            .rev()
+            .zip(current.iter().rev())
+            .take_while(|&pair| same(pair))
+            .count();
+        for item in previous[..previous.len() - suffix]
+            .iter()
+            .chain(&current[..current.len() - suffix])
+        {
+            let Primitive::Mesh(mesh) = &item.primitive else {
+                return 0..height;
+            };
+            include_mesh_rows(&mut rows, mesh, item.clip_rect, scale, height);
+        }
+        return rows.start.min(rows.end)..rows.end;
+    }
     for (before, after) in previous.iter().zip(current) {
         let (Primitive::Mesh(old), Primitive::Mesh(new)) = (&before.primitive, &after.primitive)
         else {
             return 0..height;
         };
         if before.clip_rect != after.clip_rect || old.texture_id != new.texture_id {
-            return 0..height;
+            include_mesh_rows(&mut rows, old, before.clip_rect, scale, height);
+            include_mesh_rows(&mut rows, new, after.clip_rect, scale, height);
+            continue;
         }
         if old == new {
             continue;
@@ -59,6 +89,24 @@ pub(super) fn changed_rows(
         }
     }
     rows.start.min(rows.end)..rows.end
+}
+
+fn include_mesh_rows(
+    rows: &mut Range<usize>,
+    mesh: &egui::Mesh,
+    clip: egui::Rect,
+    scale: f32,
+    height: usize,
+) {
+    let bounds = mesh.calc_bounds();
+    let top = ((bounds.min.y * scale).floor() as usize).max((clip.min.y * scale).round() as usize);
+    let bottom = ((bounds.max.y * scale).ceil() as usize)
+        .min((clip.max.y * scale).round() as usize)
+        .min(height);
+    if top < bottom {
+        rows.start = rows.start.min(top);
+        rows.end = rows.end.max(bottom);
+    }
 }
 
 #[derive(Default)]
@@ -136,7 +184,7 @@ impl Painter {
             }
             for indices in mesh.indices.as_chunks::<3>().0 {
                 let vertices = indices.map(|index| mesh.vertices[index as usize]);
-                if let Some(triangle) = Triangle::new(vertices, scale, clip) {
+                if let Some(triangle) = Triangle::new(vertices, scale, clip, &rows) {
                     triangle.paint(texture, width, pixels, &rows);
                 }
             }
@@ -302,7 +350,12 @@ struct Triangle {
 }
 
 impl Triangle {
-    fn new(mut vertices: [Vertex; 3], scale: f32, clip: Bounds) -> Option<Self> {
+    fn new(
+        mut vertices: [Vertex; 3],
+        scale: f32,
+        clip: Bounds,
+        rows: &Range<usize>,
+    ) -> Option<Self> {
         let [a, b, c] = vertices.map(|v| Pos2::new(v.pos.x * scale, v.pos.y * scale));
         let bounds = Bounds {
             left: (a.x.min(b.x).min(c.x).floor() as usize).max(clip.left),
@@ -310,7 +363,8 @@ impl Triangle {
             right: (a.x.max(b.x).max(c.x).ceil() as usize).min(clip.right),
             bottom: (a.y.max(b.y).max(c.y).ceil() as usize).min(clip.bottom),
         };
-        if bounds.left >= bounds.right || bounds.top >= bounds.bottom {
+        if bounds.left >= bounds.right || bounds.top.max(rows.start) >= bounds.bottom.min(rows.end)
+        {
             return None;
         }
         // Local coordinates keep edge equations precise on large and scaled displays.
@@ -503,6 +557,35 @@ mod tests {
             painter.paint(&current, 1.5, 12, &mut reference, 0..12);
             assert_eq!(pixels, reference);
             previous = current;
+        }
+
+        // Insert a mesh between two unchanged layers, then remove it. Its
+        // clipped edge rounds differently than its vertex bounds at this DPI.
+        let background = previous[0].clone();
+        let rect = Rect::from_min_max(pos2(1.0, 0.0), pos2(7.0, 8.0));
+        let mut mesh = egui::Mesh::with_texture(texture);
+        mesh.add_colored_rect(rect, Color32::from_gray(128));
+        let overlay = ClippedPrimitive {
+            clip_rect: Rect::from_min_max(pos2(0.0, 2.4), pos2(8.0, 4.4)),
+            primitive: Primitive::Mesh(mesh),
+        };
+        let mut foreground = overlay.clone();
+        foreground.clip_rect = Rect::from_min_max(pos2(0.0, 3.0), pos2(4.0, 6.0));
+        let base = [background.clone(), foreground.clone()];
+        let expanded = [background, overlay, foreground];
+        painter.paint(&base, 1.5, 12, &mut pixels, 0..12);
+        let mut moved = expanded.clone();
+        moved[1].clip_rect = moved[1].clip_rect.translate(egui::vec2(0.0, 1.0));
+        for (before, after, expected) in [
+            (&base[..], &expanded[..], 4..7),
+            (&expanded[..], &moved[..], 4..8),
+            (&moved[..], &base[..], 5..8),
+        ] {
+            let rows = changed_rows(before, after, 1.5, 12);
+            assert_eq!(rows, expected);
+            painter.paint(after, 1.5, 12, &mut pixels, rows);
+            painter.paint(after, 1.5, 12, &mut reference, 0..12);
+            assert_eq!(pixels, reference);
         }
     }
 

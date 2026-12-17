@@ -1,8 +1,8 @@
 use crate::{bgm::Track, game_data, pcm_cache::PcmCache};
 use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
 use encoding_rs::SHIFT_JIS;
-use fluidsynth_rs::{Settings, Synth};
-use midly::{MetaMessage, Smf, Timing, TrackEventKind};
+use fluidsynth_rs::{BankSelect, Settings, Synth};
+use midly::{MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
 use rodio::Source;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -12,27 +12,41 @@ use std::time::Duration;
 pub(crate) const RATE: u32 = 44_100;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Member {
-    offset: u64,
-    packed: u64,
-    size: usize,
+pub(crate) enum Member {
+    Seihou {
+        offset: u64,
+        packed: u64,
+        size: usize,
+    },
+    Touhou(usize),
 }
 
 impl Member {
-    fn read(self, file: &mut File) -> io::Result<Vec<u8>> {
-        const LIMIT: usize = 1024 * 1024;
-        if self.size > LIMIT || self.packed > LIMIT as u64 {
-            return Err(super::invalid("Oversized Shuusou Gyoku MIDI member"));
+    fn read(self, path: &Path) -> io::Result<Vec<u8>> {
+        match self {
+            Self::Touhou(index) => game_data::GameData::open(path)?.midi_member(index),
+            Self::Seihou {
+                offset,
+                packed,
+                size,
+            } => read_seihou(&mut File::open(path)?, offset, packed, size),
         }
-        file.seek(SeekFrom::Start(self.offset))?;
-        let mut packed = vec![0; self.packed as usize];
-        file.read_exact(&mut packed)?;
-        let bytes = game_data::decompress(&packed, self.size)?;
-        if bytes.len() != self.size {
-            return Err(super::invalid("Truncated Shuusou Gyoku MIDI member"));
-        }
-        Ok(bytes)
     }
+}
+
+fn read_seihou(file: &mut File, offset: u64, packed: u64, size: usize) -> io::Result<Vec<u8>> {
+    const LIMIT: usize = 1024 * 1024;
+    if size > LIMIT || packed > LIMIT as u64 {
+        return Err(super::invalid("Oversized Shuusou Gyoku MIDI member"));
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut packed = vec![0; packed as usize];
+    file.read_exact(&mut packed)?;
+    let bytes = game_data::decompress(&packed, size)?;
+    if bytes.len() != size {
+        return Err(super::invalid("Truncated Shuusou Gyoku MIDI member"));
+    }
+    Ok(bytes)
 }
 
 pub(super) fn load_tracks(path: &Path) -> io::Result<Vec<Track>> {
@@ -59,14 +73,14 @@ pub(super) fn load_tracks(path: &Path) -> io::Result<Vec<Track>> {
             .checked_sub(offset)
             .filter(|_| offset >= 12 + count as u64 * 12 && end <= length)
             .ok_or_else(|| super::invalid("Invalid Shuusou Gyoku MIDI member offset"))?;
-        let member = Member {
+        let member = Member::Seihou {
             offset,
             packed,
             size,
         };
-        let bytes = member.read(&mut file)?;
-        let metadata = metadata(&bytes, index)?;
-        let mut track = Track::seihou_midi(
+        let bytes = read_seihou(&mut file, offset, packed, size)?;
+        let metadata = metadata(&bytes, ORIGINAL_LOOPS.get(index).copied(), false)?;
+        let mut track = Track::midi(
             format!("sh01_{:02}.mid", index + 1),
             member,
             metadata.frames,
@@ -78,16 +92,44 @@ pub(super) fn load_tracks(path: &Path) -> io::Result<Vec<Track>> {
     Ok(tracks)
 }
 
+pub(crate) fn touhou_tracks(data: &mut game_data::GameData) -> io::Result<Vec<Track>> {
+    let mut tracks = Vec::new();
+    for (index, name) in data.midi_members() {
+        let bytes = data.midi_member(index)?;
+        if !has_notes(&bytes) {
+            continue;
+        }
+        let metadata = metadata(&bytes, None, true)
+            .map_err(|error| super::invalid(&format!("{name}: {error}")))?;
+        let mut track = Track::midi(
+            name,
+            Member::Touhou(index),
+            metadata.frames,
+            metadata.loop_points,
+        )?;
+        track.title = metadata.title;
+        tracks.push(track);
+    }
+    tracks.sort_by_key(|track| track.name.to_ascii_lowercase());
+    Ok(tracks)
+}
+
+pub(crate) fn has_notes(bytes: &[u8]) -> bool {
+    Smf::parse(bytes).is_ok_and(|score| score.tracks.iter().flatten().any(|event| {
+        matches!(event.kind, TrackEventKind::Midi { message: MidiMessage::NoteOn { vel, .. }, .. } if vel.as_int() > 0)
+    }))
+}
+
 struct Metadata {
     title: Option<String>,
     frames: u64,
     loop_points: Option<(u64, u64)>,
 }
 
-fn metadata(bytes: &[u8], index: usize) -> io::Result<Metadata> {
+fn metadata(bytes: &[u8], original_loop: Option<(u64, u64)>, touhou: bool) -> io::Result<Metadata> {
     let score = Smf::parse(bytes).map_err(|error| super::invalid(&error.to_string()))?;
     let Timing::Metrical(division) = score.header.timing else {
-        return Err(super::invalid("Expected a beat-based Shuusou Gyoku MIDI"));
+        return Err(super::invalid("Expected a beat-based MIDI"));
     };
     if division.as_int() == 0 {
         return Err(super::invalid("Invalid MIDI tick division"));
@@ -95,6 +137,8 @@ fn metadata(bytes: &[u8], index: usize) -> io::Result<Metadata> {
     let mut title = None;
     let mut tempos = Vec::new();
     let mut last = 0;
+    let mut loop_start = None;
+    let mut loop_end = None;
     for track in &score.tracks {
         let mut tick = 0u64;
         for event in track {
@@ -110,6 +154,18 @@ fn metadata(bytes: &[u8], index: usize) -> io::Result<Metadata> {
                 TrackEventKind::Meta(MetaMessage::Tempo(tempo)) => {
                     tempos.push((tick, u64::from(tempo.as_int().max(1))));
                 }
+                TrackEventKind::Midi {
+                    message: MidiMessage::Controller { controller, value },
+                    ..
+                } if touhou && value.as_int() == 0 => match controller.as_int() {
+                    2 => {
+                        loop_start = Some(tick);
+                    }
+                    4 => {
+                        loop_end = Some(tick);
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -129,16 +185,19 @@ fn metadata(bytes: &[u8], index: usize) -> io::Result<Metadata> {
         let divisor = u128::from(division.as_int()) * 1_000_000;
         ((elapsed * u128::from(RATE) + divisor / 2) / divisor) as u64
     };
-    let frames = frame_at(last);
+    let loop_points =
+        original_loop
+            .or_else(|| loop_start.zip(loop_end))
+            .and_then(|(start, end)| {
+                (start < end && end <= last).then(|| (frame_at(start), frame_at(end)))
+            });
+    let frames = loop_points.map_or_else(|| frame_at(last) + u64::from(RATE), |(_, end)| end);
     if frames == 0 || frames > u64::from(RATE) * 20 * 60 {
-        return Err(super::invalid("Invalid Shuusou Gyoku MIDI duration"));
+        return Err(super::invalid(&format!("Invalid MIDI duration ({frames} frames, last tick {last}, loop {loop_start:?}..{loop_end:?})")));
     }
-    let loop_points = ORIGINAL_LOOPS.get(index).and_then(|&(start, end)| {
-        (start < end && end <= last).then(|| (frame_at(start), frame_at(end)))
-    });
     Ok(Metadata {
         title,
-        frames: frames + u64::from(RATE),
+        frames,
         loop_points,
     })
 }
@@ -160,7 +219,7 @@ fn instrument_bank(path: &Path) -> io::Result<PathBuf> {
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        "Shuusou Gyoku needs a General MIDI bank. Set THBGM_MIDI_BANK to an SF2 or DLS file.",
+        "MIDI playback needs an instrument bank. Set THBGM_MIDI_BANK to an SF2 or DLS file.",
     ))
 }
 
@@ -186,10 +245,22 @@ impl MidiSource {
         repeat: Option<u64>,
         frame: u64,
     ) -> io::Result<Self> {
-        let bytes = member.read(&mut File::open(path)?)?;
+        let bytes = member.read(path)?;
         let bank = instrument_bank(path)?;
+        // Microsoft's GM bank has no GS melodic variation banks. Use the
+        // base GM programs so notes with SC-88Pro bank selections still sound.
+        let bank_select = if matches!(member, Member::Touhou(_))
+            && bank
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("gm.dls"))
+        {
+            BankSelect::Gm
+        } else {
+            BankSelect::Gs
+        };
         let mut synth = Synth::new(Settings {
             sample_rate: RATE as f32,
+            bank_select,
             ..Settings::default()
         });
         synth.load_soundfont_file(&bank).map_err(|error| {
@@ -336,3 +407,27 @@ const ORIGINAL_LOOPS: &[(u64, u64)] = &[
     (86401, 101761),
     (961, 43201),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touhou_loop_uses_midi_controller_ticks_and_ignores_trailing_events() {
+        // 96 ticks per beat, with a tempo change to 1 second per beat at the loop start.
+        let events = [
+            0, 0x90, 60, 100, 96, 0xb0, 2, 0, 0, 0xff, 0x51, 3, 0x0f, 0x42, 0x40, 96, 0x80, 60, 0,
+            0, 0xb0, 4, 0, 96, 0xff, 0x2f, 0,
+        ];
+        let mut bytes = b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk".to_vec();
+        bytes.extend_from_slice(&(events.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&events);
+        assert!(has_notes(&bytes));
+        let info = metadata(&bytes, None, true).unwrap();
+        assert_eq!(info.loop_points, Some((22_050, 66_150)));
+        assert_eq!(info.frames, 66_150);
+
+        let empty = b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk\0\0\0\x04\0\xff\x2f\0";
+        assert!(!has_notes(empty));
+    }
+}
