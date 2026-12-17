@@ -4,6 +4,8 @@
     [ValidateRange(1, 100)] [int]$Trials = 3,
     [switch]$Tray,
     [switch]$PrivateWorkingSet,
+    [string]$WorkingSetDetailCsv,
+    [ValidateRange(0, 10000)] [int]$SwitchCount = 0,
     [switch]$StartupLatency,
     [switch]$HiddenWindow,
     [ValidateSet('Mouse', 'Automation')] [string]$StartupTrigger = 'Mouse',
@@ -14,6 +16,9 @@
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+if ($WorkingSetDetailCsv -and -not ('WorkingSetSnapshot' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot 'WorkingSetSnapshot.cs')
+}
 if (-not ('PerfWindow' -as [type])) {
     Add-Type @"
 using System;
@@ -328,9 +333,25 @@ function Measure-State($process, $name, $trial, [scriptblock]$action, [scriptblo
         $private += $process.PrivateMemorySize64 / 1MB
         $working += $process.WorkingSet64 / 1MB
         $steps++
-    } while ($clock.Elapsed.TotalSeconds -lt $Seconds)
+    } while ($(if ($action -and $SwitchCount) { $steps -lt $SwitchCount } else { $clock.Elapsed.TotalSeconds -lt $Seconds }))
     $elapsed = $clock.Elapsed.TotalSeconds
     $cpuMs = $process.TotalProcessorTime.TotalMilliseconds - $cpu
+    if ($WorkingSetDetailCsv) {
+        $process.Refresh()
+        $snapshotWorkingSet = $process.WorkingSet64
+        $snapshotPrivateCommit = $process.PrivateMemorySize64
+        $data = [WorkingSetSnapshot]::Detail($process.Handle, $process.MainModule.BaseAddress.ToInt64(), "$runPath\player.exe")
+        $data.GetEnumerator() | ForEach-Object {
+            [pscustomobject]@{
+                Trial = $trial
+                Scenario = $name
+                Area = $_.Key
+                Bytes = $_.Value
+                SnapshotWorkingSet = $snapshotWorkingSet
+                SnapshotPrivateCommit = $snapshotPrivateCommit
+            }
+        } | Export-Csv -LiteralPath $WorkingSetDetailCsv -NoTypeInformation -Append
+    }
     $privateResident = if ($PrivateWorkingSet) {
         $counters = (Get-Counter '\Process(player*)\ID Process', '\Process(player*)\Working Set - Private' -MaxSamples 1).CounterSamples
         $instance = ($counters | Where-Object {

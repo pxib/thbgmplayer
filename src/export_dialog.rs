@@ -209,13 +209,23 @@ impl ExportDialog {
             egui::ComboBox::from_id_source("audio_export_format")
                 .selected_text(self.format.label())
                 .show_ui(ui, |ui| {
-                    for format in [Format::Wav, Format::Flac, Format::Mp3] {
+                    for format in [
+                        Format::Wav,
+                        Format::Flac,
+                        Format::Mp3,
+                        Format::Ogg,
+                        Format::Opus,
+                        Format::Aac,
+                        Format::Aiff,
+                        Format::Alac,
+                        Format::WavPack,
+                    ] {
                         ui.selectable_value(&mut self.format, format, format.label());
                     }
                 });
             ui.end_row();
-            if self.format == Format::Mp3 {
-                ui.label("MP3 bitrate");
+            if self.format.has_bitrate() {
+                ui.label(format!("{} bitrate", self.format.label()));
                 egui::ComboBox::from_id_source("audio_export_bitrate")
                     .selected_text(format!("{} kbps", self.bitrate))
                     .show_ui(ui, |ui| {

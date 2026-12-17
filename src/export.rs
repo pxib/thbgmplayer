@@ -21,6 +21,12 @@ pub enum Format {
     Wav,
     Flac,
     Mp3,
+    Ogg,
+    Opus,
+    Aac,
+    Aiff,
+    Alac,
+    WavPack,
 }
 
 impl Format {
@@ -29,7 +35,30 @@ impl Format {
             Self::Wav => "WAV",
             Self::Flac => "FLAC",
             Self::Mp3 => "MP3",
+            Self::Ogg => "OGG",
+            Self::Opus => "Opus",
+            Self::Aac => "AAC",
+            Self::Aiff => "AIFF",
+            Self::Alac => "ALAC",
+            Self::WavPack => "WavPack",
         }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Wav => "wav",
+            Self::Flac => "flac",
+            Self::Mp3 => "mp3",
+            Self::Ogg => "ogg",
+            Self::Opus => "opus",
+            Self::Aac | Self::Alac => "m4a",
+            Self::Aiff => "aiff",
+            Self::WavPack => "wv",
+        }
+    }
+
+    pub fn has_bitrate(self) -> bool {
+        matches!(self, Self::Mp3 | Self::Ogg | Self::Opus | Self::Aac)
     }
 }
 
@@ -140,7 +169,7 @@ fn run(
             break;
         }
         let stem = filename_stem(entry);
-        let extension = options.format.label().to_ascii_lowercase();
+        let extension = options.format.extension();
         let destination = (1..)
             .map(|number| {
                 let name = if number == 1 {
@@ -621,6 +650,12 @@ enum Encoder {
     Wav(hound::WavWriter<BufWriter<File>>),
     Flac(Flac),
     Mp3(Flac),
+    Ogg(Flac),
+    Opus(Flac),
+    Aac(Flac),
+    Aiff(Flac),
+    Alac(Flac),
+    WavPack(Flac),
 }
 
 impl Encoder {
@@ -661,6 +696,59 @@ impl Encoder {
             Format::Mp3 => {
                 Flac::new_mp3(scratch, output, audio.channels, audio.rate, bitrate).map(Self::Mp3)
             }
+            Format::Ogg => {
+                Flac::new_ogg(scratch, output, audio.channels, audio.rate, bitrate).map(Self::Ogg)
+            }
+            Format::Opus => Flac::new_custom(
+                scratch,
+                output,
+                audio.channels,
+                audio.rate,
+                "libopus",
+                "opus",
+                Some(bitrate),
+            )
+            .map(Self::Opus),
+            Format::Aac => Flac::new_custom(
+                scratch,
+                output,
+                audio.channels,
+                audio.rate,
+                "aac",
+                "ipod",
+                Some(bitrate),
+            )
+            .map(Self::Aac),
+            Format::Aiff => Flac::new_custom(
+                scratch,
+                output,
+                audio.channels,
+                audio.rate,
+                "pcm_s16be",
+                "aiff",
+                None,
+            )
+            .map(Self::Aiff),
+            Format::Alac => Flac::new_custom(
+                scratch,
+                output,
+                audio.channels,
+                audio.rate,
+                "alac",
+                "ipod",
+                None,
+            )
+            .map(Self::Alac),
+            Format::WavPack => Flac::new_custom(
+                scratch,
+                output,
+                audio.channels,
+                audio.rate,
+                "wavpack",
+                "wv",
+                None,
+            )
+            .map(Self::WavPack),
         }
     }
 
@@ -673,7 +761,14 @@ impl Encoder {
                 }
                 block.flush().map_err(io::Error::other)
             }
-            Self::Flac(flac) | Self::Mp3(flac) => {
+            Self::Flac(flac)
+            | Self::Mp3(flac)
+            | Self::Ogg(flac)
+            | Self::Opus(flac)
+            | Self::Aac(flac)
+            | Self::Aiff(flac)
+            | Self::Alac(flac)
+            | Self::WavPack(flac) => {
                 flac.bytes.resize(samples.len() * 2, 0);
                 LittleEndian::write_i16_into(samples, &mut flac.bytes);
                 flac.child
@@ -691,6 +786,12 @@ impl Encoder {
             Self::Wav(writer) => writer.finalize().map_err(io::Error::other),
             Self::Flac(mut flac) => flac.finish(cancel),
             Self::Mp3(mut flac) => flac.finish(cancel),
+            Self::Ogg(mut flac) => flac.finish(cancel),
+            Self::Opus(mut flac) => flac.finish(cancel),
+            Self::Aac(mut flac) => flac.finish(cancel),
+            Self::Aiff(mut flac) => flac.finish(cancel),
+            Self::Alac(mut flac) => flac.finish(cancel),
+            Self::WavPack(mut flac) => flac.finish(cancel),
         }
     }
 }
@@ -703,7 +804,7 @@ struct Flac {
 
 impl Flac {
     fn new(scratch: &Scratch, output: PathBuf, channels: u16, rate: u32) -> io::Result<Self> {
-        Self::new_encoded(scratch, output, channels, rate, "flac", None)
+        Self::new_encoded(scratch, output, channels, rate, "flac", "flac", None)
     }
 
     fn new_mp3(
@@ -713,7 +814,45 @@ impl Flac {
         rate: u32,
         bitrate: u16,
     ) -> io::Result<Self> {
-        Self::new_encoded(scratch, output, channels, rate, "libmp3lame", Some(bitrate))
+        Self::new_encoded(
+            scratch,
+            output,
+            channels,
+            rate,
+            "libmp3lame",
+            "mp3",
+            Some(bitrate),
+        )
+    }
+
+    fn new_ogg(
+        scratch: &Scratch,
+        output: PathBuf,
+        channels: u16,
+        rate: u32,
+        bitrate: u16,
+    ) -> io::Result<Self> {
+        Self::new_encoded(
+            scratch,
+            output,
+            channels,
+            rate,
+            "libvorbis",
+            "ogg",
+            Some(bitrate),
+        )
+    }
+
+    fn new_custom(
+        scratch: &Scratch,
+        output: PathBuf,
+        channels: u16,
+        rate: u32,
+        codec: &str,
+        muxer: &str,
+        bitrate: Option<u16>,
+    ) -> io::Result<Self> {
+        Self::new_encoded(scratch, output, channels, rate, codec, muxer, bitrate)
     }
 
     fn new_encoded(
@@ -722,6 +861,7 @@ impl Flac {
         channels: u16,
         rate: u32,
         codec: &str,
+        muxer: &str,
         bitrate: Option<u16>,
     ) -> io::Result<Self> {
         let log = scratch.path.join("ffmpeg.log");
@@ -745,7 +885,7 @@ impl Flac {
             command.args(["-b:a", &format!("{bitrate}k")]);
         }
         command
-            .args(["-f", if codec == "flac" { "flac" } else { "mp3" }])
+            .args(["-f", muxer])
             .arg(output)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -757,7 +897,7 @@ impl Flac {
         }
         let child = command.spawn().map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
-                io::Error::other("FLAC export requires FFmpeg on PATH")
+                io::Error::other("Compressed audio export requires FFmpeg on PATH")
             } else {
                 error
             }
@@ -775,9 +915,9 @@ impl Flac {
             let _ = file.take(8192).read_to_string(&mut log);
         }
         if log.trim().is_empty() {
-            io::Error::other(format!("FLAC encoder failed: {error}"))
+            io::Error::other(format!("Audio encoder failed: {error}"))
         } else {
-            io::Error::other(format!("FLAC encoder failed: {}", log.trim()))
+            io::Error::other(format!("Audio encoder failed: {}", log.trim()))
         }
     }
 

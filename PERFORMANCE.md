@@ -25,6 +25,35 @@ The Windows desktop benchmark ran twice per release in alternating pair order wi
 
 The release build, 53 standard tests and 12 installed-fixture tests passed. Four more tests require the PMDWin DLL, which was unavailable.
 
+### Total working-set follow-up
+
+The earlier switching result of 32.9–33.1 MiB before and 37.2–37.4 MiB after was revisited using the preserved `c20f90a` release (`target/perf/dec17-pass/original-player.exe`, SHA-256 `1c5823eaec5cf25635fcb2a0f54c6de5e13c803a59d3700466871f5fe47efcc5`) and the release including the MIDI changes (SHA-256 `a7f0d97f20a091f241e257e7e323bc681a9efb14642b64efa2e347314927a794`).
+
+Three fresh-launch pairs ran in before/after, after/before, before/after order. Both builds used the same isolated 24-track PCM fixture and four seconds per state. On this desktop, every switching sample completed two UI Automation-verified switches. The total working set and private commit columns are medians of sampled peaks. Private resident and executable image columns are medians of the page snapshots at the end of each state.
+
+| Scenario | Total working set before → after (MiB) | Private commit before → after (MiB) | Private resident before → after (MiB) | Shareable main executable pages before → after (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Idle | 37.32 → 37.37 | 10.49 → 10.38 | 8.75 → 8.78 | 2.754 → 2.762 |
+| Playing | 40.05 → 40.07 | 11.10 → 11.15 | 9.32 → 9.32 | 2.988 → 2.992 |
+| Minimized | 37.70 → 37.62 | 8.71 → 8.76 | 6.95 → 6.87 | 3.000 → 3.000 |
+| Switching | 40.36 → 40.53 | 11.50 → 11.61 | 9.56 → 9.73 | 3.027 → 3.035 |
+| Stopped | 40.44 → 40.45 | 11.46 → 11.45 | 9.63 → 9.51 | 3.047 → 3.059 |
+
+The 4 MiB increase did not recur. Across the three pairs, switching peak differences were +0.35, +0.05 and −0.12 MiB. The median increase of 0.17 MiB is almost entirely private resident pages, and peak private commit increased by 0.11 MiB. The main executable grew by 90.5 KiB on disk, and resident executable pages during switching increased by 8 KiB at the median. The difference in absolute working-set levels and verified switch counts between audit runs makes direct comparison of the older and newer absolute figures inappropriate.
+
+A fourth pair forced exactly 12 verified track switches, matching the higher switch count of the original audit. Switching peak working set decreased from 40.67 to 40.61 MiB, peak private commit from 11.74 to 11.69 MiB, and end-of-state private residency from 9.891 to 9.793 MiB. Shareable executable pages rose from 3.023 to 3.039 MiB. The stopped working set decreased from 40.65 to 40.49 MiB. This run provides no indication that repeated switching accumulates additional resident memory relative to the baseline.
+
+Archived page snapshots from December 12 (`target/perf/working-set-isolated.csv`) also recorded two launches from the same `followup-after-image/touhou_bgm_player.exe` path. Total resident pages differed by 5.45 MiB (33.59 to 39.04 MiB). Private resident pages differed by 0.03 MiB (7.39 to 7.42 MiB), while shareable executable `.text` and `.rdata` pages differed by 4.51 MiB (1.87 to 6.38 MiB). This establishes that multi-MiB variation in executable residency occurred in earlier measurements without comparable private allocation growth. The December 17 original switching samples lack page-level snapshots, so their precise source cannot be recovered retrospectively.
+
+The follow-up collects `QueryWorkingSet` snapshots, classifies shareable pages by mapped filename and the player's PE sections, and aggregates non-shareable pages as private. The API's Shared bit indicates that a page is shareable. This does not establish how many other processes currently share it. The snapshots are observational and do not trim or prefault the player's pages.
+
+```powershell
+./tools/benchmark-windows.ps1 -Exe ./target/release/touhou_bgm_player.exe -Seconds 4 -Trials 3 -WorkingSetDetailCsv ./target/working-set-detail.csv
+./tools/benchmark-windows.ps1 -Exe ./target/release/touhou_bgm_player.exe -Seconds 2 -Trials 1 -SwitchCount 12 -WorkingSetDetailCsv ./target/working-set-12-switches.csv
+```
+
+Raw per-run summaries and page snapshots are in `target/perf/ws-regression`. The measurements support retaining the existing production changes. There is no evidence of a persistent 4 MiB private allocation regression from this workload.
+
 ## December 13, 2026 re-audit
 
 The Windows release built from `cb33322` plus the working-tree Seihou changes is **7,699,456 bytes (7.34 MiB)**. It is 814,080 bytes (11.8%) larger than the 6,885,376-byte executable preserved from the earlier audit. The new executable's SHA-256 is `91f27780da42b98b3c0e128353bc5ff63dc2fecccb540f82f74a06be39c78686`. The comparison spans intervening library, search, and playback changes as well as the Seihou support. The release was built offline with Rust 1.100.1.

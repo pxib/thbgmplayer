@@ -154,7 +154,7 @@ The player comes with a Discord Application ID. To use a custom application, set
 
 Right-click any available track and choose **Export track…**. To export a whole game or audio folder, open the **…** menu beside its title and choose **Export all tracks…**. In Favourites and custom playlists, choose **Export available tracks…** from the same menu.
 
-Choose WAV or FLAC, an existing output folder, a positive loop count, and a fade-out duration. WAV and FLAC exports use 16-bit PCM at the source sample rate. FLAC export requires FFmpeg on `PATH`. MP3 export is planned.
+Choose WAV, FLAC, MP3, OGG, Opus, AAC, AIFF, ALAC, or WavPack, an existing output folder, a positive loop count, and a fade-out duration. WAV and AIFF use 16-bit PCM at the source sample rate. MP3, OGG, Opus, and AAC let you choose an encoding bitrate. Compressed format exports require FFmpeg on `PATH`.
 
 A loop count of 1 renders the intro and one loop pass. Additional passes start at the native loop point. Touhou 6 export reads loop points from a matching `.pos` file or the original game data archive when available. Tracks without loop points repeat from the beginning. The fade ends at the last frame, and zero seconds disables it.
 
