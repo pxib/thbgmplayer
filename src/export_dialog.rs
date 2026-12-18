@@ -226,17 +226,11 @@ impl ExportDialog {
             ui.end_row();
             if self.format.has_bitrate() {
                 ui.label(format!("{} bitrate", self.format.label()));
-                egui::ComboBox::from_id_source("audio_export_bitrate")
-                    .selected_text(format!("{} kbps", self.bitrate))
-                    .show_ui(ui, |ui| {
-                        for bitrate in [128, 192, 256, 320] {
-                            ui.selectable_value(
-                                &mut self.bitrate,
-                                bitrate,
-                                format!("{bitrate} kbps"),
-                            );
-                        }
-                    });
+                ui.add(
+                    egui::Slider::new(&mut self.bitrate, 4..=320)
+                        .suffix(" kbps")
+                        .step_by(1.0),
+                );
                 ui.end_row();
             }
             ui.label("Loop count")
