@@ -8,6 +8,7 @@ Building requires Rust and a C++17 compiler. On Windows, install the MSVC C++ bu
 
 - [DTM9025/musicroom](https://github.com/DTM9025/musicroom) — inspiration for the block-based renderer AND tagging system!! <3
 - [BearKidsTeam/thplayer](https://github.com/BearKidsTeam/thplayer) — the original inspiration for this project!!!!! <333
+- [ReC98](https://github.com/nmlgc/ReC98) - investigation of pc-98 game source code and used it as a reference!!
 
 ## Open a game
 
