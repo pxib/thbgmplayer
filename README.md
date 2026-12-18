@@ -70,7 +70,7 @@ For tracks that need a manual entry, create `music-room.local.json` beside the T
 
 ## Touhou Koumakyou: New Classic
 
-Open the TH06NC installation folder or `th06nc.exe`. The library lists it under the main games alongside the original Touhou 6. The track list includes both the New Classic and Classic soundtracks, with English Music Room titles and Japanese commentary from `data/th06IN.dat`. Playback, seeking, and export read the game's Opus files directly and use the loop points in `data/th06MD.dat`.
+Open the TH06NC installation folder or `th06nc.exe`. The library lists it under the main games alongside the original Touhou 6. Choose **New Classic** or **Classic** above the track list. New Classic is selected by default, and the player remembers the selected soundtrack when you reopen it. Both soundtracks are available in library search and shuffle. Tracks use English Music Room titles and Japanese commentary from `data/th06IN.dat`. Playback, seeking, and export read the game's Opus files directly and use the loop points in `data/th06MD.dat`.
 
 ## Twilight Frontier collaborations
 
@@ -105,9 +105,11 @@ Shuusou Gyoku uses the Windows General MIDI bank by default. To choose a differe
 
 ## PC-98 music
 
-THBGM reads the FM tracks directly from Touhou 1–5 `.hdi` images. The library lists the original Japanese editions from collections with separate English and Japanese images. Opening an English image from such a collection opens the matching Japanese image in the same folder. The track list shows Music Room titles and labels alternate FM versions. Hover over a title to see the score filename.
+THBGM reads the FM tracks directly from Touhou 1–5 `.hdi` images. The library lists the original Japanese editions from collections with separate English and Japanese images. Opening an English image from such a collection opens the matching Japanese image in the same folder. The track list shows Music Room titles. Hover over a title to see the score filename.
 
-The track list fills in durations in the background when you open an image. For looping tracks, the duration covers the intro and one pass through the loop.
+When both FM soundtracks are available, choose **FM 86** or **FM 26K** above the track list. FM 86 is selected by default, and the player remembers the selected soundtrack when you reopen it. Selecting a soundtrack changes the tracks being browsed. Both versions are available in library search and shuffle, and can be saved to playlists or exported as audio.
+
+The track list fills in durations in the background when you open an image or change soundtracks. For looping tracks, the duration covers the intro and one pass through the loop.
 
 Choose **Settings → Playback → PC-98 Renderer** for Touhou 2–5 playback and export, including FM 26K arrangements. Changing the renderer restarts the current Touhou 2–5 track and applies to new exports. Touhou 1 always uses MDRV98.
 

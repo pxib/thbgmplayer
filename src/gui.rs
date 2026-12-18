@@ -10,7 +10,7 @@ use crate::music_room::{MusicRoom, TitleLanguage};
 use crate::playback::{
     Command, FadeOut, LoopCount, PlaybackMode, PlaybackSettings, PlaybackSnapshot, Transport,
 };
-use crate::player::{archive_playlist, directory_playlist, PlaylistEntry};
+use crate::player::{archive_playlist, directory_playlist, PlaylistEntry, Soundtrack};
 use crate::pmd::{self, Renderer};
 use crate::search::{library_queue, BrowseFilter, TrackIndex};
 use crate::themes;
@@ -88,6 +88,7 @@ struct TouhouPlayerApp {
     loaded_input: Option<GameSelection>,
     midi_archive: Option<PathBuf>,
     wav_soundtrack: Option<PathBuf>,
+    paired_soundtracks: Option<Arc<[PlaylistEntry]>>,
     open_game_dialog: bool,
     input_path: String,
     index_path: String,
@@ -156,6 +157,7 @@ struct GameSelection {
     path: PathBuf,
     index_path: Option<PathBuf>,
     track: usize,
+    soundtrack: Option<Soundtrack>,
 }
 
 struct OpenedGame {
@@ -165,6 +167,7 @@ struct OpenedGame {
     durations: Vec<String>,
     midi_archive: Option<PathBuf>,
     wav_soundtrack: Option<PathBuf>,
+    paired_soundtracks: Option<Arc<[PlaylistEntry]>>,
 }
 
 struct PendingGame {
@@ -174,10 +177,40 @@ struct PendingGame {
 
 impl OpenedGame {
     fn new(
-        selection: GameSelection,
+        mut selection: GameSelection,
         folder: Option<PathBuf>,
-        playlist: Arc<[PlaylistEntry]>,
+        mut playlist: Arc<[PlaylistEntry]>,
     ) -> Self {
+        let has_soundtrack = |soundtrack| {
+            playlist
+                .iter()
+                .any(|entry| entry.soundtrack() == Some(soundtrack))
+        };
+        let pair = Soundtrack::PAIRS
+            .into_iter()
+            .find(|pair| pair.iter().copied().all(has_soundtrack));
+        let paired_soundtracks = if let Some(pair) = pair {
+            let soundtrack = selection
+                .soundtrack
+                .filter(|soundtrack| pair.contains(soundtrack))
+                .unwrap_or(pair[0]);
+            let all = Arc::clone(&playlist);
+            playlist = all
+                .iter()
+                .filter(|entry| entry.soundtrack() == Some(soundtrack))
+                .cloned()
+                .collect();
+            selection.soundtrack = Some(soundtrack);
+            selection.track = if selection.track < playlist.len() {
+                selection.track
+            } else {
+                0
+            };
+            Some(all)
+        } else {
+            selection.soundtrack = None;
+            None
+        };
         let durations = playlist
             .iter()
             .map(|entry| {
@@ -220,10 +253,22 @@ impl OpenedGame {
             durations,
             midi_archive,
             wav_soundtrack,
+            paired_soundtracks,
         }
     }
 
+    #[cfg(test)]
     fn open(input: &str, index: &str, track: usize) -> Result<Self, Box<dyn Error>> {
+        Self::open_soundtrack(input, index, track, None, false)
+    }
+
+    fn open_soundtrack(
+        input: &str,
+        index: &str,
+        track: usize,
+        soundtrack: Option<Soundtrack>,
+        restore: bool,
+    ) -> Result<Self, Box<dyn Error>> {
         let input = input.trim();
         if input.is_empty() {
             return Err(
@@ -273,10 +318,25 @@ impl OpenedGame {
             })
             .or_else(|| path.is_dir().then_some(path.as_path()))
             .and_then(|folder| std::path::absolute(folder).ok());
+        let (track, soundtrack) = if restore && soundtrack.is_none() {
+            let soundtrack = playlist.get(track).and_then(PlaylistEntry::soundtrack);
+            let track = if soundtrack.is_some() {
+                playlist[..track]
+                    .iter()
+                    .filter(|entry| entry.soundtrack() == soundtrack)
+                    .count()
+            } else {
+                track
+            };
+            (track, soundtrack)
+        } else {
+            (track, soundtrack)
+        };
         let selection = GameSelection {
             path,
             index_path,
             track: if track < playlist.len() { track } else { 0 },
+            soundtrack,
         };
         Ok(Self::new(selection, folder, playlist.into()))
     }
@@ -291,6 +351,7 @@ impl TouhouPlayerApp {
             durations,
             midi_archive,
             wav_soundtrack,
+            paired_soundtracks,
         } = game;
         self.pending_game = None;
         self.duration_updates = None;
@@ -302,6 +363,9 @@ impl TouhouPlayerApp {
         self.loaded_game = folder;
         self.midi_archive = midi_archive;
         self.wav_soundtrack = wav_soundtrack;
+        self.paired_soundtracks = paired_soundtracks;
+        self.selected_tracks.clear();
+        self.track_selection_anchor = None;
         self.current_index = selection.track;
         self.reveal_selection = true;
         self.loaded_input = Some(selection);
@@ -380,6 +444,8 @@ impl TouhouPlayerApp {
         self.pending_game = None;
         self.status.clear();
         let track = restore.as_ref().map_or(0, |selection| selection.track);
+        let soundtrack = restore.as_ref().and_then(|selection| selection.soundtrack);
+        let restoring = restore.is_some();
         let input = self.input_path.clone();
         let index = self.index_path.clone();
         let ctx = self.ctx.clone();
@@ -388,7 +454,8 @@ impl TouhouPlayerApp {
             .name("open-game".to_owned())
             .spawn(move || {
                 let result =
-                    OpenedGame::open(&input, &index, track).map_err(|error| error.to_string());
+                    OpenedGame::open_soundtrack(&input, &index, track, soundtrack, restoring)
+                        .map_err(|error| error.to_string());
                 let _ = sender.send(result);
                 ctx.request_repaint();
             }) {
@@ -936,8 +1003,14 @@ impl TouhouPlayerApp {
 
     fn restore_selection(&mut self, selection: GameSelection) -> bool {
         self.set_input_selection(&selection);
-        let result = OpenedGame::open(&self.input_path, &self.index_path, selection.track)
-            .map_err(|error| error.to_string());
+        let result = OpenedGame::open_soundtrack(
+            &self.input_path,
+            &self.index_path,
+            selection.track,
+            selection.soundtrack,
+            true,
+        )
+        .map_err(|error| error.to_string());
         self.finish_restore(result, selection)
     }
 
@@ -964,6 +1037,7 @@ impl TouhouPlayerApp {
             Err(error) => {
                 self.loaded_input = Some(selection);
                 self.playlist = Arc::default();
+                self.paired_soundtracks = None;
                 self.open_game_search_index = None;
                 self.search_results = SearchResults::default();
                 self.track_durations.clear();
@@ -1033,6 +1107,7 @@ impl TouhouPlayerApp {
             path,
             index_path,
             track: selection.track,
+            soundtrack: selection.soundtrack,
         })
     }
 
@@ -2056,6 +2131,29 @@ impl TouhouPlayerApp {
         if self.playlist.is_empty() {
             return;
         }
+        if let Some(all) = self.paired_soundtracks.clone() {
+            if let Some(mut selection) = self.loaded_input.clone() {
+                let current = selection.soundtrack;
+                let pair = Soundtrack::PAIRS
+                    .into_iter()
+                    .find(|pair| current.is_some_and(|soundtrack| pair.contains(&soundtrack)));
+                ui.horizontal(|ui| {
+                    ui.label("Soundtrack");
+                    for soundtrack in pair.into_iter().flatten() {
+                        ui.selectable_value(
+                            &mut selection.soundtrack,
+                            Some(soundtrack),
+                            soundtrack.label(),
+                        );
+                    }
+                });
+                if selection.soundtrack != current {
+                    selection.track = 0;
+                    self.set_playlist(OpenedGame::new(selection, self.loaded_game.clone(), all));
+                    self.save_settings();
+                }
+            }
+        }
         if let Some(midi) = &self.midi_archive {
             let is_midi = matches!(self.playlist.first(), Some(PlaylistEntry::Archive { track, .. }) if track.is_touhou_midi());
             let mut choice = None;
@@ -2173,10 +2271,17 @@ impl TouhouPlayerApp {
                             - 2.0 * padding.x
                             - duration.size().x
                             - ui.spacing().item_spacing.x;
+                        let title = self.title(entry);
+                        let title = self
+                            .loaded_input
+                            .as_ref()
+                            .and_then(|selection| selection.soundtrack)
+                            .and_then(|soundtrack| title.strip_suffix(soundtrack.title_suffix()))
+                            .unwrap_or(&title);
                         let title = track_title_layout(
                             ui,
                             Some(entry),
-                            format!("{}. {}", index + 1, self.title(entry)),
+                            format!("{}. {}", index + 1, title),
                             &font,
                         );
                         let title = single_line_galley(ui, title, title_width);
@@ -2653,16 +2758,27 @@ impl TouhouPlayerApp {
             }
             _ => folder.clone(),
         };
+        let soundtrack = entries.get(track).and_then(PlaylistEntry::soundtrack);
+        let track = if soundtrack.is_some() {
+            entries[..track]
+                .iter()
+                .filter(|entry| entry.soundtrack() == soundtrack)
+                .count()
+        } else {
+            track
+        };
         self.set_playlist(OpenedGame::new(
             GameSelection {
                 path,
                 index_path: None,
                 track,
+                soundtrack,
             },
             Some(folder),
-            Arc::clone(&entries),
+            entries,
         ));
-        self.play_track(entries, track);
+        self.play_track(Arc::clone(&self.playlist), self.current_index);
+        self.save_settings();
     }
 
     fn related_versions_window(&mut self, ctx: &egui::Context) {
@@ -3299,6 +3415,15 @@ impl PlayerSettings {
             path: PathBuf::from(path),
             index_path: (!index.is_empty()).then(|| PathBuf::from(index)),
             track,
+            soundtrack: flags
+                .iter()
+                .find_map(|flag| flag.strip_prefix("soundtrack="))
+                .and_then(|key| {
+                    Soundtrack::PAIRS
+                        .into_iter()
+                        .flatten()
+                        .find(|soundtrack| soundtrack.key() == key)
+                }),
         });
         Some(Self {
             volume,
@@ -3366,9 +3491,16 @@ impl PlayerSettings {
             Renderer::PmdWin => "pmdwin",
         };
         let titles = self.title_language.label();
+        let soundtrack = self
+            .selection
+            .as_ref()
+            .and_then(|selection| selection.soundtrack)
+            .map_or_else(String::new, |soundtrack| {
+                format!("\tsoundtrack={}", soundtrack.key())
+            });
         let music_patch = serde_json::Value::String(self.translation_folder.clone());
         format!(
-            "{} {}\t{loops}\t{fade}\t{}\tpc98={renderer}\ttitles={titles}\tmusic-patch={music_patch}{discord}{tray}\n{track}\n{}\n{index}{path}\nexport-folder={}",
+            "{} {}\t{loops}\t{fade}\t{}\tpc98={renderer}\ttitles={titles}\tmusic-patch={music_patch}{discord}{tray}{soundtrack}\n{track}\n{}\n{index}{path}\nexport-folder={}",
             self.volume,
             self.playback_mode.label(),
             self.output_device.as_deref().unwrap_or(""),
@@ -3582,6 +3714,7 @@ mod tests {
             path: PathBuf::from("missing-th06-test-folder"),
             index_path: None,
             track: 5,
+            soundtrack: None,
         };
         app.set_input_selection(&selection);
         app.load_input(Some(selection.clone()));
@@ -3598,6 +3731,100 @@ mod tests {
         app.finish_game_load(result, pending.restore);
         assert_eq!(app.loaded_input.as_ref(), Some(&selection));
         assert!(app.status.contains("Could not open"));
+    }
+
+    #[test]
+    fn pc98_soundtrack_selection_filters_both_score_naming_schemes() {
+        use crate::pc98::Score;
+        let path = PathBuf::from("th04j.hdi");
+        let entries: Arc<[PlaylistEntry]> = ["OP.M", "OP.M2", "ST01.M26", "ST01.M86"]
+            .into_iter()
+            .map(|name| PlaylistEntry::Pc98 {
+                path: path.clone(),
+                score: Score {
+                    name: name.into(),
+                    title: None,
+                    commentary: None,
+                    data: Arc::default(),
+                    preview: Arc::default(),
+                },
+            })
+            .collect();
+        let game = OpenedGame::new(
+            GameSelection {
+                path: path.clone(),
+                index_path: None,
+                track: 0,
+                soundtrack: None,
+            },
+            Some(path.clone()),
+            entries,
+        );
+        assert_eq!(game.selection.soundtrack, Some(Soundtrack::Fm86));
+        assert_eq!(game.playlist.len(), 2);
+        assert_eq!(game.playlist[0].filename(), Some("OP.M2"));
+        assert_eq!(game.playlist[1].filename(), Some("ST01.M86"));
+        let mut selection = game.selection;
+        selection.soundtrack = Some(Soundtrack::Fm26k);
+        selection.track = 1;
+        let game = OpenedGame::new(selection, Some(path), game.paired_soundtracks.unwrap());
+        assert_eq!(game.selection.soundtrack, Some(Soundtrack::Fm26k));
+        assert_eq!(game.playlist.len(), 2);
+        assert_eq!(game.playlist[0].filename(), Some("OP.M"));
+        assert_eq!(
+            game.playlist[game.selection.track].filename(),
+            Some("ST01.M26")
+        );
+        assert_eq!(game.durations.len(), 2);
+    }
+
+    #[test]
+    fn new_classic_soundtrack_selection_filters_the_two_music_banks() {
+        let folder = PathBuf::from("th06nc");
+        let index = folder.join("data/th06MD.dat");
+        let entries: Arc<[PlaylistEntry]> = [
+            "bgm/th06_01.opus",
+            "bgm/th06_02.opus",
+            "bgm2/th06_01.opus",
+            "bgm2/th06_02.opus",
+        ]
+        .into_iter()
+        .map(|name| PlaylistEntry::Archive {
+            path: Arc::from(index.as_path()),
+            track: Arc::new(bgm::Track::wave(name.into(), 0, 400, 2, 100, None).unwrap()),
+            alternate: None,
+        })
+        .collect();
+        let game = OpenedGame::new(
+            GameSelection {
+                path: folder.clone(),
+                index_path: None,
+                track: 0,
+                soundtrack: None,
+            },
+            Some(folder.clone()),
+            Arc::clone(&entries),
+        );
+        assert_eq!(game.selection.soundtrack, Some(Soundtrack::NewClassic));
+        assert_eq!(game.playlist.len(), 2);
+        assert_eq!(game.playlist[0].filename(), Some("bgm/th06_01.opus"));
+        let mut selection = game.selection;
+        selection.soundtrack = Some(Soundtrack::Classic);
+        selection.track = 1;
+        let game = OpenedGame::new(
+            selection,
+            Some(folder.clone()),
+            game.paired_soundtracks.unwrap(),
+        );
+        assert_eq!(game.selection.soundtrack, Some(Soundtrack::Classic));
+        assert_eq!(game.playlist.len(), 2);
+        assert_eq!(
+            game.playlist[game.selection.track].filename(),
+            Some("bgm2/th06_02.opus")
+        );
+        assert_eq!(game.durations.len(), 2);
+        let search = TrackIndex::for_game(folder, entries, &MusicRoom::default());
+        assert_eq!(search.matches("th06_01.opus").len(), 2);
     }
 
     #[test]
@@ -3623,6 +3850,7 @@ mod tests {
                     path: path.clone(),
                     index_path: None,
                     track: 0,
+                    soundtrack: None,
                 },
                 Some(path.clone()),
                 Arc::from([PlaylistEntry::Pc98 { path, score }]),
@@ -4091,7 +4319,7 @@ mod tests {
 
     #[test]
     fn saved_settings_round_trip_volume_game_index_path_and_track() {
-        let settings = PlayerSettings {
+        let mut settings = PlayerSettings {
             volume: 37,
             export_folder: "Music/Exports".to_owned(),
             playback_mode: PlaybackMode::Shuffle,
@@ -4111,6 +4339,7 @@ mod tests {
                 path: PathBuf::from("東方/thbgm.dat"),
                 index_path: Some(PathBuf::from("曲目/thbgm.fmt")),
                 track: 5,
+                soundtrack: None,
             }),
         };
         let restored = PlayerSettings::decode(&settings.encode()).unwrap();
@@ -4124,12 +4353,20 @@ mod tests {
         assert_eq!(restored.title_language, TitleLanguage::Both);
         assert_eq!(restored.translation_folder, settings.translation_folder);
         assert_eq!(restored.export_folder, settings.export_folder);
+        for soundtrack in Soundtrack::PAIRS.into_iter().flatten() {
+            settings.selection.as_mut().unwrap().soundtrack = Some(soundtrack);
+            assert_eq!(
+                PlayerSettings::decode(&settings.encode())
+                    .unwrap()
+                    .selection,
+                settings.selection
+            );
+        }
         #[cfg(windows)]
         {
             assert!(restored.discord_enabled);
             assert!(restored.minimize_to_tray);
-            let legacy =
-                PlayerSettings::decode(&settings.encode().replace("\ttray\n", "\n")).unwrap();
+            let legacy = PlayerSettings::decode(&settings.encode().replace("\ttray", "")).unwrap();
             assert!(legacy.discord_enabled);
             assert!(!legacy.minimize_to_tray);
             assert!(
@@ -4190,6 +4427,7 @@ mod tests {
                 path: other.clone(),
                 index_path: None,
                 track: 0,
+                soundtrack: None,
             },
             Some(other),
             other_entries,
@@ -4411,6 +4649,7 @@ mod tests {
             path: root.join("Touhou 9 - Phantasmagoria of Flower View"),
             index_path: None,
             track: 5,
+            soundtrack: None,
         };
         reopened.restore_selection(selection.clone());
         assert_eq!(reopened.loaded_input, Some(selection));

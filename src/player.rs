@@ -14,6 +14,46 @@ use std::sync::{
 use std::time::Duration;
 use walkdir::WalkDir;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Soundtrack {
+    Fm86,
+    Fm26k,
+    NewClassic,
+    Classic,
+}
+
+impl Soundtrack {
+    pub const PAIRS: [[Self; 2]; 2] =
+        [[Self::Fm86, Self::Fm26k], [Self::NewClassic, Self::Classic]];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fm86 => "FM 86",
+            Self::Fm26k => "FM 26K",
+            Self::NewClassic => "New Classic",
+            Self::Classic => "Classic",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Fm86 => "fm86",
+            Self::Fm26k => "fm26k",
+            Self::NewClassic => "new-classic",
+            Self::Classic => "classic",
+        }
+    }
+
+    pub fn title_suffix(self) -> &'static str {
+        match self {
+            Self::Fm86 => " [FM 86]",
+            Self::Fm26k => " [FM 26K]",
+            Self::NewClassic => " (New Classic)",
+            Self::Classic => " (Classic)",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum PlaylistEntry {
     File {
@@ -33,6 +73,26 @@ pub enum PlaylistEntry {
 }
 
 impl PlaylistEntry {
+    pub fn soundtrack(&self) -> Option<Soundtrack> {
+        match self {
+            Self::Pc98 { score, .. } => {
+                match score.name.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+                    "m2" | "m86" => Some(Soundtrack::Fm86),
+                    "m" | "m26" => Some(Soundtrack::Fm26k),
+                    _ => None,
+                }
+            }
+            Self::Archive { path, track, .. } if crate::new_classic::is_index(path) => {
+                match track.name.split_once('/')?.0 {
+                    "bgm" => Some(Soundtrack::NewClassic),
+                    "bgm2" => Some(Soundtrack::Classic),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub fn file(path: PathBuf) -> Self {
         let track = path
             .file_stem()
