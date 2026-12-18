@@ -19,11 +19,11 @@ fn sine(phase: f32) -> f32 {
     table[index] + (table[index + 1] - table[index]) * position.fract()
 }
 
-fn db_gain(db: f32) -> f32 {
+pub(crate) fn db_gain(db: f32) -> f32 {
     10.0_f32.powf(-db / 20.0)
 }
 
-pub(super) struct Mix<'a> {
+pub(crate) struct Mix<'a> {
     frames: Vec<[f32; 2]>,
     samples_dir: &'a Path,
     rhythm: [Option<Vec<f32>>; 6],
@@ -52,17 +52,15 @@ impl<'a> Mix<'a> {
         }
     }
 
-    pub fn fm(&mut self, start: usize, note: Note, gate: usize, tick_frames: usize, voice: &[u8]) {
-        let flags = voice[4];
-        let algorithm = flags & 7;
-        let feedback = (flags >> 3) & 7;
-        let feedback = if feedback == 0 {
-            0.0
-        } else {
-            0.5 * 2.0_f32.powi(i32::from(feedback) - 7)
-        };
-        let slots = [0, 2, 1, 3];
-        let mut ops = slots.map(|slot| Operator::new(voice, slot));
+    pub(super) fn fm(
+        &mut self,
+        start: usize,
+        note: Note,
+        gate: usize,
+        tick_frames: usize,
+        voice: &[u8],
+    ) {
+        let mut fm = Fm::new(voice[4], &voice[6..30], 15);
         let volume = 0.42 * db_gain(f32::from(127 - note.volume.min(127)) * 0.75);
         let pitch = f32::from(note.pitch);
         let base = 440.0 * 2.0_f32.powf((pitch - 57.0) / 12.0) / RATE_F;
@@ -71,42 +69,32 @@ impl<'a> Mix<'a> {
         let change = base / f_number;
         let len = gate + RATE as usize / 2;
         self.extend(start + len);
-        let mut history = [0.0; 2];
-        for (i, frame) in self.frames[start..start + len].iter_mut().enumerate() {
-            if i == gate {
-                for op in &mut ops {
-                    op.stage = Stage::Release;
-                }
-            }
-            let gain = ops.each_mut().map(Operator::envelope);
-            if i >= gate && gain.iter().all(|&gain| gain < 0.00001) {
-                break;
-            }
-            let op = |slot: usize, modulation: f32| {
-                sine(ops[slot].phase + 2.0 * modulation) * gain[slot]
-            };
-            let first = sine(ops[0].phase + feedback * (history[0] + history[1])) * gain[0];
-            history = [first, history[0]];
-            let value = match algorithm {
-                0 => op(3, op(2, op(1, first))),
-                1 => op(3, op(2, first + op(1, 0.0))),
-                2 => op(3, first + op(2, op(1, 0.0))),
-                3 => op(3, op(1, first) + op(2, 0.0)),
-                4 => (op(1, first) + op(3, op(2, 0.0))) * 0.5,
-                5 => (op(1, first) + op(2, first) + op(3, first)) / 3.0,
-                6 => (op(1, first) + op(2, 0.0) + op(3, 0.0)) / 3.0,
-                _ => (first + op(1, 0.0) + op(2, 0.0) + op(3, 0.0)) * 0.25,
-            } * volume;
-            let frequency = (base + change * (f32::from(note.detune) + i.min(gate) as f32 * step))
-                .clamp(0.0, 0.45);
-            for op in &mut ops {
-                op.phase = (op.phase + frequency * op.ratio + op.detune).rem_euclid(1.0);
-            }
-            pan(frame, value, note.pan);
-        }
+
+        let frames = &mut self.frames[start..start + len];
+        let initial = base + change * f32::from(note.detune);
+        fm.mix(
+            &mut frames[..gate],
+            initial,
+            change * step,
+            volume,
+            note.pan,
+        );
+        fm.release();
+        fm.mix(
+            &mut frames[gate..],
+            initial + change * step * gate as f32,
+            0.0,
+            volume,
+            note.pan,
+        );
     }
 
-    pub fn ssg(
+    pub(crate) fn frames(&mut self, len: usize) -> &mut [[f32; 2]] {
+        self.extend(len);
+        &mut self.frames[..len]
+    }
+
+    pub(super) fn ssg(
         &mut self,
         start: usize,
         note: Note,
@@ -179,16 +167,35 @@ impl<'a> Mix<'a> {
         }
     }
 
-    pub fn rhythm(&mut self, start: usize, note: Note, gate: usize) {
+    pub(super) fn rhythm(&mut self, start: usize, note: Note, gate: usize) {
+        self.drums(
+            start,
+            note.program,
+            note.volume,
+            note.rhythm_levels,
+            note.rhythm_pan,
+            gate,
+        );
+    }
+
+    pub(crate) fn drums(
+        &mut self,
+        start: usize,
+        mask: u8,
+        volume: u8,
+        levels: [u8; 6],
+        panning: [u8; 6],
+        gate: usize,
+    ) {
         const NAMES: [&str; 6] = ["BD", "SD", "TOP", "HH", "TOM", "RIM"];
         for index in 0..self.rhythm.len() {
-            if note.program & (1 << index) == 0 {
+            if mask & (1 << index) == 0 {
                 continue;
             }
             let peak = 0.28
                 * db_gain(
-                    f32::from(63 - note.volume.min(63)) * 0.75
-                        + f32::from(31 - note.rhythm_levels[index].min(31)) * 0.75,
+                    f32::from(63 - volume.min(63)) * 0.75
+                        + f32::from(31 - levels[index].min(31)) * 0.75,
                 );
             let sample = self.rhythm[index].get_or_insert_with(|| {
                 let path = self.samples_dir.join(format!("2608_{}.WAV", NAMES[index]));
@@ -204,7 +211,7 @@ impl<'a> Mix<'a> {
                 .enumerate()
             {
                 let tail = 1.0 - i.saturating_sub(gate) as f32 / 220.0;
-                pan(frame, peak * value * tail, note.rhythm_pan[index]);
+                pan(frame, peak * value * tail, panning[index]);
             }
         }
     }
@@ -256,6 +263,92 @@ fn pan(frame: &mut [f32; 2], value: f32, pan: u8) {
     }
 }
 
+/// One four-operator OPN channel, shared by the MDT and PMD sequencers.
+/// Registers are in hardware slot order, beginning with DT/MUL.
+pub(crate) struct Fm {
+    ops: [Operator; 4],
+    algorithm: u8,
+    feedback: f32,
+    history: [f32; 2],
+    released: bool,
+}
+
+impl Fm {
+    pub(crate) fn new(flags: u8, voice: &[u8], mask: u8) -> Self {
+        let algorithm = flags & 7;
+        let feedback = (flags >> 3) & 7;
+        let feedback = if feedback == 0 {
+            0.0
+        } else {
+            0.5 * 2.0_f32.powi(i32::from(feedback) - 7)
+        };
+        let slots = [0, 2, 1, 3];
+        let mut ops = slots.map(|slot| Operator::new(voice, slot));
+        for (index, op) in ops.iter_mut().enumerate() {
+            if mask & (1 << index) == 0 {
+                op.gain = 0.0;
+            }
+        }
+
+        Self {
+            ops,
+            algorithm,
+            feedback,
+            history: [0.0; 2],
+            released: false,
+        }
+    }
+
+    pub(crate) fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            for op in &mut self.ops {
+                op.stage = Stage::Release;
+            }
+        }
+    }
+
+    pub(crate) fn mix(
+        &mut self,
+        frames: &mut [[f32; 2]],
+        base: f32,
+        step: f32,
+        volume: f32,
+        pan_bits: u8,
+    ) -> bool {
+        let ops = &mut self.ops;
+        for (i, frame) in frames.iter_mut().enumerate() {
+            let gain = ops.each_mut().map(Operator::envelope);
+            if self.released && gain.iter().all(|&gain| gain < 0.00001) {
+                return false;
+            }
+            let op = |slot: usize, modulation: f32| {
+                sine(ops[slot].phase + 2.0 * modulation) * gain[slot]
+            };
+            let first =
+                sine(ops[0].phase + self.feedback * (self.history[0] + self.history[1])) * gain[0];
+            self.history = [first, self.history[0]];
+            let value = match self.algorithm {
+                0 => op(3, op(2, op(1, first))),
+                1 => op(3, op(2, first + op(1, 0.0))),
+                2 => op(3, first + op(2, op(1, 0.0))),
+                3 => op(3, op(1, first) + op(2, 0.0)),
+                4 => (op(1, first) + op(3, op(2, 0.0))) * 0.5,
+                5 => (op(1, first) + op(2, first) + op(3, first)) / 3.0,
+                6 => (op(1, first) + op(2, 0.0) + op(3, 0.0)) / 3.0,
+                _ => (first + op(1, 0.0) + op(2, 0.0) + op(3, 0.0)) * 0.25,
+            } * volume;
+
+            let frequency = (base + i as f32 * step).clamp(0.0, 0.45);
+            for op in &mut *ops {
+                op.phase = (op.phase + frequency * op.ratio + op.detune).fract();
+            }
+            pan(frame, value, pan_bits);
+        }
+        true
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Stage {
     Attack,
@@ -280,12 +373,12 @@ struct Operator {
 
 impl Operator {
     fn new(voice: &[u8], slot: usize) -> Self {
-        let dt_mul = voice[6 + slot];
+        let dt_mul = voice[slot];
         let detune = (dt_mul >> 4) & 7;
         let detune_sign = if detune & 4 == 0 { 1.0 } else { -1.0 };
         let multiple = dt_mul & 15;
-        let attack = voice[14 + slot] & 31;
-        let sustain_level = voice[26 + slot] >> 4;
+        let attack = voice[8 + slot] & 31;
+        let sustain_level = voice[20 + slot] >> 4;
         let rate = |rate: u8| {
             if rate == 0 {
                 1.0
@@ -303,11 +396,11 @@ impl Operator {
             },
             detune: detune_sign * f32::from(detune & 3) / RATE_F,
             level: 0.0,
-            gain: db_gain(f32::from(voice[10 + slot] & 127) * 0.75),
+            gain: db_gain(f32::from(voice[4 + slot] & 127) * 0.75),
             attack: 1.0 / (3.0 * 2.0_f32.powf(-f32::from(attack) / 3.2) * RATE_F).max(1.0),
-            decay: rate(voice[18 + slot] & 31),
-            sustain: rate(voice[22 + slot] & 31),
-            release: rate((voice[26 + slot] & 15) * 2 + 1),
+            decay: rate(voice[12 + slot] & 31),
+            sustain: rate(voice[16 + slot] & 31),
+            release: rate((voice[20 + slot] & 15) * 2 + 1),
             sustain_level: db_gain(if sustain_level == 15 {
                 93.0
             } else {

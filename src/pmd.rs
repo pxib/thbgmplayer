@@ -1,3 +1,5 @@
+mod sequence;
+
 use crate::pc98::Score;
 use crate::pcm_cache::{PcmCache, MEMORY_BYTES};
 use byteorder::{ByteOrder, LittleEndian};
@@ -268,6 +270,86 @@ impl Iterator for PmdSource {
     }
 }
 
+impl Source for PmdSource {
+    fn current_frame_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> u16 {
+        2
+    }
+    fn sample_rate(&self) -> u32 {
+        RATE
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        if self.looping {
+            return None;
+        }
+        self.audio
+            .progress
+            .timing()
+            .map(|timing| Duration::from_secs_f64(timing.frames as f64 / f64::from(RATE)))
+    }
+}
+
+pub fn timing(score: &Score) -> io::Result<Timing> {
+    if let Some(&timing) = score.preview.get() {
+        return Ok(timing);
+    }
+    let timing = if score.is_mdt() {
+        crate::mdrv::Song::load(&score.data)?.timing()
+    } else {
+        sequence::measure(&score.data)?
+    };
+    let _ = score.preview.set(timing);
+    Ok(timing)
+}
+
+pub fn stream(
+    score: &Score,
+    samples_dir: &Path,
+    write: impl FnMut(&[i16]) -> io::Result<()>,
+) -> io::Result<Timing> {
+    if score.is_mdt() {
+        let song = crate::mdrv::Song::load(&score.data)?;
+        let _ = score.preview.set(song.timing());
+        song.render(samples_dir, CHUNK_FRAMES, write)?;
+        return Ok(song.timing());
+    }
+    let timing = timing(score)?;
+    sequence::render(&score.data, samples_dir, timing.frames, write)?;
+    Ok(timing)
+}
+
+pub fn start(score: &Score, samples_dir: &Path) -> io::Result<Arc<Rendered>> {
+    let rendered = Arc::new(Rendered::new(score));
+    let score = score.clone();
+    let samples_dir = samples_dir.to_owned();
+    let target = Arc::downgrade(&rendered);
+    let (ready, started) = mpsc::sync_channel::<io::Result<()>>(1);
+    std::thread::Builder::new()
+        .name("pc98-render".into())
+        .spawn(move || {
+            let mut ready = Some(ready);
+            let result = stream(&score, &samples_dir, |samples| {
+                let target = target.upgrade().ok_or(io::ErrorKind::Interrupted)?;
+                target.push(samples)?;
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(Ok(()));
+                }
+                Ok(())
+            });
+            if let Some(ready) = ready {
+                let _ = ready.send(result.map(|_| ()));
+            } else if let Some(target) = target.upgrade() {
+                target.finish(result);
+            }
+        })?;
+    started
+        .recv()
+        .map_err(|_| io::Error::other("PC-98 renderer stopped"))??;
+    Ok(rendered)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,9 +423,48 @@ mod tests {
         assert!(audio.progress.error().is_some());
     }
 
-    #[cfg(windows)]
     #[test]
-    #[ignore = "requires the PC-98 collection and the official PMDWin DLL"]
+    #[ignore = "renders every PMD score in THBGM_TEST_PC98"]
+    fn renders_pc98_collection_to_exact_frame_counts() {
+        let dir =
+            std::path::PathBuf::from(std::env::var_os("THBGM_TEST_PC98").unwrap()).join("GAMES");
+        for game in 2..=5 {
+            let scores = crate::pc98::load_scores(&dir.join(format!("th0{game}j.hdi"))).unwrap();
+            assert!(!scores.is_empty());
+            let workers = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(6);
+            std::thread::scope(|scope| {
+                let dir = dir.as_path();
+                for batch in scores.chunks(scores.len().div_ceil(workers)) {
+                    scope.spawn(move || {
+                        for score in batch {
+                            let mut count = 0;
+                            let mut peak = 0;
+                            let timing = stream(score, dir, |samples| {
+                                count += samples.len();
+                                for sample in samples {
+                                    peak = peak.max(sample.unsigned_abs());
+                                }
+                                Ok(())
+                            })
+                            .unwrap_or_else(|e| panic!("TH0{game} {}: {e}", score.name));
+                            assert_eq!(count as u64, timing.frames * 2, "{}", score.name);
+                            assert!(
+                                (65..32767).contains(&peak),
+                                "TH0{game} {} peak {peak}",
+                                score.name
+                            );
+                        }
+                    });
+                }
+            });
+            println!("TH0{game} rendered {} scores", scores.len());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the PC-98 collection"]
     fn starts_pc98_tracks_while_they_are_still_rendering() {
         use crate::{bgm, pc98};
         use std::time::Instant;
@@ -365,7 +486,7 @@ mod tests {
             assert!(scores.len() >= minimum, "{name}");
             let score = scores.iter().find(|score| score.name == filename).unwrap();
             let folder = path.parent().unwrap();
-            let preview = DurationReader::new(folder).unwrap().timing(score).unwrap();
+            let preview = timing(score).unwrap();
             let started = Instant::now();
             let audio = start(score, folder).unwrap();
             let ready = started.elapsed();
@@ -381,16 +502,12 @@ mod tests {
             }
             let timing = audio.progress.timing().expect("PMD render did not finish");
             assert!(timing.frames > u64::from(RATE), "{name} {filename}");
-            let rendered_seconds = timing.frames as f64 / f64::from(RATE);
-            assert!(
-                (preview.seconds() - rendered_seconds).abs() < 1.0,
-                "{name} {filename}"
-            );
+            assert_eq!(preview.frames, timing.frames, "{name} {filename}");
             if filename == "00MM.M" {
                 let measured_loop = preview.loop_frame.unwrap();
                 let rendered_loop = timing.loop_frame.unwrap();
                 assert!(rendered_loop > u64::from(RATE) * 20);
-                assert!(measured_loop.abs_diff(rendered_loop) < u64::from(RATE));
+                assert_eq!(measured_loop, rendered_loop);
             }
             assert!(
                 PmdSource::new(Arc::clone(&audio), 0, false, Arc::new(AtomicU64::new(0)))
@@ -418,7 +535,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    #[ignore = "requires the PC-98 collection, PMDWin, and an audio device"]
+    #[ignore = "requires the PC-98 collection and an audio device"]
     fn transport_stays_responsive_during_pc98_rendering() {
         use crate::playback::{Command, PlaybackMode, Transport};
         use crate::player::{archive_playlist, PlaylistEntry};
@@ -494,498 +611,5 @@ mod tests {
             .is_none());
         transport.send(Command::Stop).unwrap();
         assert!(!transport.snapshot().active);
-    }
-}
-
-impl Source for PmdSource {
-    fn current_frame_len(&self) -> Option<usize> {
-        None
-    }
-    fn channels(&self) -> u16 {
-        2
-    }
-    fn sample_rate(&self) -> u32 {
-        RATE
-    }
-    fn total_duration(&self) -> Option<Duration> {
-        if self.looping {
-            return None;
-        }
-        self.audio
-            .progress
-            .timing()
-            .map(|timing| Duration::from_secs_f64(timing.frames as f64 / f64::from(RATE)))
-    }
-}
-
-pub fn start(score: &Score, samples_dir: &Path) -> io::Result<Arc<Rendered>> {
-    if score.is_mdt() {
-        return start_mdt(score, samples_dir);
-    }
-    #[cfg(windows)]
-    return windows_backend::start(score, samples_dir);
-    #[cfg(not(windows))]
-    {
-        let _ = samples_dir;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "PMD playback requires PMDWin on Windows",
-        ))
-    }
-}
-
-#[cfg(windows)]
-pub use windows_backend::DurationReader;
-
-pub fn stream(
-    score: &Score,
-    samples_dir: &Path,
-    write: impl FnMut(&[i16]) -> io::Result<()>,
-) -> io::Result<Timing> {
-    if score.is_mdt() {
-        let song = crate::mdrv::Song::load(&score.data)?;
-        song.render(samples_dir, CHUNK_FRAMES, write)?;
-        return Ok(song.timing());
-    }
-    #[cfg(windows)]
-    return windows_backend::stream(score, samples_dir, write);
-    #[cfg(not(windows))]
-    {
-        let _ = samples_dir;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "PMD export requires PMDWin on Windows",
-        ))
-    }
-}
-
-fn start_mdt(score: &Score, samples_dir: &Path) -> io::Result<Arc<Rendered>> {
-    let rendered = Arc::new(Rendered::new(score));
-    let score = score.clone();
-    let samples_dir = samples_dir.to_owned();
-    let target = Arc::downgrade(&rendered);
-    let (ready, started) = mpsc::sync_channel::<io::Result<()>>(1);
-    std::thread::Builder::new()
-        .name("mdt-render".into())
-        .spawn(move || {
-            let mut ready = Some(ready);
-            let result = (|| {
-                let song = crate::mdrv::Song::load(&score.data)?;
-                let timing = song.timing();
-                let _ = score.preview.set(timing);
-                song.render(&samples_dir, CHUNK_FRAMES, |samples| {
-                    let target = target.upgrade().ok_or(io::ErrorKind::Interrupted)?;
-                    target.push(samples)?;
-                    if let Some(ready) = ready.take() {
-                        let _ = ready.send(Ok(()));
-                    }
-                    Ok(())
-                })?;
-                Ok(timing)
-            })();
-            if let Some(ready) = ready {
-                let _ = ready.send(result.map(|_| ()));
-            } else if let Some(target) = target.upgrade() {
-                target.finish(result);
-            }
-        })?;
-    started
-        .recv()
-        .map_err(|_| io::Error::other("MDT renderer stopped"))??;
-    Ok(rendered)
-}
-
-#[cfg(windows)]
-mod windows_backend {
-    use super::{Rendered, Timing, CHUNK_FRAMES, RATE};
-    use crate::pc98::Score;
-    use std::ffi::{c_char, c_void};
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::{Path, PathBuf};
-    use std::ptr::NonNull;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{mpsc, Arc, Weak};
-    use std::{env, fs, io};
-    use windows::core::{GUID, HRESULT, PCSTR, PCWSTR};
-    use windows::Win32::Foundation::{FreeLibrary, HMODULE};
-    use windows::Win32::Globalization::{WideCharToMultiByte, CP_ACP, WC_NO_BEST_FIT_CHARS};
-    use windows::Win32::System::LibraryLoader::{
-        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
-    };
-
-    struct Library(HMODULE);
-
-    impl Drop for Library {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = FreeLibrary(self.0);
-            }
-        }
-    }
-
-    // IFMPMD as declared by PMDWin 0.52 in pcmmusdriver.h. Each worker owns
-    // an instance, created through the DLL factory without COM registration.
-    #[repr(C)]
-    struct DriverVtable {
-        query_interface: usize,
-        add_ref: usize,
-        release: unsafe extern "system" fn(NonNull<Driver>) -> u32,
-        init: unsafe extern "system" fn(NonNull<Driver>, *mut c_char) -> bool,
-        music_load: usize,
-        music_load2: unsafe extern "system" fn(NonNull<Driver>, *mut u8, i32) -> i32,
-        getmusicfilename: usize,
-        music_start: unsafe extern "system" fn(NonNull<Driver>),
-        music_stop: usize,
-        getloopcount: unsafe extern "system" fn(NonNull<Driver>) -> i32,
-        getlength:
-            unsafe extern "system" fn(NonNull<Driver>, *mut c_char, *mut i32, *mut i32) -> bool,
-        getpos: usize,
-        setpos: usize,
-        getpcmdata: unsafe extern "system" fn(NonNull<Driver>, *mut i16, i32),
-        loadrhythmsample: usize,
-        setpcmdir: usize,
-        setpcmrate: unsafe extern "system" fn(NonNull<Driver>, i32),
-    }
-
-    #[repr(C)]
-    struct Driver {
-        vtable: *const DriverVtable,
-    }
-
-    struct Decoder {
-        driver: NonNull<Driver>,
-        _library: Library,
-    }
-
-    impl Decoder {
-        fn vtable(&self) -> &DriverVtable {
-            unsafe { &*self.driver.as_ref().vtable }
-        }
-
-        fn pcm(&self, block: &mut [i16]) -> i32 {
-            unsafe {
-                (self.vtable().getpcmdata)(
-                    self.driver,
-                    block.as_mut_ptr(),
-                    (block.len() / 2) as i32,
-                );
-                (self.vtable().getloopcount)(self.driver)
-            }
-        }
-
-        fn load(&self, score: &[u8]) -> io::Result<()> {
-            let mut score = score.to_vec();
-            let length = i32::try_from(score.len())
-                .map_err(|_| io::Error::other("PMD score is too large"))?;
-            let api = self.vtable();
-            let result = unsafe { (api.music_load2)(self.driver, score.as_mut_ptr(), length) };
-            if result != 0 {
-                return Err(io::Error::other(format!(
-                    "PMDWin could not load this score (code {result})."
-                )));
-            }
-            unsafe {
-                (api.music_start)(self.driver);
-            }
-            Ok(())
-        }
-    }
-
-    impl Drop for Decoder {
-        fn drop(&mut self) {
-            unsafe {
-                (self.vtable().release)(self.driver);
-            }
-        }
-    }
-
-    fn ansi_path(path: &Path) -> io::Result<Vec<u8>> {
-        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-        let mut encoded = vec![0u8; wide.len() * 4];
-        let mut replaced = false.into();
-        let length = unsafe {
-            WideCharToMultiByte(
-                CP_ACP,
-                WC_NO_BEST_FIT_CHARS,
-                &wide,
-                Some(&mut encoded),
-                PCSTR::null(),
-                Some(&mut replaced),
-            )
-        };
-        if length <= 0 || replaced.as_bool() || length >= 240 {
-            return Err(io::Error::other(
-                "PMDWin requires shorter paths in the Windows system code page.",
-            ));
-        }
-
-        encoded.truncate(length as usize);
-        Ok(encoded)
-    }
-
-    fn open(samples_dir: &Path) -> io::Result<Decoder> {
-        let path = match env::var_os("THBGM_PMDWIN_DLL") {
-            Some(path) => std::path::absolute(PathBuf::from(path))?,
-            None => env::current_exe()?.with_file_name("PMDWin.dll"),
-        };
-        if !path.is_file() {
-            return Err(io::Error::new(io::ErrorKind::NotFound,
-                "Install the matching PMDWin 0.52 DLL beside THBGM or set THBGM_PMDWIN_DLL to its path."));
-        }
-        let wide_path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-        let mut directory = ansi_path(samples_dir)?;
-        let library = Library(
-            unsafe {
-                LoadLibraryExW(
-                    PCWSTR(wide_path.as_ptr()),
-                    None,
-                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-                )
-            }
-            .map_err(|error| {
-                io::Error::other(format!(
-                    "Could not load PMDWin at {} ({error})",
-                    path.display()
-                ))
-            })?,
-        );
-        let decoder = unsafe {
-            let factory = GetProcAddress(library.0, PCSTR(c"pmd_CoCreateInstance".as_ptr().cast()))
-                .ok_or_else(|| io::Error::other("PMDWin has no instance factory"))?;
-            let factory: unsafe extern "system" fn(
-                &GUID,
-                *mut c_void,
-                u32,
-                &GUID,
-                *mut *mut Driver,
-            ) -> HRESULT = std::mem::transmute(factory);
-            let class = GUID::from_u128(0x97C7C3F0_35D8_4304_8C1B_AA926E7AEC5C);
-            let interface = GUID::from_u128(0x81977D60_9496_4F20_A3BB_19B19943DA6D);
-            let mut driver = std::ptr::null_mut();
-            factory(&class, std::ptr::null_mut(), 1, &interface, &mut driver).ok()?;
-            let driver = NonNull::new(driver)
-                .ok_or_else(|| io::Error::other("PMDWin returned no decoder"))?;
-            let decoder = Decoder {
-                driver,
-                _library: library,
-            };
-            let api = decoder.vtable();
-            if !(api.init)(driver, directory.as_mut_ptr().cast()) {
-                return Err(io::Error::other(
-                    "PMDWin could not initialize the YM2608 rhythm samples.",
-                ));
-            }
-            (api.setpcmrate)(driver, RATE as i32);
-            decoder
-        };
-        Ok(decoder)
-    }
-
-    pub struct DurationReader {
-        decoder: Decoder,
-        scratch: PathBuf,
-        filename: Vec<u8>,
-    }
-
-    impl DurationReader {
-        pub fn new(samples_dir: &Path) -> io::Result<Self> {
-            let decoder = open(samples_dir)?;
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            // PMDWin's timing API takes a filename. One temporary score serves
-            // the whole scan and is deleted when the scan completes or is canceled.
-            loop {
-                let id = NEXT.fetch_add(1, Ordering::Relaxed);
-                let scratch = env::temp_dir().join(format!("thbgm-{}-{id}.m", std::process::id()));
-                let filename = ansi_path(&scratch)?;
-                match fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&scratch)
-                {
-                    Ok(_) => {
-                        return Ok(Self {
-                            decoder,
-                            scratch,
-                            filename,
-                        })
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-
-        pub fn timing(&mut self, score: &Score) -> Option<Timing> {
-            if let Some(timing) = score.preview.get() {
-                return Some(*timing);
-            }
-            fs::write(&self.scratch, &score.data).ok()?;
-            let mut length = 0;
-            let mut loop_length = 0;
-            let measured = unsafe {
-                (self.decoder.vtable().getlength)(
-                    self.decoder.driver,
-                    self.filename.as_mut_ptr().cast(),
-                    &mut length,
-                    &mut loop_length,
-                )
-            };
-            if !measured || length <= 0 {
-                return None;
-            }
-            let to_frames = |milliseconds| u64::from(RATE) * milliseconds as u64 / 1000;
-            let timing = Timing {
-                frames: to_frames(length),
-                loop_frame: (0 < loop_length && loop_length <= length)
-                    .then(|| to_frames(length - loop_length)),
-            };
-            let _ = score.preview.set(timing);
-            Some(timing)
-        }
-    }
-
-    impl Drop for DurationReader {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.scratch);
-        }
-    }
-
-    pub fn start(score: &Score, samples_dir: &Path) -> io::Result<Arc<Rendered>> {
-        let rendered = Arc::new(Rendered::new(score));
-        let render_score = Arc::clone(&score.data);
-        let target = Arc::downgrade(&rendered);
-        let directory = samples_dir.to_owned();
-        let (ready, started) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name("pmd-render".into())
-            .spawn(move || {
-                match open(&directory).and_then(|decoder| {
-                    decoder.load(&render_score)?;
-                    Ok(decoder)
-                }) {
-                    Ok(decoder) => render(&decoder, target, ready),
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
-                    }
-                }
-            })?;
-        // Wait for the decoder and the first small PCM buffer. The rest of
-        // the score is rendered independently of the playback control thread.
-        started
-            .recv()
-            .map_err(|_| io::Error::other("PMDWin renderer stopped"))??;
-        if score.preview.get().is_none() {
-            // Search results and saved playlists can start before the game
-            // list has measured this score.
-            let score = score.clone();
-            let directory = samples_dir.to_owned();
-            let _ = std::thread::Builder::new()
-                .name("pmd-timing".into())
-                .spawn(move || {
-                    if let Ok(mut reader) = DurationReader::new(&directory) {
-                        reader.timing(&score);
-                    }
-                });
-        }
-        Ok(rendered)
-    }
-
-    fn render(decoder: &Decoder, target: Weak<Rendered>, ready: mpsc::SyncSender<io::Result<()>>) {
-        let mut ready = Some(ready);
-        let mut chunk = Vec::with_capacity(CHUNK_FRAMES * 2);
-        let result = render_pcm::<64>(decoder, |block, boundary, timing| {
-            if target.strong_count() == 0 {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            chunk.extend_from_slice(block);
-            if chunk.len() == CHUNK_FRAMES * 2 || boundary || timing.is_some() {
-                let Some(target) = target.upgrade() else {
-                    return Err(io::ErrorKind::Interrupted.into());
-                };
-                if !chunk.is_empty() {
-                    target.push(&chunk)?;
-                    chunk.clear();
-                }
-                if let Some(timing) = timing {
-                    let _ = target.progress.timing.set(timing);
-                }
-                if let Some(sender) = ready.take() {
-                    let _ = sender.send(Ok(()));
-                }
-            }
-            Ok(())
-        });
-        if let Some(sender) = ready {
-            let _ = sender.send(result.map(|_| ()));
-        } else if let Some(target) = target.upgrade() {
-            target.finish(result);
-        }
-    }
-
-    pub fn stream(
-        score: &Score,
-        samples_dir: &Path,
-        mut write: impl FnMut(&[i16]) -> io::Result<()>,
-    ) -> io::Result<Timing> {
-        let decoder = open(samples_dir)?;
-        decoder.load(&score.data)?;
-        // Measure the boundary one frame at a time, but deliver PCM in blocks.
-        let mut pcm = Vec::with_capacity(CHUNK_FRAMES * 2);
-        let mut measured = 0;
-        render_pcm::<1>(&decoder, |block, boundary, _| {
-            pcm.extend_from_slice(block);
-            measured += 1;
-            if measured == CHUNK_FRAMES || boundary {
-                write(&pcm)?;
-                pcm.clear();
-                measured = 0;
-            }
-            Ok(())
-        })
-        .and_then(|timing| {
-            write(&pcm)?;
-            Ok(timing)
-        })
-    }
-
-    fn render_pcm<const BLOCK: usize>(
-        decoder: &Decoder,
-        mut write: impl FnMut(&[i16], bool, Option<Timing>) -> io::Result<()>,
-    ) -> io::Result<Timing> {
-        const MAX_FRAMES: usize = RATE as usize * 60 * 15;
-        let mut block = vec![0; BLOCK * 2];
-        let mut first_loop = None;
-        for frame in (0..MAX_FRAMES).step_by(BLOCK) {
-            let count = decoder.pcm(&mut block);
-            let timing = if count < 0 || frame + BLOCK >= MAX_FRAMES {
-                Some(Timing {
-                    frames: first_loop.unwrap_or(frame + BLOCK) as u64,
-                    loop_frame: None,
-                })
-            } else if let Some(end) = first_loop.filter(|_| count >= 2) {
-                Some(Timing {
-                    frames: end as u64,
-                    loop_frame: Some(end.saturating_sub(frame - end) as u64),
-                })
-            } else {
-                if count == 1 && first_loop.is_none() {
-                    first_loop = Some(frame);
-                }
-                None
-            };
-            let samples = if first_loop.is_none() {
-                &block[..]
-            } else {
-                &[]
-            };
-            write(samples, first_loop == Some(frame), timing)?;
-            if let Some(timing) = timing {
-                return Ok(timing);
-            }
-        }
-        Err(io::Error::other(
-            "PMDWin did not finish rendering the score",
-        ))
     }
 }

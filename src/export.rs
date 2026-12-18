@@ -1413,10 +1413,9 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
-    #[ignore = "requires the PC-98 collection and the official PMDWin DLL"]
-    fn exports_pc98_from_pmdwin_to_wav() {
+    #[ignore = "requires the PC-98 collection"]
+    fn exports_pc98_pmd_to_wav() {
         let library = PathBuf::from(std::env::var_os("THBGM_TEST_PC98").unwrap());
         let path = bgm::scan_library(&library)
             .unwrap()
@@ -1432,10 +1431,7 @@ mod tests {
         let PlaylistEntry::Pc98 { score, .. } = &entry else {
             unreachable!()
         };
-        let timing = pmd::DurationReader::new(path.parent().unwrap())
-            .unwrap()
-            .timing(score)
-            .unwrap();
+        let timing = pmd::timing(score).unwrap();
         let folder = Fixture::new();
         let report = run(
             &[entry],
@@ -1450,7 +1446,7 @@ mod tests {
         assert_eq!(report.written, 1, "{:?}", report.errors);
         let mut reader = hound::WavReader::open(folder.path().join("ST01.wav")).unwrap();
         let target = timing.frames * 2 - timing.loop_frame.unwrap();
-        assert!(u64::from(reader.duration()).abs_diff(target) < u64::from(pmd::RATE));
+        assert_eq!(u64::from(reader.duration()), target);
         reader.seek(reader.duration() - 1).unwrap();
         assert_eq!(
             reader

@@ -1,1 +1,2 @@
 tools/** linguist-detectable=false
+native/ym2608/ymfm/** text eol=lf linguist-vendored

@@ -2,11 +2,11 @@
 
 A Rust desktop player for Touhou music. It streams tracks directly from game archives and uses the native loop points when available. The player also supports MP3, WAV, FLAC, and OGG files.
 
-On Windows, build with `cargo build --release`, then open `target\release\touhou_bgm_player.exe` to launch the player without a console window.
+Building requires Rust and a C++17 compiler. On Windows, install the MSVC C++ build tools, run `cargo build --release`, then open `target\release\touhou_bgm_player.exe` to launch the player without a console window.
 
 ## Inspiration
 
-- [DTM9025/musicroom](https://github.com/DTM9025/musicroom) — inspiration for the block-based renderer!! <3
+- [DTM9025/musicroom](https://github.com/DTM9025/musicroom) — inspiration for the block-based renderer AND tagging system!! <3
 - [BearKidsTeam/thplayer](https://github.com/BearKidsTeam/thplayer) — the original inspiration for this project!!!!! <333
 
 ## Open a game
@@ -108,9 +108,11 @@ THBGM reads the FM tracks directly from Touhou 1–5 `.hdi` images. The library 
 
 The track list fills in durations in the background when you open an image. For looping tracks, the duration covers the intro and one pass through the loop.
 
-Touhou 2–5 playback on Windows requires C60’s [PMDWin 0.52](https://c60.la.coocan.jp/download.html). Put the matching `PMDWin.dll` next to the THBGM executable (`target\debug` for `cargo run`), or set `THBGM_PMDWIN_DLL` to its full path. Keep the collection’s `2608_*.WAV` rhythm samples beside the images. Playback starts as soon as the first audio buffer is ready. You can seek within the buffered portion as it grows.
+Touhou 2–5 playback and export use the built-in Rust PMD sequencer and [ymfm](https://github.com/aaronsgiles/ymfm) to emulate the YM2608’s FM and SSG channels. This includes the FM 26K arrangements. Touhou 1 keeps its MDRV98 synthesizer. No PMDWin DLL or separate emulator is required.
 
-Touhou 1 uses a built-in MDRV98 score decoder and software synthesizer. Open `th01j.hdi` to play or export its MDT scores. The synthesizer approximates the PC-98 sound and uses the collection’s `2608_*.WAV` rhythm samples when present.
+Keep the collection’s `2608_*.WAV` files beside the images for sampled drums. THBGM synthesizes any missing drums. The [ymfm source and license](native/ym2608/ymfm/) are included in the repository.
+
+Playback starts with the first audio buffer. You can seek within the buffered portion as it grows.
 
 ## Windows MIDI soundtracks
 

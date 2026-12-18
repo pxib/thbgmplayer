@@ -24,7 +24,7 @@ use std::time::Duration;
 #[cfg(windows)]
 mod software;
 
-type DurationUpdate = Result<(usize, Option<f64>), String>;
+type DurationUpdate = (usize, Option<f64>);
 type LibraryShuffleResult = Result<(Vec<PlaylistEntry>, usize), String>;
 
 struct PendingDurations {
@@ -310,12 +310,7 @@ impl TouhouPlayerApp {
         } else {
             String::new()
         };
-        if let Some(PlaylistEntry::Pc98 { path, score }) = self.playlist.first() {
-            let mdt = score.is_mdt();
-            if !mdt && !cfg!(windows) {
-                return;
-            }
-            let source = path.clone();
+        if let Some(PlaylistEntry::Pc98 { .. }) = self.playlist.first() {
             let entries = Arc::downgrade(&self.playlist);
             let scan_lock = Arc::clone(&self.duration_scan_lock);
             let keep_alive = Arc::new(());
@@ -325,7 +320,7 @@ impl TouhouPlayerApp {
             match std::thread::Builder::new()
                 .name("pc98-durations".to_owned())
                 .spawn(move || {
-                    // A replaced scan can finish its current probe before the next opens PMDWin.
+                    // A replaced scan can finish its current probe before the next starts.
                     let _scan = scan_lock.lock();
                     if pending.strong_count() == 0 {
                         return;
@@ -333,50 +328,14 @@ impl TouhouPlayerApp {
                     let Some(entries) = entries.upgrade() else {
                         return;
                     };
-                    #[cfg(windows)]
-                    let mut reader = match (!mdt)
-                        .then(|| {
-                            std::path::absolute(source).and_then(|path| {
-                                let folder = path.parent().ok_or_else(|| {
-                                    std::io::Error::other("Missing disk image folder")
-                                })?;
-                                crate::pmd::DurationReader::new(folder)
-                            })
-                        })
-                        .transpose()
-                    {
-                        Ok(reader) => reader,
-                        Err(error) => {
-                            let _ = sender.send(Err(error.to_string()));
-                            drop(sender);
-                            ctx.request_repaint();
-                            return;
-                        }
-                    };
                     for (index, entry) in entries.iter().enumerate() {
                         if pending.strong_count() == 0 {
                             break;
                         }
                         if let PlaylistEntry::Pc98 { score, .. } = entry {
-                            let timing = if score.is_mdt() {
-                                score.preview.get().copied().or_else(|| {
-                                    let timing =
-                                        crate::mdrv::Song::load(&score.data).ok()?.timing();
-                                    let _ = score.preview.set(timing);
-                                    Some(timing)
-                                })
-                            } else {
-                                #[cfg(windows)]
-                                {
-                                    reader.as_mut().and_then(|reader| reader.timing(score))
-                                }
-                                #[cfg(not(windows))]
-                                {
-                                    None
-                                }
-                            };
+                            let timing = crate::pmd::timing(score).ok();
                             if sender
-                                .send(Ok((index, timing.map(|timing| timing.seconds()))))
+                                .send((index, timing.map(|timing| timing.seconds())))
                                 .is_err()
                             {
                                 break;
@@ -404,9 +363,8 @@ impl TouhouPlayerApp {
         };
         loop {
             match updates.receiver.try_recv() {
-                Ok(Ok((index, Some(seconds)))) => self.track_durations[index] = track_time(seconds),
-                Ok(Ok((_, None))) => {}
-                Ok(Err(error)) => self.status = format!("Could not read PC-98 durations: {error}"),
+                Ok((index, Some(seconds))) => self.track_durations[index] = track_time(seconds),
+                Ok((_, None)) => {}
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.duration_updates = None;
@@ -3639,13 +3597,12 @@ mod tests {
                 .receiver
                 .recv_timeout(Duration::from_secs(2))
                 .unwrap(),
-            Ok((0, Some(20.0)))
+            (0, Some(20.0))
         );
     }
 
-    #[cfg(windows)]
     #[test]
-    #[ignore = "requires the PC-98 collection and PMDWin"]
+    #[ignore = "requires the PC-98 collection"]
     fn shows_pc98_track_durations_without_starting_playback() {
         let root = PathBuf::from(std::env::var_os("THBGM_TEST_PC98").unwrap()).join("GAMES");
         let mut app = TouhouPlayerApp::default();
@@ -4046,6 +4003,7 @@ mod tests {
     fn saved_settings_round_trip_volume_game_index_path_and_track() {
         let settings = PlayerSettings {
             volume: 37,
+            export_folder: "Music/Exports".to_owned(),
             playback_mode: PlaybackMode::Shuffle,
             playback_settings: PlaybackSettings {
                 loops: LoopCount::Finite(NonZeroU32::new(3).unwrap()),

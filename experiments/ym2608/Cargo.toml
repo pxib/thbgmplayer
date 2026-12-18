@@ -1,0 +1,18 @@
+[package]
+name = "thbgm-ym2608"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = ["ym2608"]
+ym2608 = ["dep:thbgm-ym2608-core"]
+
+[dependencies]
+encoding_rs = "0.8"
+hound = "3.5"
+thbgm-ym2608-core = { path = "../../native/ym2608", optional = true }
+
+[profile.release]
+lto = "fat"
+strip = "symbols"

@@ -4,7 +4,7 @@
 //! cadc5ecfaba37e11681290b287a6c999fbf821be). See mdrv/LICENSE.
 
 mod sequence;
-mod synth;
+pub(crate) mod synth;
 
 use crate::pmd::{Timing, RATE};
 use sequence::{Channel, Note, Track};

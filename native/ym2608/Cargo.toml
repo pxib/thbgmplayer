@@ -1,0 +1,9 @@
+[package]
+name = "thbgm-ym2608-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+links = "ymfm_opna"
+
+[build-dependencies]
+cc = "1"

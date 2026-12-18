@@ -1,5 +1,19 @@
 # CPU and memory audit
 
+## December 18, 2026 YM2608 integration
+
+TH2–5 playback and export now share the statically linked ymfm renderer. The Windows release grew from 7,921,664 to 7,946,752 bytes (+24.5 KiB). TH1 still uses MDRV98. The PMD duration scan does not construct a chip.
+
+All 255 Japanese TH2–5 scores rendered for their entire first pass, with exact frame counts, signal and no samples at the 16-bit limits. The production renderer produced byte-identical WAVs to the [listening experiment](experiments/ym2608/README.md) for `BOSS1.M`, `00MM.M`, `ST02.M86` and `ST01.M2`. The reference files were the individual YM2608 renders before level matching.
+
+## December 18, 2026 initial PC-98 playback measurements
+
+The initial PMD implementation shared the MDRV98 synthesizer. Duration scans advance to each part's next command in memory. Playback renders one pass in 2,048-frame blocks and uses the existing 64 KiB PCM cache with a temporary file for the tail. The decoder keeps per-part state and repeat counters without expanding the score into a list of notes. No external PMD driver or temporary score file is needed.
+
+On one Windows test run, the first buffer was ready in 0.73–2.52 ms for four tracks, one each from Touhou 2–5. The duration scan for Touhou 5's 173 tracks took 45 ms. These are test-profile observations with cached timing for the playback probes. They exclude output-device latency. The release executable was 7,921,664 bytes, up 24 KiB from the previous local executable. The size difference includes any other changes between the two builds.
+
+To repeat the checks, set `THBGM_TEST_PC98` to the collection folder containing `GAMES` and run `cargo test -- pc98 exports_touhou_1 --ignored --nocapture`. The full render checks every PMD score for a signal, clipping and exact agreement between the duration scan and emitted frame count.
+
 ## December 17, 2026 performance pass
 
 Windows release probes compared `c20f90a` with the updated player. Each figure below is the median of three runs per build. Each run used one warm-up and seven timed iterations. The second pair reversed the build order.
