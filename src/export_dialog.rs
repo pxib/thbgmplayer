@@ -227,7 +227,7 @@ impl ExportDialog {
             if self.format.has_bitrate() {
                 ui.label(format!("{} bitrate", self.format.label()));
                 ui.add(
-                    egui::Slider::new(&mut self.bitrate, 4..=320)
+                    egui::Slider::new(&mut self.bitrate, 2..=320)
                         .suffix(" kbps")
                         .step_by(1.0),
                 );
