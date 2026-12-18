@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod pmdwin;
 mod sequence;
 
 use crate::pc98::Score;
@@ -10,6 +12,20 @@ use std::sync::{
 };
 use std::time::Duration;
 use std::{io, path::Path, sync::mpsc};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Renderer {
+    #[default]
+    Ym2608,
+    PmdWin,
+}
+
+pub fn pmdwin_available() -> bool {
+    #[cfg(windows)]
+    return pmdwin::available();
+    #[cfg(not(windows))]
+    false
+}
 
 pub const RATE: u32 = 44_100;
 const CHUNK_FRAMES: usize = 2048;
@@ -305,6 +321,7 @@ pub fn timing(score: &Score) -> io::Result<Timing> {
 }
 
 pub fn stream(
+    renderer: Renderer,
     score: &Score,
     samples_dir: &Path,
     write: impl FnMut(&[i16]) -> io::Result<()>,
@@ -315,12 +332,26 @@ pub fn stream(
         song.render(samples_dir, CHUNK_FRAMES, write)?;
         return Ok(song.timing());
     }
+    if renderer == Renderer::PmdWin {
+        #[cfg(windows)]
+        {
+            // The native scan gives an early duration estimate. The DLL
+            // provides the actual playback and export boundaries.
+            let _ = timing(score);
+            return pmdwin::stream(score, samples_dir, write);
+        }
+        #[cfg(not(windows))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "PMDWin requires Windows",
+        ));
+    }
     let timing = timing(score)?;
     sequence::render(&score.data, samples_dir, timing.frames, write)?;
     Ok(timing)
 }
 
-pub fn start(score: &Score, samples_dir: &Path) -> io::Result<Arc<Rendered>> {
+pub fn start(renderer: Renderer, score: &Score, samples_dir: &Path) -> io::Result<Arc<Rendered>> {
     let rendered = Arc::new(Rendered::new(score));
     let score = score.clone();
     let samples_dir = samples_dir.to_owned();
@@ -330,8 +361,11 @@ pub fn start(score: &Score, samples_dir: &Path) -> io::Result<Arc<Rendered>> {
         .name("pc98-render".into())
         .spawn(move || {
             let mut ready = Some(ready);
-            let result = stream(&score, &samples_dir, |samples| {
+            let result = stream(renderer, &score, &samples_dir, |samples| {
                 let target = target.upgrade().ok_or(io::ErrorKind::Interrupted)?;
+                if samples.is_empty() {
+                    return Ok(());
+                }
                 target.push(samples)?;
                 if let Some(ready) = ready.take() {
                     let _ = ready.send(Ok(()));
@@ -441,7 +475,7 @@ mod tests {
                         for score in batch {
                             let mut count = 0;
                             let mut peak = 0;
-                            let timing = stream(score, dir, |samples| {
+                            let timing = stream(Renderer::Ym2608, score, dir, |samples| {
                                 count += samples.len();
                                 for sample in samples {
                                     peak = peak.max(sample.unsigned_abs());
@@ -466,6 +500,18 @@ mod tests {
     #[test]
     #[ignore = "requires the PC-98 collection"]
     fn starts_pc98_tracks_while_they_are_still_rendering() {
+        check_pc98_playback(Renderer::Ym2608);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the PC-98 collection and PMDWin.dll"]
+    fn starts_pc98_tracks_with_pmdwin() {
+        assert!(pmdwin_available());
+        check_pc98_playback(Renderer::PmdWin);
+    }
+
+    fn check_pc98_playback(renderer: Renderer) {
         use crate::{bgm, pc98};
         use std::time::Instant;
         let collection = std::path::PathBuf::from(std::env::var_os("THBGM_TEST_PC98").unwrap());
@@ -488,7 +534,7 @@ mod tests {
             let folder = path.parent().unwrap();
             let preview = timing(score).unwrap();
             let started = Instant::now();
-            let audio = start(score, folder).unwrap();
+            let audio = start(renderer, score, folder).unwrap();
             let ready = started.elapsed();
             assert!(
                 audio.progress.timing().is_none(),
@@ -502,12 +548,28 @@ mod tests {
             }
             let timing = audio.progress.timing().expect("PMD render did not finish");
             assert!(timing.frames > u64::from(RATE), "{name} {filename}");
-            assert_eq!(preview.frames, timing.frames, "{name} {filename}");
+            assert!(
+                audio.progress.error().is_none(),
+                "{:?}",
+                audio.progress.error()
+            );
+            if renderer == Renderer::Ym2608 {
+                assert_eq!(preview.frames, timing.frames, "{name} {filename}");
+            } else {
+                assert!(
+                    (preview.seconds() - timing.seconds()).abs() < 1.0,
+                    "{name} {filename}: {preview:?} {timing:?}"
+                );
+            }
             if filename == "00MM.M" {
                 let measured_loop = preview.loop_frame.unwrap();
                 let rendered_loop = timing.loop_frame.unwrap();
                 assert!(rendered_loop > u64::from(RATE) * 20);
-                assert_eq!(measured_loop, rendered_loop);
+                if renderer == Renderer::Ym2608 {
+                    assert_eq!(measured_loop, rendered_loop);
+                } else {
+                    assert!(measured_loop.abs_diff(rendered_loop) < u64::from(RATE));
+                }
             }
             assert!(
                 PmdSource::new(Arc::clone(&audio), 0, false, Arc::new(AtomicU64::new(0)))

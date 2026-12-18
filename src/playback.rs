@@ -78,6 +78,7 @@ impl FadeOut {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PlaybackSettings {
+    pub pc98_renderer: crate::pmd::Renderer,
     pub loops: LoopCount,
     pub fade: FadeOut,
 }
@@ -91,6 +92,7 @@ impl PlaybackSettings {
             (_, LoopCount::ByMode) => PlayOptions::ONCE.passes,
         };
         PlayOptions {
+            pc98_renderer: self.pc98_renderer,
             passes,
             fade_seconds: if passes.is_some() {
                 self.fade.seconds()

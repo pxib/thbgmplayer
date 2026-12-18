@@ -108,9 +108,12 @@ THBGM reads the FM tracks directly from Touhou 1–5 `.hdi` images. The library 
 
 The track list fills in durations in the background when you open an image. For looping tracks, the duration covers the intro and one pass through the loop.
 
-Touhou 2–5 playback and export use the built-in Rust PMD sequencer and [ymfm](https://github.com/aaronsgiles/ymfm) to emulate the YM2608’s FM and SSG channels. This includes the FM 26K arrangements. Touhou 1 keeps its MDRV98 synthesizer. No PMDWin DLL or separate emulator is required.
+Choose **Settings → Playback → PC-98 Renderer** for Touhou 2–5 playback and export, including FM 26K arrangements. Changing the renderer restarts the current Touhou 2–5 track and applies to new exports. Touhou 1 always uses MDRV98.
 
-Keep the collection’s `2608_*.WAV` files beside the images for sampled drums. THBGM synthesizes any missing drums. The [ymfm source and license](native/ym2608/ymfm/) are included in the repository.
+- **YM2608** is the default. It uses the built-in Rust PMD sequencer and [ymfm](https://github.com/aaronsgiles/ymfm) for FM and SSG. The [ymfm source and license](native/ym2608/ymfm/) are included in the repository.
+- **PMDWin** is optional on Windows. Place C60’s [PMDWin 0.52](https://c60.la.coocan.jp/download.html) `PMDWin.dll` beside the player executable or set `THBGM_PMDWIN_DLL` to its full path. Match the DLL to the player's architecture. Reopen Settings to check again. PMDWin is grayed out if the player cannot load a compatible DLL. The player remembers your selection and falls back to YM2608 at startup if PMDWin is unavailable.
+
+Keep the collection’s `2608_*.WAV` rhythm samples beside the images. The built-in renderer synthesizes any missing drums.
 
 Playback starts with the first audio buffer. You can seek within the buffered portion as it grows.
 

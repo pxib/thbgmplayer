@@ -242,15 +242,25 @@ pub fn directory_playlist(path: &Path) -> Vec<PlaylistEntry> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayOptions {
+    pub pc98_renderer: pmd::Renderer,
     pub passes: Option<NonZeroU32>,
     pub fade_seconds: f64,
 }
 
 impl PlayOptions {
     pub const ONCE: Self = Self {
+        pc98_renderer: pmd::Renderer::Ym2608,
         passes: NonZeroU32::new(1),
         fade_seconds: 0.0,
     };
+
+    // A renderer change should only restart TH2–5.
+    fn for_entry(mut self, entry: &PlaylistEntry) -> Self {
+        if !matches!(entry, PlaylistEntry::Pc98 { score, .. } if !score.is_mdt()) {
+            self.pc98_renderer = pmd::Renderer::default();
+        }
+        self
+    }
 
     fn repeats(self) -> bool {
         self.passes.is_none_or(|passes| passes.get() > 1)
@@ -271,6 +281,13 @@ struct Segment {
 pub(crate) type SourceFinished = Arc<dyn Fn(&Arc<AtomicU64>) + Send + Sync>;
 
 #[derive(Clone)]
+struct RenderedPmd {
+    renderer: pmd::Renderer,
+    data: Arc<[u8]>,
+    audio: Arc<pmd::Rendered>,
+}
+
+#[derive(Clone)]
 struct RenderedMidi {
     path: Arc<Path>,
     track: Arc<Track>,
@@ -281,7 +298,7 @@ pub struct Player {
     sink: Option<Sink>,
     playback: Option<Playback>,
     volume: f32,
-    rendered_pmd: Option<(Arc<[u8]>, Arc<pmd::Rendered>)>,
+    rendered_pmd: Option<RenderedPmd>,
     rendered_midi: Option<RenderedMidi>,
     source_finished: SourceFinished,
     stream_handle: OutputStreamHandle,
@@ -363,7 +380,16 @@ impl Player {
         entry: &PlaylistEntry,
         options: PlayOptions,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.start(entry, Segment { options, pass: 0 }, 0.0, None, false)
+        self.start(
+            entry,
+            Segment {
+                options: options.for_entry(entry),
+                pass: 0,
+            },
+            0.0,
+            None,
+            false,
+        )
     }
 
     fn start(
@@ -428,16 +454,26 @@ impl Player {
                 }
             }
             PlaylistEntry::Pc98 { path, score } => {
+                let renderer = segment.options.pc98_renderer;
                 let audio = match &self.rendered_pmd {
-                    Some((data, audio)) if Arc::ptr_eq(data, &score.data) => Arc::clone(audio),
+                    Some(cached)
+                        if cached.renderer == renderer
+                            && Arc::ptr_eq(&cached.data, &score.data) =>
+                    {
+                        Arc::clone(&cached.audio)
+                    }
                     _ => {
                         let sample_dir = std::path::absolute(path)?;
                         let sample_dir = sample_dir.parent().unwrap();
-                        pmd::start(score, sample_dir)?
+                        pmd::start(renderer, score, sample_dir)?
                     }
                 };
                 let frame = frame_at(seconds, pmd::RATE).min(audio.progress.seek_limit());
-                rendered_pmd = Some((Arc::clone(&score.data), Arc::clone(&audio)));
+                rendered_pmd = Some(RenderedPmd {
+                    renderer,
+                    data: Arc::clone(&score.data),
+                    audio: Arc::clone(&audio),
+                });
                 Timeline::append_rendered(&sink, audio, frame, None, segment, source_finished)
             }
         };
@@ -525,8 +561,15 @@ impl Player {
 
     pub fn set_options(&mut self, options: PlayOptions) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(playback) = &self.playback {
-            if playback.timeline.segment.options != options && self.is_active() {
-                let (frame, pass) = playback.timeline.cursor();
+            let current = playback.timeline.segment.options;
+            let options = options.for_entry(&playback.entry);
+            if current != options && self.is_active() {
+                // A fresh renderer has no buffered audio to seek into.
+                let (frame, pass) = if current.pc98_renderer == options.pc98_renderer {
+                    playback.timeline.cursor()
+                } else {
+                    (0, 0)
+                };
                 self.start(
                     &playback.entry.clone(),
                     Segment {
@@ -1043,6 +1086,51 @@ mod tests {
     use super::*;
     use rodio::buffer::SamplesBuffer;
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the PC-98 collection, PMDWin.dll and an audio device"]
+    fn switches_pc98_renderer_only_for_pmd_tracks() {
+        let folder = PathBuf::from(std::env::var_os("THBGM_TEST_PC98").unwrap()).join("GAMES");
+        let mut player = Player::new_with_device(None, Arc::new(|_| {})).unwrap();
+        player.set_volume(0.0);
+        for game in ["th01j.hdi", "th04j.hdi"] {
+            let entries = archive_playlist(&folder.join(game), None).unwrap();
+            let entry = if game == "th01j.hdi" {
+                &entries[0]
+            } else {
+                entries
+                    .iter()
+                    .find(|entry| entry.filename() == Some("ST01.M86"))
+                    .unwrap()
+            };
+            player.play(entry, PlayOptions::ONCE).unwrap();
+            player.pause();
+            let initial = player.rendered_pmd.clone().unwrap();
+            player
+                .set_options(PlayOptions {
+                    pc98_renderer: pmd::Renderer::PmdWin,
+                    ..PlayOptions::ONCE
+                })
+                .unwrap();
+            let current = player.rendered_pmd.clone().unwrap();
+            assert_eq!(
+                Arc::ptr_eq(&initial.audio, &current.audio),
+                game == "th01j.hdi"
+            );
+            assert!(player.is_paused());
+            player.seek(0.0).unwrap();
+            assert!(Arc::ptr_eq(
+                &current.audio,
+                &player.rendered_pmd.as_ref().unwrap().audio
+            ));
+            player.set_options(PlayOptions::ONCE).unwrap();
+            assert_eq!(
+                player.rendered_pmd.as_ref().unwrap().renderer,
+                pmd::Renderer::Ym2608
+            );
+        }
+    }
+
     #[test]
     fn dropping_a_queued_track_releases_its_decoder_before_the_mixer_runs() {
         let (sink, mut output) = Sink::new_idle();
@@ -1120,6 +1208,7 @@ mod tests {
                 options: PlayOptions {
                     passes: NonZeroU32::new(2),
                     fade_seconds: 1.0,
+                    ..PlayOptions::ONCE
                 },
                 pass: 0,
             },
@@ -1155,6 +1244,7 @@ mod tests {
                 options: PlayOptions {
                     passes: NonZeroU32::new(2),
                     fade_seconds: 1.0,
+                    ..PlayOptions::ONCE
                 },
                 pass: 1,
             },

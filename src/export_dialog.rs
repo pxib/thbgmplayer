@@ -133,6 +133,7 @@ impl ExportDialog {
         ctx: &egui::Context,
         room: &MusicRoom,
         language: TitleLanguage,
+        pc98_renderer: crate::pmd::Renderer,
         #[cfg(windows)] owner: Option<windows::Win32::Foundation::HWND>,
     ) {
         self.poll();
@@ -161,6 +162,7 @@ impl ExportDialog {
                 ui,
                 room,
                 language,
+                pc98_renderer,
                 #[cfg(windows)]
                 owner,
             ),
@@ -236,6 +238,7 @@ impl ExportDialog {
         ui: &mut egui::Ui,
         room: &MusicRoom,
         language: TitleLanguage,
+        pc98_renderer: crate::pmd::Renderer,
         #[cfg(windows)] owner: Option<windows::Win32::Foundation::HWND>,
     ) {
         if self.entries.len() == 1 {
@@ -284,6 +287,7 @@ impl ExportDialog {
             .ok()
             .zip(fade.ok())
             .map(|(passes, fade_seconds)| Options {
+                pc98_renderer,
                 format: self.format,
                 bitrate: self.bitrate,
                 passes,
@@ -640,6 +644,7 @@ mod tests {
                         ctx,
                         &room,
                         TitleLanguage::English,
+                        Default::default(),
                         #[cfg(windows)]
                         None,
                     );
@@ -722,6 +727,7 @@ mod tests {
                         ctx,
                         &room,
                         TitleLanguage::English,
+                        Default::default(),
                         #[cfg(windows)]
                         None,
                     );
@@ -772,6 +778,7 @@ mod tests {
             Arc::default(),
             std::env::temp_dir(),
             Options {
+                pc98_renderer: Default::default(),
                 format: Format::Wav,
                 bitrate: 192,
                 passes: NonZeroU32::MIN,

@@ -735,6 +735,7 @@ mod tests {
                     std::sync::Arc::from([playlist[0].clone()]),
                     folder.clone(),
                     Options {
+                        pc98_renderer: Default::default(),
                         format: Format::Wav,
                         bitrate: 0,
                         passes: NonZeroU32::MIN,

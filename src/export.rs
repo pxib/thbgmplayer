@@ -64,6 +64,7 @@ impl Format {
 
 #[derive(Clone)]
 pub struct Options {
+    pub pc98_renderer: pmd::Renderer,
     pub format: Format,
     pub bitrate: u16,
     pub passes: NonZeroU32,
@@ -380,7 +381,7 @@ fn export_one(
         Err(error) => return Err(error),
     };
     let scratch = Scratch::new(destination.parent().unwrap())?;
-    let audio = Audio::prepare(entry, &scratch, cancel)?;
+    let audio = Audio::prepare(entry, &scratch, cancel, options.pc98_renderer)?;
     let loop_frames = audio.frames - audio.loop_frame;
     let frames = loop_frames
         .checked_mul(u64::from(options.passes.get()))
@@ -546,6 +547,7 @@ impl<'a> Audio<'a> {
         entry: &'a PlaylistEntry,
         scratch: &Scratch,
         cancel: &AtomicBool,
+        renderer: pmd::Renderer,
     ) -> io::Result<Self> {
         check_cancel(cancel)?;
         let audio = match entry {
@@ -578,7 +580,7 @@ impl<'a> Audio<'a> {
             PlaylistEntry::Pc98 { path, score } => Self::spool(scratch, |writer| {
                 let path = std::path::absolute(path)?;
                 let mut bytes = Vec::new();
-                let timing = pmd::stream(score, path.parent().unwrap(), |block| {
+                let timing = pmd::stream(renderer, score, path.parent().unwrap(), |block| {
                     check_cancel(cancel)?;
                     bytes.resize(block.len() * 2, 0);
                     LittleEndian::write_i16_into(block, &mut bytes);
@@ -970,6 +972,7 @@ mod tests {
 
     fn options(format: Format) -> Options {
         Options {
+            pc98_renderer: pmd::Renderer::default(),
             format,
             bitrate: 192,
             passes: NonZeroU32::new(2).unwrap(),
@@ -1416,6 +1419,17 @@ mod tests {
     #[test]
     #[ignore = "requires the PC-98 collection"]
     fn exports_pc98_pmd_to_wav() {
+        check_pc98_export(pmd::Renderer::Ym2608);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the PC-98 collection and PMDWin.dll"]
+    fn exports_pc98_pmdwin_to_wav() {
+        check_pc98_export(pmd::Renderer::PmdWin);
+    }
+
+    fn check_pc98_export(renderer: pmd::Renderer) {
         let library = PathBuf::from(std::env::var_os("THBGM_TEST_PC98").unwrap());
         let path = bgm::scan_library(&library)
             .unwrap()
@@ -1431,12 +1445,25 @@ mod tests {
         let PlaylistEntry::Pc98 { score, .. } = &entry else {
             unreachable!()
         };
-        let timing = pmd::timing(score).unwrap();
+        let mut head = Vec::new();
+        let timing = match renderer {
+            pmd::Renderer::Ym2608 => pmd::timing(score).unwrap(),
+            pmd::Renderer::PmdWin => {
+                pmd::stream(renderer, score, path.parent().unwrap(), |samples| {
+                    if head.len() < 44100 {
+                        head.extend_from_slice(samples);
+                    }
+                    Ok(())
+                })
+                .unwrap()
+            }
+        };
         let folder = Fixture::new();
         let report = run(
             &[entry],
             folder.path(),
             Options {
+                pc98_renderer: renderer,
                 fade_seconds: 0.5,
                 ..options(Format::Wav)
             },
@@ -1445,6 +1472,17 @@ mod tests {
         );
         assert_eq!(report.written, 1, "{:?}", report.errors);
         let mut reader = hound::WavReader::open(folder.path().join("ST01.wav")).unwrap();
+        if renderer == pmd::Renderer::PmdWin {
+            assert!(head.iter().any(|&x| x != 0));
+            assert_eq!(
+                reader
+                    .samples::<i16>()
+                    .take(head.len())
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+                head
+            );
+        }
         let target = timing.frames * 2 - timing.loop_frame.unwrap();
         assert_eq!(u64::from(reader.duration()), target);
         reader.seek(reader.duration() - 1).unwrap();

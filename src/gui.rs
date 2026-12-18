@@ -11,6 +11,7 @@ use crate::playback::{
     Command, FadeOut, LoopCount, PlaybackMode, PlaybackSettings, PlaybackSnapshot, Transport,
 };
 use crate::player::{archive_playlist, directory_playlist, PlaylistEntry};
+use crate::pmd::{self, Renderer};
 use crate::search::{library_queue, BrowseFilter, TrackIndex};
 use crate::themes;
 use std::collections::HashSet;
@@ -54,6 +55,7 @@ struct TouhouPlayerApp {
     library_input: String,
     library_status: String,
     settings_open: bool,
+    pmdwin_available: bool,
     settings_library_input: String,
     games: Vec<PathBuf>,
     spinoffs: HashSet<PathBuf>,
@@ -796,6 +798,7 @@ impl TouhouPlayerApp {
 
     fn playback_options(&mut self, ui: &mut egui::Ui) {
         let mut settings = self.playback_settings;
+        pc98_renderer_options(ui, &mut settings.pc98_renderer, self.pmdwin_available);
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(self.current_playback_mode() != PlaybackMode::Once, |ui| {
                 ui.label("Loop count");
@@ -2939,6 +2942,7 @@ impl TouhouPlayerApp {
                     if ui.button("Settings").clicked() && !self.settings_open {
                         self.settings_library_input.clone_from(&self.library_input);
                         self.translation_input.clone_from(&self.translation_folder);
+                        self.pmdwin_available = pmd::pmdwin_available();
                         self.settings_open = true;
                     }
                 });
@@ -3056,6 +3060,7 @@ impl TouhouPlayerApp {
             ctx,
             &self.music_room,
             self.title_language,
+            self.playback_settings.pc98_renderer,
             #[cfg(windows)]
             self.window,
         );
@@ -3188,6 +3193,25 @@ pub(crate) fn pick_folder(
     }
 }
 
+fn pc98_renderer_options(ui: &mut egui::Ui, renderer: &mut Renderer, available: bool) {
+    if !available {
+        *renderer = Renderer::Ym2608;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label("PC-98 Renderer")
+            .on_hover_text("Changing the renderer restarts the current Touhou 2–5 track and applies to new exports.");
+        ui.radio_value(renderer, Renderer::Ym2608, "YM2608");
+        ui.add_enabled_ui(available, |ui| {
+            ui.radio_value(renderer, Renderer::PmdWin, "PMDWin")
+                .on_disabled_hover_text(if cfg!(windows) {
+                    "Place a compatible PMDWin.dll beside the player or set THBGM_PMDWIN_DLL, then reopen Settings."
+                } else {
+                    "PMDWin requires Windows."
+                });
+        });
+    });
+}
+
 fn library_settings_path() -> std::io::Result<PathBuf> {
     Ok(std::env::current_exe()?.with_file_name("library-folder.txt"))
 }
@@ -3280,7 +3304,15 @@ impl PlayerSettings {
             volume,
             selection,
             playback_mode,
-            playback_settings: PlaybackSettings { loops, fade },
+            playback_settings: PlaybackSettings {
+                loops,
+                fade,
+                pc98_renderer: if flags.contains(&"pc98=pmdwin") {
+                    Renderer::PmdWin
+                } else {
+                    Renderer::Ym2608
+                },
+            },
             output_device,
             title_language,
             translation_folder,
@@ -3329,10 +3361,14 @@ impl PlayerSettings {
         let tray = if self.minimize_to_tray { "\ttray" } else { "" };
         #[cfg(not(windows))]
         let tray = "";
+        let renderer = match self.playback_settings.pc98_renderer {
+            Renderer::Ym2608 => "ym2608",
+            Renderer::PmdWin => "pmdwin",
+        };
         let titles = self.title_language.label();
         let music_patch = serde_json::Value::String(self.translation_folder.clone());
         format!(
-            "{} {}\t{loops}\t{fade}\t{}\ttitles={titles}\tmusic-patch={music_patch}{discord}{tray}\n{track}\n{}\n{index}{path}\nexport-folder={}",
+            "{} {}\t{loops}\t{fade}\t{}\tpc98={renderer}\ttitles={titles}\tmusic-patch={music_patch}{discord}{tray}\n{track}\n{}\n{index}{path}\nexport-folder={}",
             self.volume,
             self.playback_mode.label(),
             self.output_device.as_deref().unwrap_or(""),
@@ -3452,6 +3488,9 @@ impl TouhouPlayerApp {
         };
         if let Some(settings) = &settings {
             app.export_dialog.set_folder(settings.export_folder.clone());
+        }
+        if app.playback_settings.pc98_renderer == Renderer::PmdWin && !pmd::pmdwin_available() {
+            app.playback_settings.pc98_renderer = Renderer::Ym2608;
         }
         app.reload_music_room();
         match collections::settings_path().and_then(|path| Collections::load(&path)) {
@@ -4000,6 +4039,57 @@ mod tests {
     }
 
     #[test]
+    fn pc98_renderer_requires_a_compatible_dll() {
+        let ctx = egui::Context::default();
+        let draw = |selection: &mut Renderer, available, events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        pc98_renderer_options(ui, selection, available);
+                    });
+                },
+            )
+        };
+        let mut selection = Renderer::PmdWin;
+        let frame = draw(&mut selection, false, vec![]);
+        assert_eq!(selection, Renderer::Ym2608);
+        let pos = frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "PMDWin" => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .expect("PMDWin should remain visible");
+        for available in [false, true] {
+            draw(
+                &mut selection,
+                available,
+                vec![egui::Event::PointerMoved(pos)],
+            );
+            for pressed in [true, false] {
+                draw(
+                    &mut selection,
+                    available,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+            assert_eq!(selection == Renderer::PmdWin, available);
+        }
+    }
+
+    #[test]
     fn saved_settings_round_trip_volume_game_index_path_and_track() {
         let settings = PlayerSettings {
             volume: 37,
@@ -4008,6 +4098,7 @@ mod tests {
             playback_settings: PlaybackSettings {
                 loops: LoopCount::Finite(NonZeroU32::new(3).unwrap()),
                 fade: FadeOut::Custom(2.5),
+                pc98_renderer: Renderer::PmdWin,
             },
             output_device: Some("Speakers".to_owned()),
             title_language: TitleLanguage::Both,
@@ -4027,6 +4118,8 @@ mod tests {
         assert_eq!(restored.selection, settings.selection);
         assert_eq!(restored.playback_mode, PlaybackMode::Shuffle);
         assert_eq!(restored.playback_settings, settings.playback_settings);
+        let legacy = PlayerSettings::decode("25\n0\n0\n").unwrap();
+        assert_eq!(legacy.playback_settings.pc98_renderer, Renderer::Ym2608);
         assert_eq!(restored.output_device, settings.output_device);
         assert_eq!(restored.title_language, TitleLanguage::Both);
         assert_eq!(restored.translation_folder, settings.translation_folder);
