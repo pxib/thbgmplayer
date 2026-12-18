@@ -739,6 +739,7 @@ mod tests {
                         bitrate: 0,
                         passes: NonZeroU32::MIN,
                         fade_seconds: 0.0,
+                        tags: Default::default(),
                     },
                     egui::Context::default(),
                 )?;

@@ -165,6 +165,8 @@ A loop count of 1 renders the intro and one loop pass. Additional passes start a
 
 The export window shows batch progress and lets you cancel while the player remains usable. Completed tracks stay in the output folder. Files with matching names can be skipped or replaced after confirmation. Duplicate names within a batch receive numbered suffixes.
 
+On the **Tagging** tab, enable **Write audio tags** to embed the title, artist, album, track number, genre and Music Room commentary in exported files. Tags are prefilled using the available game and Music Room data. Choose Japanese, English or Both and select **Auto-fill tags** to regenerate them. Edit individual tracks in a batch, or apply the selected artist, album and genre to every track. WAV tags are written directly and the other formats use FFmpeg.
+
 ## Fan arrangements
 
 Arrangement titles, credits, and release information are available offline. Source links open in a browser.

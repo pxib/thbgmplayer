@@ -962,6 +962,7 @@ impl TouhouPlayerApp {
             output_device: self.output_device.clone(),
             title_language: self.title_language,
             translation_folder: self.translation_folder.clone(),
+            export_folder: self.export_dialog.folder().to_owned(),
             #[cfg(windows)]
             minimize_to_tray: self.minimize_to_tray,
             #[cfg(windows)]
@@ -3095,6 +3096,8 @@ impl TouhouPlayerApp {
         self.related_versions_window(ctx);
         self.export_dialog.show(
             ctx,
+            &self.music_room,
+            self.title_language,
             #[cfg(windows)]
             self.window,
         );
@@ -3243,6 +3246,7 @@ struct PlayerSettings {
     output_device: Option<String>,
     title_language: TitleLanguage,
     translation_folder: String,
+    export_folder: String,
     #[cfg(windows)]
     minimize_to_tray: bool,
     #[cfg(windows)]
@@ -3251,6 +3255,11 @@ struct PlayerSettings {
 
 impl PlayerSettings {
     fn decode(contents: &str) -> Option<Self> {
+        let (contents, export_folder) = contents
+            .rsplit_once("\nexport-folder=")
+            .map_or((contents, String::new()), |(contents, folder)| {
+                (contents, folder.to_owned())
+            });
         let mut fields = contents.splitn(5, '\n');
         let mut header = fields.next()?.split('\t');
         let volume_and_mode = header.next()?;
@@ -3317,6 +3326,7 @@ impl PlayerSettings {
             output_device,
             title_language,
             translation_folder,
+            export_folder,
             #[cfg(windows)]
             discord_enabled: flags.contains(&"discord"),
             #[cfg(windows)]
@@ -3364,11 +3374,12 @@ impl PlayerSettings {
         let titles = self.title_language.label();
         let music_patch = serde_json::Value::String(self.translation_folder.clone());
         format!(
-            "{} {}\t{loops}\t{fade}\t{}\ttitles={titles}\tmusic-patch={music_patch}{discord}{tray}\n{track}\n{}\n{index}{path}",
+            "{} {}\t{loops}\t{fade}\t{}\ttitles={titles}\tmusic-patch={music_patch}{discord}{tray}\n{track}\n{}\n{index}{path}\nexport-folder={}",
             self.volume,
             self.playback_mode.label(),
             self.output_device.as_deref().unwrap_or(""),
-            index.len()
+            index.len(),
+            self.export_folder
         )
     }
 
@@ -3481,6 +3492,9 @@ impl TouhouPlayerApp {
                 .map_or_else(String::new, |settings| settings.translation_folder.clone()),
             ..Self::default()
         };
+        if let Some(settings) = &settings {
+            app.export_dialog.set_folder(settings.export_folder.clone());
+        }
         app.reload_music_room();
         match collections::settings_path().and_then(|path| Collections::load(&path)) {
             Ok(collections) => app.collections = collections,
@@ -4058,6 +4072,7 @@ mod tests {
         assert_eq!(restored.output_device, settings.output_device);
         assert_eq!(restored.title_language, TitleLanguage::Both);
         assert_eq!(restored.translation_folder, settings.translation_folder);
+        assert_eq!(restored.export_folder, settings.export_folder);
         #[cfg(windows)]
         {
             assert!(restored.discord_enabled);

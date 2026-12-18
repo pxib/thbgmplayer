@@ -62,12 +62,68 @@ impl Format {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Options {
     pub format: Format,
     pub bitrate: u16,
     pub passes: NonZeroU32,
     pub fade_seconds: f64,
+    pub tags: Arc<[Tags]>,
+}
+
+#[derive(Clone, Default)]
+pub struct Tags {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub track: String,
+    pub genre: String,
+    pub comment: String,
+}
+
+impl Tags {
+    fn fields(&self) -> [(&'static str, &'static [u8; 4], &str); 6] {
+        [
+            ("title", b"INAM", &self.title),
+            ("artist", b"IART", &self.artist),
+            ("album", b"IPRD", &self.album),
+            ("track", b"IPRT", &self.track),
+            ("genre", b"IGNR", &self.genre),
+            ("comment", b"ICMT", &self.comment),
+        ]
+    }
+
+    fn write_wav(&self, path: &Path) -> io::Result<()> {
+        let mut info = b"INFO".to_vec();
+        for (_, id, value) in self.fields() {
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            let size = u32::try_from(value.len() + 1)
+                .map_err(|_| io::Error::other("WAV tag is too large"))?;
+            info.extend_from_slice(id);
+            info.write_u32::<LittleEndian>(size)?;
+            info.extend_from_slice(value.as_bytes());
+            info.push(0);
+            if size % 2 != 0 {
+                info.push(0);
+            }
+        }
+        if info.len() == 4 {
+            return Ok(());
+        }
+        let mut file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+        let end = file.seek(SeekFrom::End(0))?;
+        let riff_size = u32::try_from(end + info.len() as u64)
+            .map_err(|_| io::Error::other("The WAV tags exceed WAV's 4 GiB limit"))?;
+        file.write_all(b"LIST")?;
+        file.write_u32::<LittleEndian>(info.len() as u32)?;
+        file.write_all(&info)?;
+        file.seek(SeekFrom::Start(4))?;
+        file.write_u32::<LittleEndian>(riff_size)?;
+        Ok(())
+    }
 }
 
 pub enum Event {
@@ -196,7 +252,8 @@ fn run(
             entry,
             &destination,
             &inputs,
-            options,
+            &options,
+            options.tags.get(index),
             cancel,
             emit,
             progress,
@@ -300,7 +357,8 @@ fn export_one(
     entry: &PlaylistEntry,
     destination: &Path,
     inputs: &HashSet<std::ffi::OsString>,
-    options: Options,
+    options: &Options,
+    tags: Option<&Tags>,
     cancel: &AtomicBool,
     emit: &impl Fn(Event),
     progress: impl Fn(Option<f32>),
@@ -329,7 +387,14 @@ fn export_one(
         .and_then(|frames| frames.checked_add(audio.loop_frame))
         .ok_or_else(|| io::Error::other("Export duration is too long"))?;
     let fade = frame_at(options.fade_seconds, audio.rate).min(frames);
-    let mut encoder = Encoder::new(&scratch, options.format, options.bitrate, &audio, frames)?;
+    let mut encoder = Encoder::new(
+        &scratch,
+        options.format,
+        options.bitrate,
+        &audio,
+        frames,
+        tags,
+    )?;
     let mut position = 0;
     let mut last_update = Instant::now();
     progress(Some(0.0));
@@ -369,6 +434,12 @@ fn export_one(
     progress(Some(1.0));
     check_cancel(cancel)?;
     let output = scratch.path.join("output");
+    if options.format == Format::Wav {
+        if let Some(tags) = tags {
+            tags.write_wav(&output)?;
+        }
+    }
+    check_cancel(cancel)?;
     if !replace {
         match publish_new(&output, destination) {
             Ok(()) => return Ok(true),
@@ -648,14 +719,7 @@ fn decode(
 
 enum Encoder {
     Wav(hound::WavWriter<BufWriter<File>>),
-    Flac(Flac),
-    Mp3(Flac),
-    Ogg(Flac),
-    Opus(Flac),
-    Aac(Flac),
-    Aiff(Flac),
-    Alac(Flac),
-    WavPack(Flac),
+    External(Flac),
 }
 
 impl Encoder {
@@ -665,91 +729,55 @@ impl Encoder {
         bitrate: u16,
         audio: &Audio<'_>,
         frames: u64,
+        tags: Option<&Tags>,
     ) -> io::Result<Self> {
         let output = scratch.path.join("output");
-        match format {
-            Format::Wav => {
-                let max_frames = u64::from(u32::MAX - 60) / (u64::from(audio.channels) * 2);
-                if frames > max_frames {
-                    return Err(io::Error::other(
-                        "The export exceeds WAV's 4 GiB limit. Use FLAC or reduce the loop count.",
-                    ));
-                }
-                let spec = hound::WavSpec {
-                    channels: audio.channels,
-                    sample_rate: audio.rate,
-                    bits_per_sample: 16,
-                    sample_format: hound::SampleFormat::Int,
-                };
-                Ok(Self::Wav(
-                    hound::WavWriter::create(output, spec).map_err(io::Error::other)?,
-                ))
+        if format == Format::Wav {
+            let max_frames = u64::from(u32::MAX - 60) / (u64::from(audio.channels) * 2);
+            if frames > max_frames {
+                return Err(io::Error::other(
+                    "The export exceeds WAV's 4 GiB limit. Use FLAC or reduce the loop count.",
+                ));
             }
-            Format::Flac => {
-                if audio.channels > 8 || audio.rate > 1_048_575 || frames >= 1 << 36 {
-                    return Err(io::Error::other(
-                        "The export exceeds FLAC's audio format limits",
-                    ));
-                }
-                Flac::new(scratch, output, audio.channels, audio.rate).map(Self::Flac)
-            }
-            Format::Mp3 => {
-                Flac::new_mp3(scratch, output, audio.channels, audio.rate, bitrate).map(Self::Mp3)
-            }
-            Format::Ogg => {
-                Flac::new_ogg(scratch, output, audio.channels, audio.rate, bitrate).map(Self::Ogg)
-            }
-            Format::Opus => Flac::new_custom(
-                scratch,
-                output,
-                audio.channels,
-                audio.rate,
-                "libopus",
-                "opus",
-                Some(bitrate),
-            )
-            .map(Self::Opus),
-            Format::Aac => Flac::new_custom(
-                scratch,
-                output,
-                audio.channels,
-                audio.rate,
-                "aac",
-                "ipod",
-                Some(bitrate),
-            )
-            .map(Self::Aac),
-            Format::Aiff => Flac::new_custom(
-                scratch,
-                output,
-                audio.channels,
-                audio.rate,
-                "pcm_s16be",
-                "aiff",
-                None,
-            )
-            .map(Self::Aiff),
-            Format::Alac => Flac::new_custom(
-                scratch,
-                output,
-                audio.channels,
-                audio.rate,
-                "alac",
-                "ipod",
-                None,
-            )
-            .map(Self::Alac),
-            Format::WavPack => Flac::new_custom(
-                scratch,
-                output,
-                audio.channels,
-                audio.rate,
-                "wavpack",
-                "wv",
-                None,
-            )
-            .map(Self::WavPack),
+            let spec = hound::WavSpec {
+                channels: audio.channels,
+                sample_rate: audio.rate,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            return Ok(Self::Wav(
+                hound::WavWriter::create(output, spec).map_err(io::Error::other)?,
+            ));
         }
+        if format == Format::Flac
+            && (audio.channels > 8 || audio.rate > 1_048_575 || frames >= 1 << 36)
+        {
+            return Err(io::Error::other(
+                "The export exceeds FLAC's audio format limits",
+            ));
+        }
+        let (codec, muxer) = match format {
+            Format::Wav => unreachable!(),
+            Format::Flac => ("flac", "flac"),
+            Format::Mp3 => ("libmp3lame", "mp3"),
+            Format::Ogg => ("libvorbis", "ogg"),
+            Format::Opus => ("libopus", "opus"),
+            Format::Aac => ("aac", "ipod"),
+            Format::Aiff => ("pcm_s16be", "aiff"),
+            Format::Alac => ("alac", "ipod"),
+            Format::WavPack => ("wavpack", "wv"),
+        };
+        Flac::new_encoded(
+            scratch,
+            output,
+            audio.channels,
+            audio.rate,
+            codec,
+            muxer,
+            format.has_bitrate().then_some(bitrate),
+            tags,
+        )
+        .map(Self::External)
     }
 
     fn write(&mut self, samples: &[i16]) -> io::Result<()> {
@@ -761,14 +789,7 @@ impl Encoder {
                 }
                 block.flush().map_err(io::Error::other)
             }
-            Self::Flac(flac)
-            | Self::Mp3(flac)
-            | Self::Ogg(flac)
-            | Self::Opus(flac)
-            | Self::Aac(flac)
-            | Self::Aiff(flac)
-            | Self::Alac(flac)
-            | Self::WavPack(flac) => {
+            Self::External(flac) => {
                 flac.bytes.resize(samples.len() * 2, 0);
                 LittleEndian::write_i16_into(samples, &mut flac.bytes);
                 flac.child
@@ -784,14 +805,7 @@ impl Encoder {
     fn finish(self, cancel: &AtomicBool) -> io::Result<()> {
         match self {
             Self::Wav(writer) => writer.finalize().map_err(io::Error::other),
-            Self::Flac(mut flac) => flac.finish(cancel),
-            Self::Mp3(mut flac) => flac.finish(cancel),
-            Self::Ogg(mut flac) => flac.finish(cancel),
-            Self::Opus(mut flac) => flac.finish(cancel),
-            Self::Aac(mut flac) => flac.finish(cancel),
-            Self::Aiff(mut flac) => flac.finish(cancel),
-            Self::Alac(mut flac) => flac.finish(cancel),
-            Self::WavPack(mut flac) => flac.finish(cancel),
+            Self::External(mut flac) => flac.finish(cancel),
         }
     }
 }
@@ -803,58 +817,6 @@ struct Flac {
 }
 
 impl Flac {
-    fn new(scratch: &Scratch, output: PathBuf, channels: u16, rate: u32) -> io::Result<Self> {
-        Self::new_encoded(scratch, output, channels, rate, "flac", "flac", None)
-    }
-
-    fn new_mp3(
-        scratch: &Scratch,
-        output: PathBuf,
-        channels: u16,
-        rate: u32,
-        bitrate: u16,
-    ) -> io::Result<Self> {
-        Self::new_encoded(
-            scratch,
-            output,
-            channels,
-            rate,
-            "libmp3lame",
-            "mp3",
-            Some(bitrate),
-        )
-    }
-
-    fn new_ogg(
-        scratch: &Scratch,
-        output: PathBuf,
-        channels: u16,
-        rate: u32,
-        bitrate: u16,
-    ) -> io::Result<Self> {
-        Self::new_encoded(
-            scratch,
-            output,
-            channels,
-            rate,
-            "libvorbis",
-            "ogg",
-            Some(bitrate),
-        )
-    }
-
-    fn new_custom(
-        scratch: &Scratch,
-        output: PathBuf,
-        channels: u16,
-        rate: u32,
-        codec: &str,
-        muxer: &str,
-        bitrate: Option<u16>,
-    ) -> io::Result<Self> {
-        Self::new_encoded(scratch, output, channels, rate, codec, muxer, bitrate)
-    }
-
     fn new_encoded(
         scratch: &Scratch,
         output: PathBuf,
@@ -863,6 +825,7 @@ impl Flac {
         codec: &str,
         muxer: &str,
         bitrate: Option<u16>,
+        tags: Option<&Tags>,
     ) -> io::Result<Self> {
         let log = scratch.path.join("ffmpeg.log");
         let mut command = Command::new("ffmpeg");
@@ -883,6 +846,18 @@ impl Flac {
             .args(["-i", "pipe:0", "-c:a", codec]);
         if let Some(bitrate) = bitrate {
             command.args(["-b:a", &format!("{bitrate}k")]);
+        }
+        if let Some(tags) = tags {
+            if muxer == "aiff" {
+                command.args(["-write_id3v2", "1"]);
+            }
+            for (key, _, value) in tags.fields() {
+                if !value.trim().is_empty() {
+                    command
+                        .arg("-metadata")
+                        .arg(format!("{key}={}", value.trim()));
+                }
+            }
         }
         command
             .args(["-f", muxer])
@@ -999,6 +974,126 @@ mod tests {
             bitrate: 192,
             passes: NonZeroU32::new(2).unwrap(),
             fade_seconds: 3.0 / 8000.0,
+            tags: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn batch_wav_tags_follow_each_entry() {
+        let folder = Fixture::new();
+        let entry = archive(folder.path());
+        let report = run(
+            &[entry.clone(), entry],
+            folder.path(),
+            Options {
+                tags: Arc::from([
+                    Tags {
+                        title: "First track".into(),
+                        ..Tags::default()
+                    },
+                    Tags {
+                        title: "Second track".into(),
+                        ..Tags::default()
+                    },
+                ]),
+                ..options(Format::Wav)
+            },
+            &AtomicBool::new(false),
+            &|_| {},
+        );
+        assert_eq!(report.written, 2, "{:?}", report.errors);
+        for (name, title) in [
+            ("track.wav", "First track"),
+            ("track (2).wav", "Second track"),
+        ] {
+            let path = folder.path().join(name);
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(
+                LittleEndian::read_u32(&bytes[4..8]) as usize,
+                bytes.len() - 8
+            );
+            assert!(bytes
+                .windows(title.len())
+                .any(|window| window == title.as_bytes()));
+            let reader = hound::WavReader::open(path).unwrap();
+            assert_eq!(reader.duration(), 6);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and FFprobe on PATH"]
+    fn exported_tags_round_trip_in_all_formats() {
+        let folder = Fixture::new();
+        let source = folder.path().join("source.wav");
+        let mut writer = hound::WavWriter::create(
+            &source,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for _ in 0..9600 {
+            writer.write_sample(0i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let tags = Tags {
+            title: "東方 / Touhou".into(),
+            artist: "ZUN".into(),
+            album: "Soundtrack".into(),
+            track: "3".into(),
+            genre: "Game Soundtrack".into(),
+            comment: "音楽\nMusic".into(),
+        };
+        let entries = [PlaylistEntry::file(source)];
+        for format in [
+            Format::Wav,
+            Format::Flac,
+            Format::Mp3,
+            Format::Ogg,
+            Format::Opus,
+            Format::Aac,
+            Format::Aiff,
+            Format::Alac,
+            Format::WavPack,
+        ] {
+            let destination = folder.path().join(format.label());
+            fs::create_dir(&destination).unwrap();
+            let report = run(
+                &entries,
+                &destination,
+                Options {
+                    tags: Arc::from([tags.clone()]),
+                    ..options(format)
+                },
+                &AtomicBool::new(false),
+                &|_| {},
+            );
+            assert_eq!(report.written, 1, "{}: {:?}", format.label(), report.errors);
+            let output = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_format",
+                    "-show_streams",
+                    "-of",
+                    "json",
+                ])
+                .arg(destination.join(format!("source.{}", format.extension())))
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            for (key, _, expected) in tags.fields() {
+                let actual = [&json["format"]["tags"], &json["streams"][0]["tags"]]
+                    .into_iter()
+                    .filter_map(|value| value.as_object())
+                    .find_map(|map| map.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)))
+                    .and_then(|(_, value)| value.as_str());
+                assert_eq!(actual, Some(expected), "{} {key}: {json}", format.label());
+            }
         }
     }
 
