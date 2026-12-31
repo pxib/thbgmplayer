@@ -161,6 +161,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
     let mut painter = renderer::Painter::default();
     let mut frame = Frame::default();
+    let mut viewport_info = egui::ViewportInfo::default();
     let mut repaint_at: Option<Instant> = None;
     let mut next_scheduled_frame = Instant::now();
     let mut render_error = None;
@@ -343,7 +344,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             let mut screenshot_requested = false;
             egui_winit::process_viewport_commands(
                 &ctx,
-                &mut egui::ViewportInfo::default(),
+                &mut viewport_info,
                 root.commands,
                 &window,
                 window.has_focus(),
@@ -469,12 +470,15 @@ fn paint(
         });
         if !rows.is_empty() {
             window.pre_present_notify();
+            let fill = ctx.style().visuals.panel_fill;
+            let clear = ((fill.r() as u32) << 16) | ((fill.g() as u32) << 8) | (fill.b() as u32);
             present(
                 handle,
                 painter,
                 &scene,
                 frame.strip.as_mut().unwrap().pixels(),
                 rows,
+                clear,
             )?;
         }
         frame.scene = Some(scene);
@@ -500,6 +504,7 @@ fn present(
     scene: &Scene,
     pixels: &mut [u32],
     rows: Range<usize>,
+    clear: u32,
 ) -> io::Result<()> {
     let dc = unsafe { GetDC(handle) };
     if dc.is_invalid() {
@@ -512,6 +517,7 @@ fn present(
         width,
         pixels,
         rows,
+        clear,
         |top, strip| {
             let height = (strip.len() / width) as i32;
             let info = BITMAPINFO {
@@ -544,7 +550,7 @@ fn present(
                     SRCCOPY,
                 )
             };
-            if lines == -1 {
+            if lines <= 0 {
                 return Err(io::Error::other("Could not draw the player window"));
             }
             Ok(())

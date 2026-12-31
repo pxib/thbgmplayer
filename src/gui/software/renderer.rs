@@ -156,13 +156,14 @@ impl Painter {
         width: usize,
         pixels: &mut [u32],
         rows: Range<usize>,
+        clear: u32,
         mut present: impl FnMut(usize, &[u32]) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         let strip_height = pixels.len() / width;
         for top in (rows.start..rows.end).step_by(strip_height) {
             let bottom = (top + strip_height).min(rows.end);
             let strip = &mut pixels[..(bottom - top) * width];
-            self.paint(meshes, scale, width, strip, top..bottom);
+            self.paint(meshes, scale, width, strip, top..bottom, clear);
             present(top, strip)?;
         }
         Ok(())
@@ -175,12 +176,13 @@ impl Painter {
         width: usize,
         pixels: &mut [u32],
         rows: Range<usize>,
+        clear: u32,
     ) {
         if rows.is_empty() {
             return;
         }
         debug_assert_eq!(pixels.len(), rows.len() * width);
-        pixels.fill(0x000c0c0c);
+        pixels.fill(clear);
         let height = rows.end;
         for ClippedPrimitive {
             clip_rect,
@@ -526,7 +528,7 @@ mod tests {
             primitive: Primitive::Mesh(mesh),
         };
         let mut pixels = [0; 9];
-        painter.paint(&[draw], 1.0, 3, &mut pixels, 0..3);
+        painter.paint(&[draw], 1.0, 3, &mut pixels, 0..3, 0x000c0c0c);
         assert_eq!(
             pixels,
             [
@@ -573,7 +575,7 @@ mod tests {
         let paint_strips = |scene: &[ClippedPrimitive], pixels: &mut [u32], rows: Range<usize>| {
             let mut strip = [0; 12 * 3];
             painter
-                .paint_strips(scene, 1.5, 12, &mut strip, rows, |top, strip| {
+                .paint_strips(scene, 1.5, 12, &mut strip, rows, 0x000c0c0c, |top, strip| {
                     let start = top * 12;
                     pixels[start..start + strip.len()].copy_from_slice(strip);
                     Ok(())
@@ -582,14 +584,14 @@ mod tests {
         };
         let mut previous = scene(Some(1.0));
         paint_strips(&previous, &mut pixels, 0..12);
-        painter.paint(&previous, 1.5, 12, &mut reference, 0..12);
+        painter.paint(&previous, 1.5, 12, &mut reference, 0..12, 0x000c0c0c);
         assert_eq!(pixels, reference);
         for y in [Some(2.5), None, None] {
             let current = scene(y);
             let rows = changed_rows(&previous, &current, 1.5, 12);
             assert!(rows.len() < 12);
             paint_strips(&current, &mut pixels, rows);
-            painter.paint(&current, 1.5, 12, &mut reference, 0..12);
+            painter.paint(&current, 1.5, 12, &mut reference, 0..12, 0x000c0c0c);
             assert_eq!(pixels, reference);
             previous = current;
         }
@@ -619,7 +621,7 @@ mod tests {
             let rows = changed_rows(before, after, 1.5, 12);
             assert_eq!(rows, expected);
             paint_strips(after, &mut pixels, rows);
-            painter.paint(after, 1.5, 12, &mut reference, 0..12);
+            painter.paint(after, 1.5, 12, &mut reference, 0..12, 0x000c0c0c);
             assert_eq!(pixels, reference);
         }
     }

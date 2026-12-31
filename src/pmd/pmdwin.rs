@@ -118,16 +118,58 @@ fn ansi_path(path: &Path) -> io::Result<Vec<u8>> {
     Ok(encoded)
 }
 
+#[derive(PartialEq, Eq)]
+struct AvailabilityCache {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    available: bool,
+}
+
 pub(super) fn available() -> bool {
-    create().is_ok()
+    static CACHE: parking_lot::Mutex<Option<AvailabilityCache>> = parking_lot::const_mutex(None);
+
+    let Ok(path) = dll_path() else {
+        return false;
+    };
+    let Ok(metadata) = std::fs::metadata(&path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    let key = (
+        path.clone(),
+        metadata.len(),
+        metadata.modified().ok(),
+    );
+    {
+        let cached = CACHE.lock();
+        if let Some(entry) = cached.as_ref() {
+            if (&entry.path, entry.len, entry.modified) == (&key.0, key.1, key.2) {
+                return entry.available;
+            }
+        }
+    }
+    let available = create_at(&path).is_ok();
+    *CACHE.lock() = Some(AvailabilityCache {
+        path: key.0,
+        len: key.1,
+        modified: key.2,
+        available,
+    });
+    available
+}
+
+fn dll_path() -> io::Result<PathBuf> {
+    match env::var_os("THBGM_PMDWIN_DLL") {
+        Some(path) => std::path::absolute(PathBuf::from(path)),
+        None => Ok(env::current_exe()?.with_file_name("PMDWin.dll")),
+    }
 }
 
 fn create() -> io::Result<Decoder> {
-    let path = match env::var_os("THBGM_PMDWIN_DLL") {
-        Some(path) => std::path::absolute(PathBuf::from(path))?,
-        None => env::current_exe()?.with_file_name("PMDWin.dll"),
-    };
-    create_at(&path)
+    create_at(&dll_path()?)
 }
 
 fn create_at(path: &Path) -> io::Result<Decoder> {

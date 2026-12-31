@@ -101,6 +101,13 @@ void opna_write(Chip *chip, uint16_t reg, uint8_t value) noexcept {
 }
 void opna_key_on(Chip *chip, uint8_t value) noexcept {
     // At most one combined key-on per physical channel per tick.
+    uint8_t channel = value & 7;
+    for (unsigned i = 0; i < chip->keys; ++i) {
+        if ((chip->pending[i] & 7) == channel) {
+            chip->pending[i] = value;
+            return;
+        }
+    }
     if (chip->keys < 6) chip->pending[chip->keys++] = value;
 }
 void opna_render(Chip *chip, float *out, uint32_t frames) noexcept { chip->render(out, frames); }

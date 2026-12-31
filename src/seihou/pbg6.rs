@@ -93,6 +93,9 @@ impl Member {
         output.reserve_exact(self.size);
         while output.len() < self.size {
             let unit = range / model.total;
+            if unit == 0 {
+                return Err(invalid());
+            }
             let (symbol, cumulative) = model.symbol(code.wrapping_sub(low) / unit);
             if symbol >= 256 {
                 return Err(invalid());
@@ -182,5 +185,33 @@ impl Model {
             }
         }
         (index, cumulative)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn rejects_zero_range_corrupt_member_without_panicking() {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("thbgm-pbg6-{}-{id}.bin", std::process::id()));
+        let mut file = File::create(&path).unwrap();
+        file.write_all(&[0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]).unwrap();
+        drop(file);
+
+        let mut reader = File::open(&path).unwrap();
+        let member = Member {
+            offset: 0,
+            packed: 8,
+            size: 16,
+            checksum: 0,
+        };
+        let mut out = Vec::new();
+        let result = member.read_into(&mut reader, &mut out);
+        let _ = std::fs::remove_file(&path);
+        assert!(result.is_err());
     }
 }

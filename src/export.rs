@@ -699,6 +699,11 @@ fn decode(
     let mut count = 0;
     while count < max_samples {
         check_cancel(cancel)?;
+        if source.channels() != channels || source.sample_rate() != rate {
+            return Err(io::Error::other(
+                "The source changes its audio format mid-track",
+            ));
+        }
         for _ in 0..(max_samples - count).min(4096) {
             let Some(sample) = source.next() else {
                 if bounds.is_some() || count % u64::from(channels) != 0 {
@@ -706,11 +711,6 @@ fn decode(
                 }
                 return Ok((channels, rate, count / u64::from(channels), 0));
             };
-            if source.channels() != channels || source.sample_rate() != rate {
-                return Err(io::Error::other(
-                    "The source changes its audio format mid-track",
-                ));
-            }
             writer.write_i16::<LittleEndian>(sample)?;
             count += 1;
         }

@@ -3,6 +3,7 @@ use crate::{pc98, pmd};
 use cpal::traits::{DeviceTrait, HostTrait};
 use parking_lot::Mutex;
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::BufReader;
 use std::num::NonZeroU32;
@@ -14,7 +15,7 @@ use std::sync::{
 use std::time::Duration;
 use walkdir::WalkDir;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Soundtrack {
     Fm86,
     Fm26k,

@@ -10,7 +10,6 @@ cpal = "0.15"
 walkdir = "2"
 egui = "0.27"
 parking_lot = "0.12"
-# thpatch - not on crates.io, disabled for now
 byteorder = "1.5"
 encoding_rs = "0.8"
 flate2 = "1"
@@ -57,5 +56,3 @@ opt-level = "s"
 
 [profile.release.package.winit]
 opt-level = "s"
-
-[build-dependencies]

@@ -50,7 +50,17 @@ impl PcmCache {
 
     pub(crate) fn write(&mut self, offset: usize, bytes: &[u8]) -> io::Result<()> {
         let head = self.memory_limit.saturating_sub(offset).min(bytes.len());
-        self.head.extend_from_slice(&bytes[..head]);
+        if head != 0 {
+            let end = offset + head;
+            if offset == self.head.len() {
+                self.head.extend_from_slice(&bytes[..head]);
+            } else {
+                if end > self.head.len() {
+                    self.head.resize(end, 0);
+                }
+                self.head[offset..end].copy_from_slice(&bytes[..head]);
+            }
+        }
         if head < bytes.len() {
             if self.tail.is_none() {
                 self.tail = Some(Self::open_tail()?);
@@ -65,7 +75,12 @@ impl PcmCache {
     pub(crate) fn read(&mut self, offset: usize, bytes: &mut [u8]) -> io::Result<()> {
         let head = self.memory_limit.saturating_sub(offset).min(bytes.len());
         if head != 0 {
-            bytes[..head].copy_from_slice(&self.head[offset..offset + head]);
+            let end = offset.checked_add(head).ok_or(io::ErrorKind::UnexpectedEof)?;
+            let slice = self
+                .head
+                .get(offset..end)
+                .ok_or(io::ErrorKind::UnexpectedEof)?;
+            bytes[..head].copy_from_slice(slice);
         }
         if head < bytes.len() {
             let tail = self.tail.as_mut().ok_or(io::ErrorKind::UnexpectedEof)?;
@@ -98,5 +113,34 @@ impl PcmCache {
                 Err(error) => return Err(error),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supports_in_place_overwrites_and_bounds_checked_reads() {
+        let mut cache = PcmCache {
+            memory_limit: 8,
+            ..PcmCache::default()
+        };
+        cache.write(0, &[1, 2, 3, 4]).unwrap();
+        cache.write(2, &[9, 8]).unwrap();
+        let mut out = [0; 4];
+        cache.read(0, &mut out).unwrap();
+        assert_eq!(out, [1, 2, 9, 8]);
+
+        let mut short = [0; 6];
+        assert_eq!(
+            cache.read(0, &mut short).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+
+        cache.write(6, &[5, 6, 7, 8]).unwrap();
+        let mut span = [0; 6];
+        cache.read(4, &mut span).unwrap();
+        assert_eq!(span, [0, 0, 5, 6, 7, 8]);
     }
 }

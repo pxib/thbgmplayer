@@ -229,18 +229,21 @@ impl Client {
 
     fn update(&mut self, activity: &Activity) -> io::Result<()> {
         // In nonblocking mode, File::read can report zero bytes on a live idle pipe.
-        let mut available = 0;
-        unsafe {
-            PeekNamedPipe(
-                HANDLE(self.pipe.as_raw_handle() as isize),
-                None,
-                0,
-                None,
-                Some(&mut available),
-                None,
-            )
-        }?;
-        if available > 0 {
+        loop {
+            let mut available = 0;
+            unsafe {
+                PeekNamedPipe(
+                    HANDLE(self.pipe.as_raw_handle() as isize),
+                    None,
+                    0,
+                    None,
+                    Some(&mut available),
+                    None,
+                )
+            }?;
+            if available == 0 {
+                break;
+            }
             let mut buffer = [0; 4096];
             let capacity = buffer.len().min(available as usize);
             let count = self.pipe.read(&mut buffer[..capacity])?;

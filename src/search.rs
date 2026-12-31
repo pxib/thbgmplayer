@@ -257,6 +257,13 @@ impl TrackIndex {
         &self.games[index]
     }
 
+    pub fn all_entries(&self) -> Vec<PlaylistEntry> {
+        self.games
+            .iter()
+            .flat_map(|game| game.entries.iter().cloned())
+            .collect()
+    }
+
     pub fn versions(&self, version: &Version) -> impl Iterator<Item = (&IndexedGame, usize)> {
         let key = version.key;
         self.games.iter().flat_map(move |game| {

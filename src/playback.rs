@@ -2,6 +2,7 @@
 use crate::media_controls::MediaControls;
 use crate::player::{PlayOptions, Player, PlaylistEntry, SourceFinished, Timeline};
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::num::NonZeroU32;
@@ -11,7 +12,7 @@ use std::time::{Duration, Instant};
 
 const OUTPUT_DRAIN_TIME: Duration = Duration::from_millis(500);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlaybackMode {
     #[default]
     Loop,
@@ -48,7 +49,7 @@ impl PlaybackMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LoopCount {
     #[default]
     ByMode,
@@ -56,7 +57,7 @@ pub enum LoopCount {
     Finite(NonZeroU32),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum FadeOut {
     #[default]
     Disabled,
@@ -76,7 +77,7 @@ impl FadeOut {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlaybackSettings {
     pub pc98_renderer: crate::pmd::Renderer,
     pub loops: LoopCount,
@@ -206,6 +207,7 @@ enum Message {
 pub struct Transport {
     requests: mpsc::Sender<Message>,
     snapshot: Arc<Mutex<PlaybackSnapshot>>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Transport {
@@ -226,7 +228,7 @@ impl Transport {
         let output = Arc::clone(&snapshot);
         #[cfg(windows)]
         let mut media_window = window.map(|window| (window, requests.clone()));
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("playback".to_owned())
             .spawn(move || {
                 let mut playback = Playback {
@@ -332,7 +334,11 @@ impl Transport {
                     }
                 }
             })?;
-        Ok(Self { requests, snapshot })
+        Ok(Self {
+            requests,
+            snapshot,
+            worker: Some(worker),
+        })
     }
 
     pub fn send(&self, command: Command) -> Result<(), String> {
@@ -372,6 +378,9 @@ impl Drop for Transport {
             command: Command::Shutdown,
             reply: None,
         }));
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 

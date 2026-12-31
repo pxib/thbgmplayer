@@ -6,6 +6,7 @@ use crate::pc98::Score;
 use crate::pcm_cache::{PcmCache, MEMORY_BYTES};
 use byteorder::{ByteOrder, LittleEndian};
 use rodio::Source;
+use serde::{Deserialize, Serialize};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
@@ -13,7 +14,7 @@ use std::sync::{
 use std::time::Duration;
 use std::{io, path::Path, sync::mpsc};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Renderer {
     #[default]
     Ym2608,

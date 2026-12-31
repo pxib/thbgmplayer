@@ -180,11 +180,11 @@ struct PackedArchiveVersion {
 
 fn packed_banshiryuu_tracks(path: &Path) -> io::Result<Vec<Track>> {
     // Search, shuffle and the player can all open the same archive. Share the
-    // last verified index without retaining the decompressed audio members.
+    // last verified index without retaining the decompressed audio members or
+    // holding the mutex across disk I/O and decompression.
     static LAST_PLAYLIST: parking_lot::Mutex<Option<(PackedArchiveVersion, Vec<Track>)>> =
         parking_lot::const_mutex(None);
 
-    let mut cached = LAST_PLAYLIST.lock();
     let mut archive = File::open(path)?;
     let metadata = archive.metadata()?;
     let members = pbg6::index(&mut archive)?;
@@ -198,9 +198,12 @@ fn packed_banshiryuu_tracks(path: &Path) -> io::Result<Vec<Track>> {
             modified,
             members: members.clone(),
         });
-    if let Some((key, tracks)) = cached.as_ref() {
-        if Some(key) == version.as_ref() {
-            return Ok(tracks.clone());
+    if let Some(version) = &version {
+        let cached = LAST_PLAYLIST.lock();
+        if let Some((key, tracks)) = cached.as_ref() {
+            if key == version {
+                return Ok(tracks.clone());
+            }
         }
     }
 
@@ -219,7 +222,7 @@ fn packed_banshiryuu_tracks(path: &Path) -> io::Result<Vec<Track>> {
     if let Some(version) = version {
         let current = archive.metadata()?;
         if current.len() == version.length && current.modified().ok() == Some(version.modified) {
-            *cached = Some((version, tracks.clone()));
+            *LAST_PLAYLIST.lock() = Some((version, tracks.clone()));
         }
     }
     Ok(tracks)

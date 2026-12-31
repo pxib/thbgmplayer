@@ -1,21 +1,22 @@
 use crate::player::{archive_playlist, PlaylistEntry};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Collections {
     pub favourites: Vec<SavedTrack>,
     pub playlists: Vec<CustomPlaylist>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CustomPlaylist {
     pub name: String,
     pub tracks: Vec<SavedTrack>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedTrack {
     pub title: String,
     path: PathBuf,
@@ -161,19 +162,29 @@ fn resolve_track(
 impl Collections {
     pub fn load(path: &Path) -> io::Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(contents) => Self::decode(&contents)
-                .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "Invalid saved playlists")),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Ok(contents) => serde_json::from_str(&contents)
+                .map_err(|error| io::Error::new(ErrorKind::InvalidData, error)),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let legacy = path.with_extension("dat");
+                match std::fs::read_to_string(&legacy) {
+                    Ok(contents) => Self::decode(&contents).ok_or_else(|| {
+                        io::Error::new(ErrorKind::InvalidData, "Invalid saved playlists")
+                    }),
+                    Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
+                    Err(error) => Err(error),
+                }
+            }
             Err(error) => Err(error),
         }
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&temporary, self.encode())?;
-        std::fs::rename(temporary, path)
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+        atomic_write(path, json.as_bytes())
     }
 
+    #[cfg(test)]
     fn encode(&self) -> String {
         // NUL delimits fields so filenames and playlist names can contain newlines.
         let mut contents = String::from("THBGM collections 1\0");
@@ -243,8 +254,62 @@ impl Collections {
     }
 }
 
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&temporary, bytes)?;
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(crate) fn config_dir() -> io::Result<PathBuf> {
+    let exe_dir = std::env::current_exe()?
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| io::Error::other("Missing executable directory"))?;
+    let portable = [
+        "player-settings.json",
+        "player-settings.txt",
+        "collections.json",
+        "collections.dat",
+        "library-folder.txt",
+    ]
+    .iter()
+    .any(|name| exe_dir.join(name).exists());
+    if portable {
+        return Ok(exe_dir);
+    }
+    #[cfg(windows)]
+    if let Some(app_data) = std::env::var_os("APPDATA") {
+        if !app_data.is_empty() {
+            return Ok(PathBuf::from(app_data).join("THBGM"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                return Ok(PathBuf::from(xdg).join("thbgm"));
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            if !home.is_empty() {
+                return Ok(PathBuf::from(home).join(".config").join("thbgm"));
+            }
+        }
+    }
+    Ok(exe_dir)
+}
+
 pub fn settings_path() -> io::Result<PathBuf> {
-    Ok(std::env::current_exe()?.with_file_name("collections.dat"))
+    Ok(config_dir()?.join("collections.json"))
 }
 
 #[cfg(test)]
@@ -268,6 +333,20 @@ mod tests {
         assert_eq!(decoded.playlists[0].name, "夜\nMix");
         assert_eq!(decoded.playlists[0].tracks, [a, b]);
         assert!(Collections::decode(&encoded[..encoded.len() - 1]).is_none());
+
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("thbgm-col-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let json_path = dir.join("collections.json");
+        let dat_path = dir.join("collections.dat");
+        std::fs::write(&dat_path, &encoded).unwrap();
+        let migrated = Collections::load(&json_path).unwrap();
+        assert_eq!(migrated.favourites, collections.favourites);
+        collections.save(&json_path).unwrap();
+        let reloaded = Collections::load(&json_path).unwrap();
+        assert_eq!(reloaded.playlists[0].name, "夜\nMix");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
