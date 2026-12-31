@@ -10,6 +10,10 @@ Building requires Rust and a C++17 compiler. On Windows, install the MSVC C++ bu
 - [BearKidsTeam/thplayer](https://github.com/BearKidsTeam/thplayer) — the original inspiration for this project!!!!! <333
 - [ReC98](https://github.com/nmlgc/ReC98) - investigation of pc-98 game source code and used it as a reference!!
 
+## TBH
+
+This project was developed entirely using Codex, with human-directed design, testing, and evaluation. It is freely available for everyone to use, study, modify, and distribute.
+
 ## Open a game
 
 Open **Settings → Library** and choose the folder containing your games, or paste the folder path and click **Apply**. Click a game in the sidebar to browse its tracks while the current song keeps playing. Use **Refresh** or press **F5** to rescan the library and reload the open game.
