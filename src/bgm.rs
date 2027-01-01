@@ -542,9 +542,36 @@ pub fn find_bgm_archive(path: &Path) -> io::Result<Option<PathBuf>> {
         .or_else(|| is_archive_path(path).then(|| path.to_owned())))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GameCategory {
+    Major,
+    Spinoff,
+    TwilightFrontier,
+    Other,
+}
+
+impl GameCategory {
+    pub const ALL: [Self; 4] = [
+        Self::Major,
+        Self::Spinoff,
+        Self::TwilightFrontier,
+        Self::Other,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Major => "Major",
+            Self::Spinoff => "Spinoffs",
+            Self::TwilightFrontier => "Twilight Frontier",
+            Self::Other => "Others",
+        }
+    }
+}
+
 pub struct LibraryScan {
     pub games: Vec<PathBuf>,
     pub spinoffs: std::collections::HashSet<PathBuf>,
+    pub categories: HashMap<PathBuf, GameCategory>,
     pub unavailable: usize,
 }
 
@@ -777,6 +804,7 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
     std::fs::read_dir(root)?;
     let mut games = Vec::new();
     let mut spinoffs = std::collections::HashSet::new();
+    let mut categories = HashMap::new();
     let mut unavailable = 0;
     let mut directories = walkdir::WalkDir::new(root).into_iter();
     while let Some(entry) = directories.next() {
@@ -784,7 +812,9 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
         if entry.file_type().is_file() && crate::pc98::is_image(entry.path()) {
             if crate::pc98::japanese_counterpart_name(entry.path()).is_none() {
                 if let Some(game) = crate::pc98::game_number(entry.path()) {
-                    games.push(([game, 0], entry.into_path()));
+                    let path = entry.into_path();
+                    categories.insert(path.clone(), GameCategory::Major);
+                    games.push(([game, 0], path));
                 }
             }
             continue;
@@ -798,11 +828,13 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
         if let Some(game) = archive.as_deref().and_then(seihou::Game::from_source) {
             games.push((game.number(), directory.to_owned()));
             spinoffs.insert(directory.to_owned());
+            categories.insert(directory.to_owned(), GameCategory::Other);
             directories.skip_current_dir();
             continue;
         }
         if let Some(folder) = archive.as_deref().and_then(new_classic::game_folder) {
             games.push(([6, 1], folder.to_owned()));
+            categories.insert(folder.to_owned(), GameCategory::Major);
             directories.skip_current_dir();
             continue;
         }
@@ -813,7 +845,8 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
                 .unwrap_or(directory)
                 .to_owned();
             games.push((malice_eater::GAME_NUMBER, folder.clone()));
-            spinoffs.insert(folder);
+            spinoffs.insert(folder.clone());
+            categories.insert(folder, GameCategory::Other);
             directories.skip_current_dir();
             continue;
         }
@@ -823,14 +856,25 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
             .is_some_and(|name| name.eq_ignore_ascii_case(UWABAMI_BGM));
         if classic {
             // A co-located archive takes precedence when opening the folder.
-            if uwabami
-                || archive.as_ref().is_some_and(|archive| {
-                    tasofro::Game::from_archive(archive).is_some()
-                        || archive_header(archive).is_ok_and(|header| header[9] == 0x50)
-                })
+            let category = if uwabami {
+                GameCategory::Other
+            } else if archive
+                .as_ref()
+                .is_some_and(|archive| tasofro::Game::from_archive(archive).is_some())
             {
+                GameCategory::TwilightFrontier
+            } else if archive
+                .as_ref()
+                .is_some_and(|archive| archive_header(archive).is_ok_and(|header| header[9] == 0x50))
+            {
+                GameCategory::Spinoff
+            } else {
+                GameCategory::Major
+            };
+            if category != GameCategory::Major {
                 spinoffs.insert(directory.to_owned());
             }
+            categories.insert(directory.to_owned(), category);
             games.push(([6, 0], directory.to_owned()));
             directories.skip_current_dir();
             continue;
@@ -841,6 +885,7 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
         if let Some(game) = tasofro::Game::from_archive(&archive) {
             games.push((game.number(), directory.to_owned()));
             spinoffs.insert(directory.to_owned());
+            categories.insert(directory.to_owned(), GameCategory::TwilightFrontier);
             directories.skip_current_dir();
             continue;
         }
@@ -853,6 +898,7 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
                     .map(|_| number)
             }) {
                 games.push(([number, 0], directory.to_owned()));
+                categories.insert(directory.to_owned(), GameCategory::Major);
                 directories.skip_current_dir();
                 continue;
             }
@@ -867,10 +913,18 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
             } else {
                 [header[9], header[8]]
             };
+            let category = if uwabami {
+                GameCategory::Other
+            } else if header[9] == 0x50 {
+                GameCategory::Spinoff
+            } else {
+                GameCategory::Major
+            };
             games.push((number, directory.to_owned()));
-            if uwabami || header[9] == 0x50 {
+            if category != GameCategory::Major {
                 spinoffs.insert(directory.to_owned());
             }
+            categories.insert(directory.to_owned(), category);
             // A game folder may also contain installer or backup copies.
             directories.skip_current_dir();
         } else {
@@ -881,6 +935,7 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
     Ok(LibraryScan {
         games: games.into_iter().map(|(_, folder)| folder).collect(),
         spinoffs,
+        categories,
         unavailable,
     })
 }

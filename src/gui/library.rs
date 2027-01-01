@@ -486,6 +486,7 @@ impl TouhouPlayerApp {
     pub(super) fn scan_library(&mut self, remember: bool) {
         self.games.clear();
         self.spinoffs.clear();
+        self.game_categories.clear();
         self.search_index = SearchIndex::Idle;
         self.search_results = SearchResults::default();
         let input = self.library_input.trim();
@@ -499,6 +500,7 @@ impl TouhouPlayerApp {
             Ok((folder, scan)) => {
                 self.games = scan.games;
                 self.spinoffs = scan.spinoffs;
+                self.game_categories = scan.categories;
                 self.library_status = if scan.unavailable > 0 {
                     format!(
                         "Skipped {} unreadable or unsupported BGM archives.",
@@ -560,13 +562,10 @@ impl TouhouPlayerApp {
                     (false, true) => !self.spinoffs.contains(*folder),
                     (true, true) => false,
                 };
-                let game_count = self.games.iter().filter(visible).count();
+                let visible_games: Vec<&PathBuf> = self.games.iter().filter(visible).collect();
                 let font = egui::TextStyle::Button.resolve(ui.style());
-                let row_height = self
-                    .games
-                    .iter()
-                    .filter(visible)
-                    .next()
+                let row_height = visible_games
+                    .first()
                     .map(|folder| {
                         let galley = ui.painter().layout_no_wrap(
                             bgm::game_label_in_language(
@@ -585,52 +584,169 @@ impl TouhouPlayerApp {
                         ui.text_style_height(&egui::TextStyle::Button)
                             .max(ui.spacing().interact_size.y)
                     });
+                let padding = ui.spacing().button_padding;
+                let (header_rect, header_response) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+                    egui::Sense::click(),
+                );
+                let header_response = header_response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(if self.games_descending {
+                        "Sort games ascending"
+                    } else {
+                        "Sort games descending"
+                    });
+                if header_response.clicked() {
+                    self.games_descending = !self.games_descending;
+                }
+                let header_color = if header_response.hovered() {
+                    ui.visuals().text_color()
+                } else {
+                    ui.visuals().weak_text_color()
+                };
+                let header_galley = ui.painter().layout_no_wrap(
+                    "Game".to_owned(),
+                    font.clone(),
+                    header_color,
+                );
+                let text_pos = egui::pos2(
+                    header_rect.left() + padding.x,
+                    header_rect.center().y - header_galley.size().y / 2.0,
+                );
+                let arrow_center = egui::pos2(
+                    text_pos.x + header_galley.size().x + 8.0,
+                    header_rect.center().y,
+                );
+                ui.painter().galley(text_pos, header_galley, header_color);
+                let arrow = if self.games_descending {
+                    vec![
+                        arrow_center + egui::vec2(-3.5, -2.0),
+                        arrow_center + egui::vec2(3.5, -2.0),
+                        arrow_center + egui::vec2(0.0, 2.5),
+                    ]
+                } else {
+                    vec![
+                        arrow_center + egui::vec2(0.0, -2.5),
+                        arrow_center + egui::vec2(3.5, 2.0),
+                        arrow_center + egui::vec2(-3.5, 2.0),
+                    ]
+                };
+                ui.painter().add(egui::Shape::convex_polygon(
+                    arrow,
+                    header_color,
+                    egui::Stroke::NONE,
+                ));
+                enum LibraryRow<'a> {
+                    Header(bgm::GameCategory),
+                    Game(&'a PathBuf),
+                }
+                let mut library_rows = Vec::new();
+                for category in bgm::GameCategory::ALL {
+                    let mut group: Vec<&PathBuf> = visible_games
+                        .iter()
+                        .copied()
+                        .filter(|folder| {
+                            self.game_categories
+                                .get(*folder)
+                                .copied()
+                                .unwrap_or_else(|| {
+                                    if self.spinoffs.contains(*folder) {
+                                        bgm::GameCategory::Spinoff
+                                    } else {
+                                        bgm::GameCategory::Major
+                                    }
+                                })
+                                == category
+                        })
+                        .collect();
+                    if group.is_empty() {
+                        continue;
+                    }
+                    if self.games_descending {
+                        group.reverse();
+                    }
+                    library_rows.push(LibraryRow::Header(category));
+                    library_rows.extend(group.into_iter().map(LibraryRow::Game));
+                }
+                let row_count = library_rows.len();
+                let category_font =
+                    egui::FontId::new((font.size * 0.92).max(11.0), font.family.clone());
                 ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
                     ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
                     egui::ScrollArea::vertical()
                         .id_source("library_games")
                         .auto_shrink([false, false])
-                        .show_rows(ui, row_height, game_count, |ui, rows| {
-                            for folder in self
-                                .games
-                                .iter()
-                                .filter(visible)
-                                .skip(rows.start)
-                                .take(rows.len())
-                            {
-                                let label = egui::text::LayoutJob::simple_singleline(
-                                    bgm::game_label_in_language(folder, self.title_language == crate::music_room::TitleLanguage::Japanese).into_owned(),
-                                    font.clone(),
-                                    egui::Color32::PLACEHOLDER,
-                                );
-                                let label = single_line_galley(
-                                    ui,
-                                    label,
-                                    ui.available_width() - 2.0 * ui.spacing().button_padding.x,
-                                );
-                                let active = self.collection_view.is_none()
-                                    && self.loaded_game.as_deref() == Some(folder.as_path());
-                                let response = ui.selectable_label(active, label).on_hover_ui(|ui| {
-                                    ui.label(folder.to_string_lossy());
-                                });
-                                if response.clicked() {
-                                    selected = Some(folder.clone());
-                                }
-                                response.context_menu(|ui| {
-                                    if ui
-                                        .add_enabled(
-                                            !crate::pc98::is_image(folder),
-                                            egui::Button::new("Launch Game"),
-                                        )
-                                        .on_disabled_hover_text(
-                                            "PC-98 disk images require an emulator.",
-                                        )
-                                        .clicked()
-                                    {
-                                        launch = Some(folder.clone());
-                                        ui.close_menu();
+                        .show_rows(ui, row_height, row_count, |ui, rows| {
+                            for row in library_rows.iter().skip(rows.start).take(rows.len()) {
+                                match row {
+                                    LibraryRow::Header(category) => {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), row_height),
+                                            egui::Sense::hover(),
+                                        );
+                                        let text_color = ui.visuals().strong_text_color();
+                                        let galley = ui.painter().layout_no_wrap(
+                                            category.label().to_owned(),
+                                            category_font.clone(),
+                                            text_color,
+                                        );
+                                        let pos = egui::pos2(
+                                            rect.left() + padding.x,
+                                            rect.center().y - galley.size().y / 2.0,
+                                        );
+                                        ui.painter().galley(pos, galley, text_color);
+                                        let line_y = rect.bottom() - 1.5;
+                                        ui.painter().line_segment(
+                                            [
+                                                egui::pos2(rect.left() + padding.x, line_y),
+                                                egui::pos2(rect.right() - padding.x, line_y),
+                                            ],
+                                            ui.visuals().widgets.noninteractive.bg_stroke,
+                                        );
                                     }
-                                });
+                                    LibraryRow::Game(folder) => {
+                                        let label = egui::text::LayoutJob::simple_singleline(
+                                            bgm::game_label_in_language(
+                                                folder,
+                                                self.title_language
+                                                    == crate::music_room::TitleLanguage::Japanese,
+                                            )
+                                            .into_owned(),
+                                            font.clone(),
+                                            egui::Color32::PLACEHOLDER,
+                                        );
+                                        let label = single_line_galley(
+                                            ui,
+                                            label,
+                                            ui.available_width() - 2.0 * ui.spacing().button_padding.x,
+                                        );
+                                        let active = self.collection_view.is_none()
+                                            && self.loaded_game.as_deref() == Some(folder.as_path());
+                                        let response = ui
+                                            .selectable_label(active, label)
+                                            .on_hover_ui(|ui| {
+                                                ui.label(folder.to_string_lossy());
+                                            });
+                                        if response.clicked() {
+                                            selected = Some((*folder).clone());
+                                        }
+                                        response.context_menu(|ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !crate::pc98::is_image(folder),
+                                                    egui::Button::new("Launch Game"),
+                                                )
+                                                .on_disabled_hover_text(
+                                                    "PC-98 disk images require an emulator.",
+                                                )
+                                                .clicked()
+                                            {
+                                                launch = Some((*folder).clone());
+                                                ui.close_menu();
+                                            }
+                                        });
+                                    }
+                                }
                             }
                         });
                 });
@@ -813,15 +929,16 @@ impl TouhouPlayerApp {
                             .and_then(|selection| selection.soundtrack)
                             .and_then(|soundtrack| title.strip_suffix(soundtrack.title_suffix()))
                             .unwrap_or(&title);
+                        let selected = self.selected_tracks.contains(&index)
+                            || (self.selected_tracks.is_empty() && index == self.current_index);
                         let title = track_title_layout(
                             ui,
                             Some(entry),
                             format!("{}. {}", index + 1, title),
                             &font,
+                            selected,
                         );
                         let title = single_line_galley(ui, title, title_width);
-                        let selected = self.selected_tracks.contains(&index)
-                            || (self.selected_tracks.is_empty() && index == self.current_index);
                         let mut response = ui.selectable_label(selected, Arc::clone(&title));
                         let color = ui
                             .style()

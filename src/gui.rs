@@ -20,7 +20,7 @@ use search_ui::{SearchIndex, SearchResults};
 use settings::{
     library_settings_path, player_settings_path, OutputDeviceChange, PlayerSettings,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
@@ -61,8 +61,10 @@ struct TouhouPlayerApp {
     settings_library_input: String,
     games: Vec<PathBuf>,
     spinoffs: HashSet<PathBuf>,
+    game_categories: HashMap<PathBuf, bgm::GameCategory>,
     hide_main_games: bool,
     hide_spinoffs: bool,
+    games_descending: bool,
     search_query: String,
     browse_filter: BrowseFilter,
     this_game_only: bool,
@@ -647,7 +649,7 @@ impl TouhouPlayerApp {
                 let status = if paused { "Paused" } else { "Playing" };
                 let title = format!("{status}  {}", self.title(entry));
                 let font = egui::TextStyle::Body.resolve(ui.style());
-                ui.label(track_title_layout(ui, Some(entry), title, &font));
+                ui.label(track_title_layout(ui, Some(entry), title, &font, false));
             } else {
                 ui.label("Idle");
             }
@@ -780,6 +782,7 @@ fn track_title_layout(
     entry: Option<&PlaylistEntry>,
     title: String,
     font: &egui::FontId,
+    selected: bool,
 ) -> egui::text::LayoutJob {
     let mut label = egui::text::LayoutJob::simple(
         title,
@@ -791,7 +794,14 @@ fn track_title_layout(
         label.append(
             &format!(" · {theme}"),
             0.0,
-            egui::TextFormat::simple(font.clone(), ui.visuals().weak_text_color()),
+            egui::TextFormat::simple(
+                font.clone(),
+                if selected {
+                    egui::Color32::WHITE
+                } else {
+                    ui.visuals().weak_text_color()
+                },
+            ),
         );
     }
     if matches!(entry, Some(PlaylistEntry::Archive { track, .. }) if track.is_touhou_midi()) {

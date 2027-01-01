@@ -239,8 +239,13 @@ impl TouhouPlayerApp {
                             playing.path() == entry.path() && playing.filename() == entry.filename()
                         })
                     };
-                    let mut label =
-                        track_title_layout(ui, Some(entry), self.title(entry).into_owned(), &font);
+                    let mut label = track_title_layout(
+                        ui,
+                        Some(entry),
+                        self.title(entry).into_owned(),
+                        &font,
+                        selected,
+                    );
                     label.append(
                         &game_info,
                         0.0,

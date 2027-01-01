@@ -201,6 +201,7 @@ impl TouhouPlayerApp {
                     Some(entry),
                     self.title(entry).into_owned(),
                     &font,
+                    false,
                 ));
                 egui::ScrollArea::vertical()
                     .max_height(360.0)

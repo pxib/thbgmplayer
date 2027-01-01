@@ -413,7 +413,7 @@ impl TouhouPlayerApp {
                                 }
                             },
                         );
-                        let mut label = track_title_layout(ui, entry, title, &font);
+                        let mut label = track_title_layout(ui, entry, title, &font, false);
                         let availability = if entry.is_some() {
                             ""
                         } else {
