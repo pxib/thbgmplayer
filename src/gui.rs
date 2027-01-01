@@ -193,9 +193,15 @@ impl TouhouPlayerApp {
             .map(|playing| {
                 let entry = &playing.entries[playing.index];
                 let game = match entry {
-                    PlaylistEntry::Pc98 { .. } => crate::pc98::image_label(entry.path()),
+                    PlaylistEntry::Pc98 { .. } => Some(
+                        bgm::game_label_in_language(
+                            entry.path(),
+                            self.title_language == TitleLanguage::Japanese,
+                        )
+                        .into_owned(),
+                    ),
                     PlaylistEntry::Archive { .. } => crate::new_classic::game_folder(entry.path())
-                        .map(|folder| bgm::game_label(folder).into_owned())
+                        .map(|folder| bgm::game_label_in_language(folder, self.title_language == TitleLanguage::Japanese).into_owned())
                         .or_else(|| {
                             entry
                                 .path()
@@ -208,7 +214,7 @@ impl TouhouPlayerApp {
                         .iter()
                         .filter(|game| entry.path().starts_with(game))
                         .max_by_key(|game| game.as_os_str().len())
-                        .map(|game| bgm::game_label(game).into_owned()),
+                        .map(|game| bgm::game_label_in_language(game, self.title_language == TitleLanguage::Japanese).into_owned()),
                 };
                 let image_key = Self::discord_image_key(entry);
                 let progress = self

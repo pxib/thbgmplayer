@@ -811,7 +811,25 @@
                    "th20_17":  "Beloved Daily Life",
                    "th20_18":  "To a World With Life and Death",
                    "th04_03":  "Selene\u0027s light",
-                   "mcd_11_10":  "Entrust the World to Idols ~ Idolatrize World"
+                   "mcd_11_10":  "Entrust the World to Idols ~ Idolatrize World",
+                   "malice_eater_01":  "Snow Crystal Stone",
+                   "malice_eater_02":  "The Farthest Land",
+                   "malice_eater_03":  "Sylph Step",
+                   "malice_eater_04":  "Path of the Skeleton",
+                   "malice_eater_05":  "Archer on the Snow",
+                   "malice_eater_06":  "Sanctuary of the Poison Palace",
+                   "malice_eater_07":  "Infected Quintet",
+                   "malice_eater_08":  "The Dead's Wail Echoing in the Netherworld",
+                   "malice_eater_09":  "Broken Oath",
+                   "malice_eater_10":  "Malice Eater",
+                   "malice_eater_11":  "Where the Wind Comes to Rest",
+                   "malice_eater_12":  "The White Demon’s Veil",
+                   "malice_eater_13":  "Tomorrow's Wind",
+                   "malice_eater_14":  "Resolve of the North Wind",
+                   "malice_eater_15":  "Sending Off the Windflower",
+                   "malice_eater_16":  "Bright Wind Leading to the Vast Sky",
+                   "malice_eater_17":  "Divine Water of the Nine Firmaments",
+                   "malice_eater_18":  "Cross Star of the Blue Sky"
                },
     "comments":  {
                      "th06":  {
@@ -4144,6 +4162,26 @@
                                             "traditional Egyptian tune. Even so, this mysterious melody, ",
                                             "with its foreign- and Japanese-sounding styles, is quite the labyrinth."
                                         ]
-                              }
+                              },
+                     "malice_eater": {
+                         "1": ["@", "", "Title theme.", "", "This is the title theme for Snow Crystal Stone.", "It evokes a small village where snowflakes slowly gather.", "The snow seems to drift quietly at first glance,", "but sometimes reveals a wilder side."] ,
+                         "2": ["@", "", "Stage 1 theme.", "", "This song evokes a land buried deep in snow.", "Personally, the sound of the violin", "brings winter to mind."] ,
+                         "3": ["@", "", "Stage 1 boss theme.", "", "Sylph's theme. Despite being the first-stage boss,", "she can die and come back to life.", "The cave is still relatively far away here,", "so the evil spirits' influence is weaker."] ,
+                         "4": ["@", "", "Stage 2 theme.", "", "I paid special attention to changing the atmosphere for this stage.", "Incidentally, the person who appears when the Great Skull uses its barrier", "is the real one."] ,
+                         "5": ["@", "", "Stage 2 boss theme.", "", "Yoichi Shimono's theme. He serves as the Snow Guardian,", "protecting the Snow Crystal Cave.", "The Northern Sealing Bureau is something like an onmyoji bureau."] ,
+                         "6": ["@", "", "Stage 3 theme.", "", "The insects that wandered into the Snow Crystal Cave", "feed on 'malice' inside and grow enormous.", "Perhaps the forbidden cave was also a sanctuary to them."] ,
+                         "7": ["@", "", "Stage 3 boss theme.", "", "Veronica Persharl's theme.", "I wrote it while thinking about the relationship between the evil spirit, Veronica, and the last boss.", "I wanted it to sound both frightening and beautiful."] ,
+                         "8": ["@", "", "Stage 4 theme.", "", "I aimed for an atmosphere that gently tightens around you, little by little.", "The lyrics are just about at the emotional climax already.", "May hope and despair carry you into the depths of the underworld."] ,
+                         "9": ["@", "", "Stage 4 boss theme.", "", "Kamimae Kanetsugu's theme.", "I aimed for a grand, powerful, and sorrowful atmosphere.", "I used various motifs, including the legend of the killing stone."] ,
+                         "10": ["@", "", "Final boss theme.", "", "This is the final battle theme.", "It's an arrangement of 'Sending Off the Windflower' with all the boss themes added.", "As for syncing it with the bullet patterns, please fill in the gaps with your imagination!"] ,
+                         "11": ["@", "", "Ending A theme.", "", "The ending version of 'The Farthest Land.'", "The little icon quietly hints at it too: this time, the theme is wind."] ,
+                         "12": ["@", "", "Ending B and C theme.", "", "This plays when you haven't reached Ending A.", "Use the barriers to exorcise the evil spirits,", "and be careful not to let the boss die."] ,
+                         "13": ["@", "", "Staff Roll theme.", "", "This is an arrangement of the first song I wrote at AM.", "By coincidence, the last song I wrote while I was at AM", "ended up connecting back to the first."] ,
+                         "14": ["@", "", "Tutorial stage theme.", "", "The music during the tutorial.", "An arrangement of 'The Farthest Land.'", "For story reasons, the protagonists don't appear here."] ,
+                         "15": ["@", "", "Tutorial boss theme.", "", "This plays during the final battle of the tutorial.", "The battle ends quickly, so the song is short too.", "By the way, who is this young man, anyway? (deadpan)"] ,
+                         "16": ["@", "", "Extra stage theme and Extra boss theme 1.", "", "Snow Crystal Stone EX is a derivative work inspired by the works of AM's seniors.", "I hope you can feel my respect for them", "through the presentation, music, and other elements."] ,
+                         "17": ["@", "", "Extra boss theme 2.", "", "I discovered Samidare in high school", "and became interested in making doujin games.", "Without the works of those who came before me,", "Snow Crystal Stone might never have been born."] ,
+                         "18": ["@", "", "Extra boss theme 3.", "", "The works of my seniors were what first drew me to AM.", "I hope Snow Crystal Stone can move your hearts too.", "I'll leave it there. Until next time."]
+                     }
                  }
 }

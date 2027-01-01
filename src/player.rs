@@ -166,7 +166,10 @@ impl PlaylistEntry {
         if let Self::Pc98 { path, .. } = self {
             return Some((format!("th{:02}", pc98::game_number(path)?), stem));
         }
-        if let Self::Archive { path, .. } = self {
+        if let Self::Archive { path, track, .. } = self {
+            if track.is_malice_eater() {
+                return Some((crate::malice_eater::GAME_CODE.to_owned(), stem));
+            }
             if let Some(game) = crate::seihou::track_game(path, &stem) {
                 return Some((game.to_owned(), stem));
             }

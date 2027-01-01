@@ -565,6 +565,7 @@ fn automatic_tags(entry: &PlaylistEntry, room: &MusicRoom, language: TitleLangua
             "sh01" => "Shuusou Gyoku",
             "sh02" => "Kioh Gyoku",
             "sh03" => "Banshiryuu",
+            "malice_eater" => "雪晶石 -Malice Eater-",
             _ => game.as_str(),
         }
         .to_owned();
@@ -579,6 +580,8 @@ fn automatic_tags(entry: &PlaylistEntry, room: &MusicRoom, language: TitleLangua
                 "Touhou 6 - New Classic"
             }
             .into();
+        } else if game == "malice_eater" {
+            tags.artist = "Mimaki SiON".into();
         } else if game.len() == 4 && game.starts_with("th")
             || matches!(
                 game.as_str(),
@@ -601,6 +604,10 @@ fn automatic_tags(entry: &PlaylistEntry, room: &MusicRoom, language: TitleLangua
             .and_then(|(_, value)| value.parse::<u32>().ok())
         {
             tags.track = number.to_string();
+        } else if let PlaylistEntry::Archive { track, .. } = entry {
+            if let Some(number) = track.music_room_number {
+                tags.track = number.to_string();
+            }
         }
         tags.genre = "Game Soundtrack".into();
     }

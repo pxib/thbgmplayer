@@ -11,6 +11,7 @@ mod export;
 mod export_dialog;
 mod game_data;
 mod gui;
+mod malice_eater;
 mod mdrv;
 #[cfg(windows)]
 mod media_controls;

@@ -560,57 +560,80 @@ impl TouhouPlayerApp {
                     (false, true) => !self.spinoffs.contains(*folder),
                     (true, true) => false,
                 };
-                let row_height = ui.spacing().interact_size.y.max(
-                    ui.text_style_height(&egui::TextStyle::Button)
-                        + 2.0 * ui.spacing().button_padding.y,
-                );
                 let game_count = self.games.iter().filter(visible).count();
                 let font = egui::TextStyle::Button.resolve(ui.style());
-                egui::ScrollArea::vertical()
-                    .id_source("library_games")
-                    .show_rows(ui, row_height, game_count, |ui, rows| {
-                        for folder in self
-                            .games
-                            .iter()
-                            .filter(visible)
-                            .skip(rows.start)
-                            .take(rows.len())
-                        {
-                            let label = egui::text::LayoutJob::simple_singleline(
-                                bgm::game_label(folder).into_owned(),
-                                font.clone(),
-                                egui::Color32::PLACEHOLDER,
-                            );
-                            let label = single_line_galley(
-                                ui,
-                                label,
-                                ui.available_width() - 2.0 * ui.spacing().button_padding.x,
-                            );
-                            let active = self.collection_view.is_none()
-                                && self.loaded_game.as_deref() == Some(folder.as_path());
-                            let response = ui.selectable_label(active, label).on_hover_ui(|ui| {
-                                ui.label(folder.to_string_lossy());
-                            });
-                            if response.clicked() {
-                                selected = Some(folder.clone());
-                            }
-                            response.context_menu(|ui| {
-                                if ui
-                                    .add_enabled(
-                                        !crate::pc98::is_image(folder),
-                                        egui::Button::new("Launch Game"),
-                                    )
-                                    .on_disabled_hover_text(
-                                        "PC-98 disk images require an emulator.",
-                                    )
-                                    .clicked()
-                                {
-                                    launch = Some(folder.clone());
-                                    ui.close_menu();
-                                }
-                            });
-                        }
+                let row_height = self
+                    .games
+                    .iter()
+                    .filter(visible)
+                    .next()
+                    .map(|folder| {
+                        let galley = ui.painter().layout_no_wrap(
+                            bgm::game_label_in_language(
+                                folder,
+                                self.title_language
+                                    == crate::music_room::TitleLanguage::Japanese,
+                            )
+                            .into_owned(),
+                            font.clone(),
+                            egui::Color32::PLACEHOLDER,
+                        );
+                        (galley.size().y + 2.0 * ui.spacing().button_padding.y)
+                            .max(ui.spacing().interact_size.y)
+                    })
+                    .unwrap_or_else(|| {
+                        ui.text_style_height(&egui::TextStyle::Button)
+                            .max(ui.spacing().interact_size.y)
                     });
+                ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                    egui::ScrollArea::vertical()
+                        .id_source("library_games")
+                        .auto_shrink([false, false])
+                        .show_rows(ui, row_height, game_count, |ui, rows| {
+                            for folder in self
+                                .games
+                                .iter()
+                                .filter(visible)
+                                .skip(rows.start)
+                                .take(rows.len())
+                            {
+                                let label = egui::text::LayoutJob::simple_singleline(
+                                    bgm::game_label_in_language(folder, self.title_language == crate::music_room::TitleLanguage::Japanese).into_owned(),
+                                    font.clone(),
+                                    egui::Color32::PLACEHOLDER,
+                                );
+                                let label = single_line_galley(
+                                    ui,
+                                    label,
+                                    ui.available_width() - 2.0 * ui.spacing().button_padding.x,
+                                );
+                                let active = self.collection_view.is_none()
+                                    && self.loaded_game.as_deref() == Some(folder.as_path());
+                                let response = ui.selectable_label(active, label).on_hover_ui(|ui| {
+                                    ui.label(folder.to_string_lossy());
+                                });
+                                if response.clicked() {
+                                    selected = Some(folder.clone());
+                                }
+                                response.context_menu(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !crate::pc98::is_image(folder),
+                                            egui::Button::new("Launch Game"),
+                                        )
+                                        .on_disabled_hover_text(
+                                            "PC-98 disk images require an emulator.",
+                                        )
+                                        .clicked()
+                                    {
+                                        launch = Some(folder.clone());
+                                        ui.close_menu();
+                                    }
+                                });
+                            }
+                        });
+                });
                 if let Some(folder) = selected {
                     self.input_path = folder.to_string_lossy().into_owned();
                     self.index_path.clear();
@@ -736,7 +759,7 @@ impl TouhouPlayerApp {
                 }) {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(
-                            egui::Label::new(egui::RichText::new(bgm::game_label(path)).heading())
+                            egui::Label::new(egui::RichText::new(bgm::game_label_in_language(path, self.title_language == crate::music_room::TitleLanguage::Japanese)).heading())
                                 .truncate(true),
                         );
                     });

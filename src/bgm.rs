@@ -1,7 +1,7 @@
 //! Track indexing and audio streaming for Touhou archives.
 
 use crate::game_data::GameData;
-use crate::{archive_vorbis, new_classic, seihou, tasofro};
+use crate::{archive_vorbis, malice_eater, new_classic, seihou, tasofro};
 use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
 use encoding_rs::SHIFT_JIS;
 use rodio::Source;
@@ -27,6 +27,7 @@ enum Storage {
     NewClassic(new_classic::OpusInfo),
     SeihouWave,
     SeihouVorbis(Option<seihou::pbg6::Member>),
+    MaliceEater(malice_eater::Member),
     Midi(seihou::midi::Member),
 }
 
@@ -130,6 +131,22 @@ impl Track {
         )
     }
 
+    pub(crate) fn malice_eater(
+        name: String,
+        member: malice_eater::Member,
+        info: archive_vorbis::Info,
+        points: Option<(u64, u64)>,
+    ) -> io::Result<Self> {
+        Self::member(
+            name,
+            info.channels,
+            info.rate,
+            info.frames,
+            points,
+            Storage::MaliceEater(member),
+        )
+    }
+
     pub(crate) fn midi(
         name: String,
         member: seihou::midi::Member,
@@ -191,6 +208,10 @@ impl Track {
         (self.intro_bytes < self.total_bytes).then(|| self.intro_bytes / self.frame_bytes())
     }
 
+    pub(crate) fn is_malice_eater(&self) -> bool {
+        matches!(self.storage, Storage::MaliceEater(_))
+    }
+
     pub(crate) fn is_midi(&self) -> bool {
         matches!(self.storage, Storage::Midi(_))
     }
@@ -223,6 +244,12 @@ pub fn load_tracks(archive: &Path, index: Option<&Path>) -> io::Result<Vec<Track
             return Err(invalid("Seihou soundtracks use their own track index"));
         }
         return seihou::load_tracks(archive, game);
+    }
+    if malice_eater::is_source(archive) {
+        if index.is_some() {
+            return Err(invalid("雪晶石 soundtracks use their own track index"));
+        }
+        return malice_eater::load_tracks(archive);
     }
     if new_classic::is_index(archive) {
         if index.is_some() {
@@ -433,6 +460,9 @@ pub fn find_bgm_archive(path: &Path) -> io::Result<Option<PathBuf>> {
     if seihou::Game::from_source(path).is_some() {
         return Ok(Some(path.to_owned()));
     }
+    if malice_eater::is_source(path) {
+        return Ok(Some(path.to_owned()));
+    }
     if is_archive_path(path) {
         if touhou_midi_data(path).is_some() {
             return Ok(Some(path.to_owned()));
@@ -500,6 +530,7 @@ pub fn find_bgm_archive(path: &Path) -> io::Result<Option<PathBuf>> {
                 .max_by_key(|(number, _)| *number)
                 .map(|(_, file)| file.clone())
         })
+        .or_else(|| files.iter().find(|file| malice_eater::is_source(file)).cloned())
         .or_else(|| {
             (files.iter().any(|path| midi_candidate(path))
                 && !folder.join("bgm/th06_01.wav").is_file()
@@ -507,6 +538,7 @@ pub fn find_bgm_archive(path: &Path) -> io::Result<Option<PathBuf>> {
             .then(|| find_midi_archive(&files).cloned())
             .flatten()
         })
+        .or_else(|| is_directory.then(|| malice_eater::nested_source(folder)).flatten())
         .or_else(|| is_archive_path(path).then(|| path.to_owned())))
 }
 
@@ -527,16 +559,155 @@ pub fn game_label(path: &Path) -> std::borrow::Cow<'_, str> {
     )
 }
 
+pub fn game_label_in_language(path: &Path, japanese: bool) -> std::borrow::Cow<'_, str> {
+    if !japanese {
+        if find_bgm_archive(path)
+            .ok()
+            .flatten()
+            .is_some_and(|archive| malice_eater::is_source(&archive))
+        {
+            return std::borrow::Cow::Borrowed("Sesshouseki: Malice Eater");
+        }
+        return game_label(path);
+    }
+    if let Some(number) = crate::pc98::game_number(path) {
+        let title = match number {
+            1 => "靈異伝",
+            2 => "封魔録",
+            3 => "夢時空",
+            4 => "幻想郷",
+            5 => "怪綺談",
+            _ => return game_label(path),
+        };
+        let edition = path.file_stem().and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem.to_ascii_lowercase().ends_with('e'));
+        return std::borrow::Cow::Owned(format!("東方{number} {title}{}", if edition { " (English)" } else { "" }));
+    }
+    let folder = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+    let normalized = folder.to_lowercase();
+    if let Some((_, title)) = [
+        ("uwabami breakers", "黄昏酒場 ～ Uwabami Breakers"),
+        ("alcostg", "黄昏酒場 ～ Uwabami Breakers"),
+        ("shuusou gyoku", "Seihou 1 - 秋霜玉"),
+        ("sh01", "Seihou 1 - 秋霜玉"),
+        ("kioh gyoku", "Seihou 2 - 稀翁玉"),
+        ("sh02", "Seihou 2 - 稀翁玉"),
+        ("banshiryuu", "Seihou 3 - 幡紫竜"),
+        ("sh03", "Seihou 3 - 幡紫竜"),
+    ]
+    .iter()
+    .find(|(alias, _)| normalized.contains(alias))
+    {
+        return std::borrow::Cow::Owned(title.to_string());
+    }
+    if let Some((number, title)) = [
+        ("12.8", "妖精大戦争"),
+        ("14.5", "深秘録"),
+        ("14.3", "弾幕アマノジャク"),
+        ("14", "輝針城"),
+        ("17.5", "剛欲異聞"),
+    ]
+    .iter()
+    .find(|(number, _)| {
+        normalized
+            .strip_prefix(&format!("touhou {number}"))
+            .is_some_and(|rest| {
+                !rest.chars().next().is_some_and(|character| {
+                    character.is_ascii_digit() || character == '.'
+                })
+            })
+    })
+    {
+        return std::borrow::Cow::Owned(format!("東方{number} {title}"));
+    }
+    if let Some((code, title)) = [
+        ("th01", "靈異伝"),
+        ("th02", "封魔録"),
+        ("th03", "夢時空"),
+        ("th04", "幻想郷"),
+        ("th05", "怪綺談"),
+        ("th06", "紅魔郷"),
+        ("th07", "妖々夢"),
+        ("th08", "永夜抄"),
+        ("th09", "花映塚"),
+        ("th095", "文花帖"),
+        ("th10", "風神録"),
+        ("th11", "地霊殿"),
+        ("th12", "星蓮船"),
+        ("th125", "ダブルスポイラー"),
+        ("th128", "妖精大戦争"),
+        ("th13", "神霊廟"),
+        ("th14", "輝針城"),
+        ("th143", "弾幕アマノジャク"),
+        ("th15", "紺珠伝"),
+        ("th16", "天空璋"),
+        ("th165", "秘封ナイトメアダイアリー"),
+        ("th17", "鬼形獣"),
+        ("th18", "虹龍洞"),
+        ("th185", "バレットフィリア達の闇市場"),
+        ("th19", "獣王園"),
+        ("th20", "錦上京"),
+        ("th075", "萃夢想"),
+        ("th105", "緋想天"),
+        ("th123", "非想天則"),
+        ("th135", "心綺楼"),
+        ("th145", "深秘録"),
+        ("th155", "憑依華"),
+        ("th175", "剛欲異聞"),
+    ]
+    .iter()
+     .find(|(code, _)| {
+        normalized.strip_prefix(code).is_some_and(|rest| {
+            !rest.chars().next().is_some_and(|character| character.is_ascii_digit())
+        })
+    })
+    {
+        let number = match *code { "th01" => "1", "th02" => "2", "th03" => "3", "th04" => "4", "th05" => "5", "th06" => "6", "th07" => "7", "th08" => "8", "th09" => "9", "th095" => "9.5", "th10" => "10", "th11" => "11", "th12" => "12", "th125" => "12.5", "th128" => "12.8", "th13" => "13", "th14" => "14", "th143" => "14.3", "th15" => "15", "th16" => "16", "th165" => "16.5", "th17" => "17", "th18" => "18", "th185" => "18.5", "th19" => "19", "th20" => "20", "th075" => "7.5", "th105" => "10.5", "th123" => "12.3", "th135" => "13.5", "th145" => "14.5", "th155" => "15.5", "th175" => "17.5", _ => unreachable!() };
+        return std::borrow::Cow::Owned(format!("東方{number} {title}"));
+    }
+    let japanese_title = [
+        ("highly responsive to prayers", "靈異伝"), ("story of eastern wonderland", "封魔録"),
+        ("phantasmagoria of dim.dream", "夢時空"), ("lotus land story", "幻想郷"),
+        ("mystic square", "怪綺談"), ("embodiment of scarlet devil", "紅魔郷"),
+        ("perfect cherry blossom", "妖々夢"), ("imperishable night", "永夜抄"),
+        ("phantasmagoria of flower view", "花映塚"), ("shoot the bullet", "文花帖"),
+        ("mountain of faith", "風神録"), ("subterranean animism", "地霊殿"),
+        ("undefined fantastic object", "星蓮船"), ("double spoiler", "ダブルスポイラー"),
+        ("great fairy wars", "妖精大戦争"), ("ten desires", "神霊廟"),
+        ("double dealing character", "輝針城"), ("impossible spell card", "弾幕アマノジャク"),
+        ("legacy of lunatic kingdom", "紺珠伝"), ("hidden star in four seasons", "天空璋"),
+        ("violet detector", "秘封ナイトメアダイアリー"), ("wily beast and weakest creature", "鬼形獣"),
+        ("unconnected marketeers", "虹龍洞"), ("100th black market", "バレットフィリア達の闇市場"),
+        ("unfinished dream of all living ghost", "獣王園"), ("fossilized wonders", "錦上京"),
+        ("immaterial and missing power", "萃夢想"), ("scarlet weather rhapsody", "緋想天"),
+        ("hisoutensoku", "非想天則"), ("hopeless masquerade", "心綺楼"),
+        ("urban legend in limbo", "深秘録"), ("antinomy of common flowers", "憑依華"),
+        ("sunken fossil world", "剛欲異聞"),
+    ].iter().find(|(english, _)| normalized.contains(english));
+    if let Some((_, title)) = japanese_title {
+        let number = normalized.strip_prefix("touhou ").and_then(|s| s.split([' ', '-', '~']).next()).unwrap_or("");
+        let number = number.trim_end_matches('.');
+        return std::borrow::Cow::Owned(if number.is_empty() { format!("東方{number} {title}") } else { format!("東方{number} {title}") });
+    }
+    game_label(path)
+}
+
 pub fn game_executable(folder: &Path) -> io::Result<Option<PathBuf>> {
     if crate::pc98::is_image(folder) {
         return Ok(None);
     }
     let archive = find_bgm_archive(folder)?;
+    let mut exe_folder = folder;
     let mut preferred = Vec::new();
-    if let Some(archive) = archive {
-        if new_classic::is_index(&archive) {
+    if let Some(archive) = &archive {
+        if new_classic::is_index(archive) {
             preferred.push("th06nc".to_owned());
-        } else if let Some(game) = tasofro::Game::from_archive(&archive) {
+        } else if malice_eater::is_source(archive) {
+            preferred.push("雪晶石".to_owned());
+            if let Some(parent) = archive.parent() {
+                exe_folder = parent;
+            }
+        } else if let Some(game) = tasofro::Game::from_archive(archive) {
             preferred.push(game.code().to_owned());
             if game == tasofro::Game::Th175 {
                 preferred.push("game".to_owned());
@@ -546,7 +717,7 @@ pub fn game_executable(folder: &Path) -> io::Result<Option<PathBuf>> {
             .is_some_and(|name| name.eq_ignore_ascii_case(UWABAMI_BGM))
         {
             preferred.push("alcostg".to_owned());
-        } else if let Ok(header) = archive_header(&archive) {
+        } else if let Ok(header) = archive_header(archive) {
             if &header[..4] == b"ZWAV" {
                 let stem = zwav_game_stem(&header);
                 if archive
@@ -563,7 +734,7 @@ pub fn game_executable(folder: &Path) -> io::Result<Option<PathBuf>> {
         preferred.push("東方紅魔郷".to_owned());
     }
 
-    let mut executables = std::fs::read_dir(folder)?
+    let mut executables = std::fs::read_dir(exe_folder)?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| {
@@ -632,6 +803,17 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
         }
         if let Some(folder) = archive.as_deref().and_then(new_classic::game_folder) {
             games.push(([6, 1], folder.to_owned()));
+            directories.skip_current_dir();
+            continue;
+        }
+        if archive.as_deref().is_some_and(malice_eater::is_source) {
+            let folder = archive
+                .as_deref()
+                .and_then(Path::parent)
+                .unwrap_or(directory)
+                .to_owned();
+            games.push((malice_eater::GAME_NUMBER, folder.clone()));
+            spinoffs.insert(folder);
             directories.skip_current_dir();
             continue;
         }
@@ -1023,6 +1205,10 @@ impl TrackSource {
                 frame,
             )?;
             return Ok(Self::Vorbis(Box::new(source)));
+        }
+        if let Storage::MaliceEater(member) = track.storage {
+            return malice_eater::open_source(path, member, track.frames(), repeat, frame)
+                .map(|source| Self::Vorbis(Box::new(source)));
         }
         if let Storage::Midi(member) = track.storage {
             return seihou::midi::MidiSource::open(path, member, track.frames(), repeat, frame)

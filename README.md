@@ -107,6 +107,10 @@ Choose the **Seihou Project** folder under **Settings → Library** to discover 
 
 Shuusou Gyoku uses the Windows General MIDI bank by default. To choose a different instrument bank or play on another platform, place a General MIDI SoundFont named `gm.sf2` beside `MUSIC.DAT` or set `THBGM_MIDI_BANK` to the path of an SF2 or DLS file. The instrument bank determines how the MIDI sounds.
 
+## 雪晶石 -Malice Eater-
+
+Open the distribution folder (`雪晶石 -Malice Eater-`), the inner `雪晶石` game folder, `雪晶石.exe`, or `Sound.dat`. The player streams all 24 Vorbis tracks directly from `Sound.dat` (18 Music Room tracks with Japanese titles, composer commentary, and native loop points, plus 6 ending and event tracks). The game appears in the library under spinoffs.
+
 ## PC-98 music
 
 THBGM reads the FM tracks directly from Touhou 1–5 `.hdi` images. The library lists the original Japanese editions from collections with separate English and Japanese images. Opening an English image from such a collection opens the matching Japanese image in the same folder. The track list shows Music Room titles. Hover over a title to see the score filename.

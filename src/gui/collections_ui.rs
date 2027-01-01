@@ -390,7 +390,10 @@ impl TouhouPlayerApp {
                             Some(PlaylistEntry::Pc98 { path, .. }) => path.as_path(),
                             _ => saved.location(),
                         };
-                        let game_name = bgm::game_label(game);
+                        let game_name = bgm::game_label_in_language(
+                            game,
+                            self.title_language == crate::music_room::TitleLanguage::Japanese,
+                        );
                         let title = entry.map_or_else(
                             || saved.title.clone(),
                             |entry| {
