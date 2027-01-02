@@ -140,35 +140,19 @@ impl IndexedGame {
             .map(|(index, entry)| {
                 let mut context = MusicContext::default();
                 let mut translated_titles = [None; 2];
-                let aliases = entry.original_key().map_or("", |(game, track)| {
+                let aliases = entry.original_key().map_or("", |(orig_game, orig_track)| {
+                    translated_titles = music_room.titles(entry, &orig_game, &orig_track);
+                    let (game, track) = entry.music_room_key().unwrap_or((orig_game, orig_track));
                     let key = (game.as_str(), track.as_str());
                     if let Some(version) = themes::version_for(key) {
                         versions.push((index, version));
                     }
-                    // Early Windows archives use internal filenames that do not
-                    // always match the Music Room's stage order.
-                    let slot = match entry {
-                        PlaylistEntry::Archive { track, .. }
-                            if matches!(game.as_str(), "th07" | "th08") =>
-                        {
-                            track.music_room_number
-                        }
-                        _ => None,
-                    };
-                    let role_track = slot.map(|number| format!("{game}_{number:02}"));
-                    context.role =
-                        music_context::role(&game, role_track.as_deref().unwrap_or(&track));
+                    context.role = music_context::role(&game, &track);
                     context.character = character_themes::for_track(&game, &track, entry.name());
                     if game == "th08" {
-                        context.th08_number = slot
-                            .and_then(|number| u8::try_from(number).ok())
-                            .or_else(|| {
-                                track
-                                    .strip_prefix("th08_")
-                                    .and_then(|slot| slot.parse().ok())
-                            });
+                        context.th08_number =
+                            track.strip_prefix("th08_").and_then(|slot| slot.parse().ok());
                     }
-                    translated_titles = music_room.titles(entry, &game, &track);
                     themes::aliases(key)
                 });
                 let theme = context.character.map_or_else(String::new, |credit| {

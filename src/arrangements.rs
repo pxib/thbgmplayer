@@ -97,7 +97,7 @@ impl Catalog {
     }
 
     pub fn for_track(&self, entry: &PlaylistEntry) -> impl ExactSizeIterator<Item = &Arrangement> {
-        let key = entry.original_key();
+        let key = entry.music_room_key();
         self.for_key(key.as_ref().map(|(game, track)| (game.as_str(), track.as_str())))
     }
 

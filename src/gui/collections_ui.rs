@@ -237,7 +237,7 @@ impl TouhouPlayerApp {
         }
         ui.separator();
         if entry
-            .original_key()
+            .music_room_key()
             .is_some_and(|(game, track)| themes::version_for((&game, &track)).is_some())
             && ui.button("Related Versions").clicked()
         {

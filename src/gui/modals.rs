@@ -55,7 +55,7 @@ impl TouhouPlayerApp {
         let Some((game, track)) = self
             .related_track
             .as_ref()
-            .and_then(PlaylistEntry::original_key)
+            .and_then(PlaylistEntry::music_room_key)
         else {
             return;
         };
@@ -76,7 +76,7 @@ impl TouhouPlayerApp {
         let mut clicked = None;
         let mut local_versions = Vec::new();
         for (index, candidate) in self.playlist.iter().enumerate() {
-            if let Some((game, track)) = candidate.original_key() {
+            if let Some((game, track)) = candidate.music_room_key() {
                 if let Some(version) = family
                     .iter()
                     .find(|version| version.key == (&game[..], &track[..]))

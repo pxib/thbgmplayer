@@ -1,8 +1,12 @@
 use crate::player::PlaylistEntry;
 
 pub fn subtitle(entry: &PlaylistEntry) -> Option<String> {
-    let (game, track) = entry.original_key()?;
-    for_track(&game, &track, entry.name()).map(|character| format!("{character}’s theme"))
+    for_entry(entry).map(|character| format!("{character}’s theme"))
+}
+
+pub fn for_entry(entry: &PlaylistEntry) -> Option<&'static str> {
+    let (game, track) = entry.music_room_key()?;
+    for_track(&game, &track, entry.name())
 }
 
 pub fn members(credit: &'static str) -> impl Iterator<Item = &'static str> {
@@ -11,42 +15,47 @@ pub fn members(credit: &'static str) -> impl Iterator<Item = &'static str> {
             "Lunasa Prismriver & Merlin Prismriver & Lyrica Prismriver"
         }
         "Mai & Satono" => "Mai Teireida & Satono Nishida",
+        "Benben & Yatsuhashi Tsukumo" => "Benben Tsukumo & Yatsuhashi Tsukumo",
         _ => credit,
     }
     .split(" & ")
 }
 
 pub fn for_track(game: &str, track: &str, title: &str) -> Option<&'static str> {
+    if let Some(character) = versus_title_theme(game, title) {
+        return character;
+    }
     Some(match (game, track) {
         // https://thbwiki.cc/东方灵异传/Music
-        ("th01", "st0") => "Reimu Hakurei",
+        ("th01", "st0") | ("th05", "r_01") => "Reimu Hakurei",
 
         // PC-98 score filenames follow the Music Room entries handled in pc98.rs.
         // Character assignments follow the games' Music Room track lists.
         // https://www.thpatch.net/wiki/Touhou_Patch_Center:List_of_music_themes/en
-        ("th02", "stage1") => "Rika",
-        ("th02", "stage3") => "Meira",
-        ("th02", "boss1" | "mima") => "Mima",
-        ("th02", "boss2") => "Marisa Kirisame",
+        ("th02", "boss1" | "boss5") | ("th05", "h_st00b" | "h_st05b") => "Rika",
+        ("th02", "boss4") | ("th05", "h_st01b") => "Meira",
+        ("th02", "boss3") | ("th05", "h_st03b") => "Marisa Kirisame",
+        ("th02", "mima") | ("th05", "h_st04b") => "Mima",
 
-        ("th03", "y_00mm") => "Reimu Hakurei",
-        ("th03", "y_01mm") => "Mima",
-        ("th03", "y_02mm") => "Marisa Kirisame",
-        ("th03", "y_03mm") => "Ellen",
-        ("th03", "y_04mm") => "Kotohime",
-        ("th03", "y_05mm") => "Kana Anaberal",
-        ("th03", "y_06mm") => "Rikako Asakura",
-        ("th03", "y_07mm") => "Chiyuri Kitashirakawa",
-        ("th03", "y_08mm") => "Yumemi Okazaki",
+        ("th03", "00mm" | "y_00mm") | ("th05", "y_00mm") => "Reimu Hakurei",
+        ("th03", "01mm" | "y_01mm") | ("th05", "y_01mm") => "Mima",
+        ("th03", "02mm" | "y_02mm") | ("th05", "y_02mm") => "Marisa Kirisame",
+        ("th03", "03mm" | "y_03mm") | ("th05", "y_03mm") => "Ellen",
+        ("th03", "04mm" | "y_04mm") | ("th05", "y_04mm") => "Kotohime",
+        ("th03", "05mm" | "y_05mm") | ("th05", "y_05mm") => "Kana Anaberal",
+        ("th03", "06mm" | "y_06mm") | ("th05", "y_06mm") => "Rikako Asakura",
+        ("th03", "07mm" | "y_07mm") | ("th05", "y_07mm") => "Chiyuri Kitashirakawa",
+        ("th03", "08mm" | "y_08mm") | ("th05", "y_08mm") => "Yumemi Okazaki",
 
-        ("th04", "g_st00b") => "Orange",
-        ("th04", "g_st01b") => "Kurumi",
-        ("th04", "g_st02b") => "Elly",
-        ("th04", "g_st03b") => "Reimu Hakurei",
-        ("th04", "g_st06b" | "st06b") => "Mugetsu",
-        ("th04", "g_st06c" | "st06c") => "Gengetsu",
-        ("th04", "g_st03c") => "Marisa Kirisame",
-        ("th04", "g_st04b" | "g_st05b") => "Yuuka Kazami",
+        ("th04", "st00b" | "g_st00b") | ("th05", "g_st00b") => "Orange",
+        ("th04", "st01b" | "g_st01b") | ("th05", "g_st01b") => "Kurumi",
+        ("th04", "st02b" | "g_st02b") | ("th05", "g_st02b") => "Elly",
+        ("th04", "st03c" | "g_st03c") | ("th05", "g_st03c") => "Reimu Hakurei",
+        ("th04", "st03b" | "g_st03b") | ("th05", "g_st03b") => "Marisa Kirisame",
+        ("th04", "st04b" | "g_st04b" | "st05b" | "g_st05b")
+        | ("th05", "g_st04b" | "g_st05b") => "Yuuka Kazami",
+        ("th04", "st06b" | "g_st06b") | ("th05", "g_st06b") => "Mugetsu",
+        ("th04", "st06c" | "g_st06c") | ("th05", "g_st06c") => "Gengetsu",
 
         ("th05", "st00b") => "Sara",
         ("th05", "st01b") => "Louise",
@@ -191,6 +200,7 @@ pub fn for_track(game: &str, track: &str, title: &str) -> Option<&'static str> {
         ("th145", "mokou1" | "mokou1b") => "Fujiwara no Mokou",
         ("th145", "sinmyoumaru1" | "sinmyoumaru1b") => "Shinmyoumaru Sukuna",
         ("th145", "usami1" | "usami1b") => "Sumireko Usami",
+        ("th145", "reisen1" | "reisen1b") => "Reisen Udongein Inaba",
 
         // https://www.thpatch.net/wiki/Th18/Music/en
         ("th18", "th18_03") => "Mike Goutokuji",
@@ -232,7 +242,7 @@ pub fn for_track(game: &str, track: &str, title: &str) -> Option<&'static str> {
         ("th20", "th20_15") => "Nina Watari",
 
         // Twilight Frontier's DAT archives use member names from tasofro/titles.rs.
-        ("th075", "00a" | "00b") | ("th105", "st10") | ("th123", "st99") => "Reimu Hakurei",
+        ("th075", "00a" | "00b") | ("th105", "st10") | ("th123", "st40" | "st99") => "Reimu Hakurei",
         ("th075", "01a" | "01b") | ("th105", "st11") | ("th123", "st41") => "Marisa Kirisame",
         ("th075", "02a" | "02b") | ("th105", "st12") => "Sakuya Izayoi",
         ("th075", "03a" | "03b") | ("th105", "st13") | ("th123", "st42") => "Alice Margatroid",
@@ -272,6 +282,57 @@ pub fn for_track(game: &str, track: &str, title: &str) -> Option<&'static str> {
     })
 }
 
+// Trial builds of vs-shooters renumber tracks compared to the full Music Room.
+fn versus_title_theme(game: &str, title: &str) -> Option<Option<&'static str>> {
+    let title = title.split(['〜', '～', '~', '(', '（']).next()?.trim();
+    match game {
+        "th09" => match title {
+            "春色小径" => Some(Some("Reimu Hakurei")),
+            "オリエンタルダークフライト" => Some(Some("Marisa Kirisame")),
+            "フラワリングナイト" => Some(Some("Sakuya Izayoi")),
+            "東方妖々夢" => Some(Some("Youmu Konpaku")),
+            "狂気の瞳" => Some(Some("Reisen Udongein Inaba")),
+            "おてんば恋娘の冒険" => Some(Some("Cirno")),
+            "幽霊楽団" => Some(Some("Lunasa, Merlin & Lyrica Prismriver")),
+            "もう歌しか聞こえない" => Some(Some("Mystia Lorelei")),
+            "お宇佐さまの素い幡" => Some(Some("Tewi Inaba")),
+            "風神少女" => Some(Some("Aya Shameimaru")),
+            "ポイズンボディ" => Some(Some("Medicine Melancholy")),
+            "今昔幻想郷" => Some(Some("Yuuka Kazami")),
+            "彼岸帰航" => Some(Some("Komachi Onozuka")),
+            "六十年目の東方裁判" => Some(Some("Eiki Shiki, Yamaxanadu")),
+            "花映塚" | "花の映る塚" | "此岸の塚" | "花は幻想のままに" | "魂の花" => {
+                Some(None)
+            }
+            _ => None,
+        },
+        "th19" => match title {
+            "世界は可愛く出来ている" => Some(Some("Reimu Hakurei")),
+            "魔獣スクランブル" => Some(Some("Marisa Kirisame")),
+            "鬼は悠久の山に" => Some(Some("Suika Ibuki")),
+            "タイニーシャングリラ" => Some(Some("Son Biten")),
+            "勇敢で有閑な妖獣" => Some(Some("Enoko Mitsugashira")),
+            "吸血怪獣チュパカブラ" => Some(Some("Chiyari Tenkajin")),
+            "振り向かない黄泉の道" => Some(Some("Hisami Yomotsu")),
+            t if t.starts_with("逸脱者達の無") => Some(Some("Zanmu Nippaku")),
+            "少女が見た日本の原風景" => Some(Some("Sanae Kochiya")),
+            "妖々跋扈" => Some(Some("Ran Yakumo")),
+            "一対の神獣" => Some(Some("Aunn Komano")),
+            "春の湊に" => Some(Some("Nazrin")),
+            "忘れがたき、よすがの緑" => Some(Some("Seiran")),
+            "死体旅行" => Some(Some("Rin Kaenbyou")),
+            "待ちわびた逢魔が時" => Some(Some("Tsukasa Kudamaki")),
+            "佐渡の二ッ岩" => Some(Some("Mamizou Futatsuiwa")),
+            "トータスドラゴン" => Some(Some("Yachie Kicchou")),
+            "聖徳太子のペガサス" => Some(Some("Saki Kurokoma")),
+            "強欲な獣のメメント" => Some(Some("Yuuma Toutetsu")),
+            "獣の知性" | "獣王達の休息" | "獣に知性はあるか" => Some(None),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 // The game catalogs supply the Japanese titles for these two PAK editions.
 // https://www.thpatch.net/wiki/Touhou_Patch_Center:List_of_music_themes/en
 fn fighting_theme(game: &str, title: &str) -> Option<&'static str> {
@@ -302,4 +363,206 @@ fn fighting_theme(game: &str, title: &str) -> Option<&'static str> {
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{arrangements, bgm, pc98, search::TrackIndex, themes};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    fn archive_entry(
+        archive: &str,
+        name: &str,
+        title: Option<&str>,
+        music_room_number: Option<u16>,
+    ) -> PlaylistEntry {
+        let mut track = bgm::Track::wave(name.to_owned(), 0, 16, 2, 44_100, None).unwrap();
+        track.title = title.map(str::to_owned);
+        track.music_room_number = music_room_number;
+        PlaylistEntry::Archive {
+            path: Arc::from(Path::new(archive)),
+            track: Arc::new(track),
+            alternate: None,
+        }
+    }
+
+    fn pc98_entry(image: &str, name: &str) -> PlaylistEntry {
+        PlaylistEntry::Pc98 {
+            path: PathBuf::from(image),
+            score: pc98::Score {
+                name: name.to_owned(),
+                title: None,
+                commentary: None,
+                data: Default::default(),
+                preview: Default::default(),
+            },
+        }
+    }
+
+    #[test]
+    fn resolves_scrambled_th09_filenames_with_and_without_japanese_titles() {
+        let cases = [
+            ("th09_00.wav", 1, "花映塚　～ Higan Retour", None),
+            ("th09_17.wav", 2, "春色小径　～ Colorful Path", Some("Reimu Hakurei")),
+            ("th09_01.wav", 3, "オリエンタルダークフライト", Some("Marisa Kirisame")),
+            ("th09_02.wav", 4, "フラワリングナイト", Some("Sakuya Izayoi")),
+            ("th09_18.wav", 5, "東方妖々夢　～ Ancient Temple", Some("Youmu Konpaku")),
+            ("th09_06.wav", 6, "狂気の瞳　～ Invisible Full Moon", Some("Reisen Udongein Inaba")),
+            ("th09_05.wav", 7, "おてんば恋娘の冒険", Some("Cirno")),
+            ("th09_08.wav", 8, "幽霊楽団　～ Phantom Ensemble", Some("Lunasa, Merlin & Lyrica Prismriver")),
+            ("th09_07.wav", 9, "もう歌しか聞こえない　～ Flower Mix", Some("Mystia Lorelei")),
+            ("th09_10.wav", 10, "お宇佐さまの素い幡", Some("Tewi Inaba")),
+            ("th09_19.wav", 11, "風神少女 (Short Version)", Some("Aya Shameimaru")),
+            ("th09_12.wav", 12, "ポイズンボディ　～ Forsaken Doll", Some("Medicine Melancholy")),
+            ("th09_13.wav", 13, "今昔幻想郷　～ Flower Land", Some("Yuuka Kazami")),
+            ("th09_09.wav", 14, "彼岸帰航　～ Riverside View", Some("Komachi Onozuka")),
+            ("th09_11.wav", 15, "六十年目の東方裁判　～ Fate of Sixty Years", Some("Eiki Shiki, Yamaxanadu")),
+            ("th09_15.wav", 17, "此岸の塚", None),
+            ("th09_14.wav", 18, "花は幻想のままに", None),
+        ];
+
+        for (file, slot, ja_title, expected) in cases {
+            let ja_entry = archive_entry("thbgm.dat", file, Some(ja_title), Some(slot));
+            assert_eq!(for_entry(&ja_entry), expected, "{file} (No.{slot}, jp)");
+
+            let bare_entry = archive_entry("thbgm.dat", file, None, Some(slot));
+            assert_eq!(for_entry(&bare_entry), expected, "{file} (No.{slot}, bare)");
+        }
+    }
+
+    #[test]
+    fn resolves_scrambled_th07_and_th08_music_room_numbers() {
+        for (file, slot, expected) in [
+            ("th07_14.wav", 19, None),
+            ("th07_16.wav", 14, Some("Yuyuko Saigyouji")),
+            ("th07_18.wav", 16, Some("Ran Yakumo")),
+            ("th07_20.wav", 18, Some("Yukari Yakumo")),
+            ("th08_16.wav", 19, None),
+            ("th08_18.wav", 17, None),
+            ("th08_19.wav", 18, Some("Fujiwara no Mokou")),
+        ] {
+            let entry = archive_entry("thbgm.dat", file, None, Some(slot));
+            assert_eq!(for_entry(&entry), expected, "{file} (No.{slot})");
+        }
+    }
+
+    #[test]
+    fn resolves_th19_full_and_trial_tracks() {
+        assert_eq!(
+            for_entry(&archive_entry("thbgm.dat", "th19_05.wav", None, Some(4))),
+            Some("Suika Ibuki")
+        );
+        // Trial builds renumber No.4+ relative to the full Music Room.
+        for (slot, title, expected) in [
+            (4, "少女が見た日本の原風景", Some("Sanae Kochiya")),
+            (5, "妖々跋扈　～ Who done it!", Some("Ran Yakumo")),
+            (6, "一対の神獣", Some("Aunn Komano")),
+        ] {
+            let entry = archive_entry(
+                "thbgm_tr.dat",
+                &format!("th19_{slot:02}.wav"),
+                Some(title),
+                Some(slot),
+            );
+            assert_eq!(for_entry(&entry), expected, "trial No.{slot} {title}");
+        }
+    }
+
+    #[test]
+    fn distinguishes_th128_extra_boss_from_players_score() {
+        let extra = archive_entry("thbgm.dat", "th12.8_08.wav", None, Some(8));
+        let score = archive_entry("thbgm.dat", "th128_08.wav", None, None);
+        assert_eq!(for_entry(&extra), Some("Marisa Kirisame"));
+        assert_eq!(for_entry(&score), None);
+    }
+
+    #[test]
+    fn resolves_pc98_and_th123_themes() {
+        for (image, score, expected) in [
+            ("th01j.hdi", "st0.mdt", Some("Reimu Hakurei")),
+            ("th02j.hdi", "stage1.m", None),
+            ("th02j.hdi", "stage3.m", None),
+            ("th02j.hdi", "boss1.m", Some("Rika")),
+            ("th02j.hdi", "boss2.m", None),
+            ("th02j.hdi", "boss3.m", Some("Marisa Kirisame")),
+            ("th02j.hdi", "boss4.m", Some("Meira")),
+            ("th02j.hdi", "mima.m", Some("Mima")),
+            ("th02j.hdi", "boss5.m", Some("Rika")),
+            ("th03j.hdi", "00mm.m", Some("Reimu Hakurei")),
+            ("th03j.hdi", "01mm.m", Some("Mima")),
+            ("th03j.hdi", "02mm.m", Some("Marisa Kirisame")),
+            ("th03j.hdi", "03mm.m", Some("Ellen")),
+            ("th03j.hdi", "04mm.m", Some("Kotohime")),
+            ("th03j.hdi", "05mm.m", Some("Kana Anaberal")),
+            ("th03j.hdi", "06mm.m", Some("Rikako Asakura")),
+            ("th03j.hdi", "07mm.m", Some("Chiyuri Kitashirakawa")),
+            ("th03j.hdi", "08mm.m", Some("Yumemi Okazaki")),
+            ("th04j.hdi", "st00b.m", Some("Orange")),
+            ("th04j.hdi", "st01b.m", Some("Kurumi")),
+            ("th04j.hdi", "st02b.m", Some("Elly")),
+            ("th04j.hdi", "st03b.m", Some("Marisa Kirisame")),
+            ("th04j.hdi", "st03c.m", Some("Reimu Hakurei")),
+            ("th04j.hdi", "st04b.m", Some("Yuuka Kazami")),
+            ("th04j.hdi", "st05b.m", Some("Yuuka Kazami")),
+            ("th04j.hdi", "st06b.m", Some("Mugetsu")),
+            ("th04j.hdi", "st06c.m", Some("Gengetsu")),
+            ("th05j.hdi", "r_01.m", Some("Reimu Hakurei")),
+            ("th05j.hdi", "h_st00b.m", Some("Rika")),
+            ("th05j.hdi", "h_st01b.m", Some("Meira")),
+            ("th05j.hdi", "h_st03b.m", Some("Marisa Kirisame")),
+            ("th05j.hdi", "h_st04b.m", Some("Mima")),
+            ("th05j.hdi", "h_st05b.m", Some("Rika")),
+            ("th05j.hdi", "y_00mm.m", Some("Reimu Hakurei")),
+            ("th05j.hdi", "y_08mm.m", Some("Yumemi Okazaki")),
+            ("th05j.hdi", "g_st03b.m", Some("Marisa Kirisame")),
+            ("th05j.hdi", "g_st03c.m", Some("Reimu Hakurei")),
+            ("th05j.hdi", "g_st06c.m", Some("Gengetsu")),
+        ] {
+            let entry = pc98_entry(image, score);
+            assert_eq!(for_entry(&entry), expected, "{image}:{score}");
+        }
+
+        assert_eq!(
+            for_entry(&archive_entry("th123b.dat", "st40.ogg", None, None)),
+            Some("Reimu Hakurei")
+        );
+    }
+
+    #[test]
+    fn search_themes_and_arrangements_use_music_room_slot_for_th09() {
+        let flowering = archive_entry(
+            "thbgm.dat",
+            "th09_02.wav",
+            Some("フラワリングナイト"),
+            Some(4),
+        );
+        let deaf = archive_entry(
+            "thbgm.dat",
+            "th09_07.wav",
+            Some("もう歌しか聞こえない　～ Flower Mix"),
+            Some(9),
+        );
+        let index = TrackIndex::for_game(
+            PathBuf::from("th09"),
+            vec![flowering.clone(), deaf.clone()].into(),
+            &crate::music_room::MusicRoom::default(),
+        );
+
+        assert_eq!(index.matches("Sakuya Izayoi"), [(0, 0)]);
+        assert_eq!(index.matches("Mystia Lorelei"), [(0, 1)]);
+        assert!(index.matches("Cirno").is_empty());
+        assert!(index.matches("Adventure of the Lovestruck Tomboy").is_empty());
+
+        let (game, track) = flowering.music_room_key().unwrap();
+        assert_eq!(
+            themes::version_for((&game, &track)).map(|v| v.title),
+            Some("Flowering Night")
+        );
+        let (catalog, _) = arrangements::Catalog::load();
+        assert!(catalog
+            .for_track(&flowering)
+            .any(|record| record.title == "Night of Nights"));
+    }
 }

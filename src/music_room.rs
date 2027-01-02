@@ -213,7 +213,10 @@ impl MusicRoom {
                 .and_then(|text| nonempty(text.english_title.as_deref()))
                 .or_else(|| patch.and_then(|text| nonempty(text.english_title.as_deref())))
                 .or_else(|| classic.map(|index| TH06[index].1))
-                .or_else(|| themes::version_for((game, track)).map(|version| version.title)),
+                .or_else(|| {
+                    let (game, track) = entry.music_room_key()?;
+                    themes::version_for((&game, &track)).map(|version| version.title)
+                }),
         ]
     }
 

@@ -202,6 +202,22 @@ impl PlaylistEntry {
         Some((game.to_owned(), stem))
     }
 
+    pub fn music_room_key(&self) -> Option<(String, String)> {
+        let (game, stem) = self.original_key()?;
+        if let Self::Archive { track, .. } = self {
+            if let Some(number) = track.music_room_number.filter(|&number| number != 0) {
+                if game == "th128" {
+                    return Some((game, format!("th12.8_{number:02}")));
+                }
+                if game.starts_with("th") {
+                    let track = format!("{game}_{number:02}");
+                    return Some((game, track));
+                }
+            }
+        }
+        Some((game, stem))
+    }
+
     pub fn commentary(&self) -> Option<&Arc<str>> {
         match self {
             Self::File { commentary, .. } => commentary.as_ref(),
