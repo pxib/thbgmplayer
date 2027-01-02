@@ -12,7 +12,7 @@ Building requires Rust and a C++17 compiler. On Windows, install the MSVC C++ bu
 
 ## TBH
 
-This project was developed entirely using Codex, with human-directed design, testing, and evaluation. It is freely available for everyone to use, study, modify, and distribute.
+This project was developed entirely using Codex and Antigravity, with human-directed design, testing, and evaluation. It is freely available for everyone to use, study, modify, and distribute.
 
 ## Open a game
 
