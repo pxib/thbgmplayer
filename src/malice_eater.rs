@@ -603,7 +603,7 @@ mod tests {
     #[test]
     #[ignore = "requires THBGM_TEST_MALICE_EATER pointing to the installed game folder"]
     fn installed_soundtrack() -> Result<(), Box<dyn std::error::Error>> {
-        use crate::bgm::{find_bgm_archive, game_executable, scan_library, TrackSource};
+        use crate::bgm::{find_bgm_archive, game_executable, scan_library, GameCategory, TrackSource};
         use crate::export::{Event, Format, Job, Options};
         use crate::player::{archive_playlist, PlaylistEntry};
         use rodio::Source;
@@ -626,7 +626,7 @@ mod tests {
 
         let scan = scan_library(&outer)?;
         assert_eq!(scan.games, std::slice::from_ref(&game));
-        assert!(scan.spinoffs.contains(&game));
+        assert_eq!(scan.categories.get(&game), Some(&GameCategory::Other));
         assert_eq!(scan.unavailable, 0);
         assert_eq!(game_executable(&game)?, Some(exe));
 

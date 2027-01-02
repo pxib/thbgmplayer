@@ -154,10 +154,7 @@ impl TouhouPlayerApp {
                         let mut seen = HashSet::new();
                         for version in family {
                             let (game, track) = version.key;
-                            for arrangement in self
-                                .arrangements
-                                .for_key(Some((game.to_owned(), track.to_owned())))
-                            {
+                            for arrangement in self.arrangements.for_key(Some((game, track))) {
                                 if seen.insert(std::ptr::from_ref(arrangement)) {
                                     ui.separator();
                                     ui.label(format!("{} · Fan arrangement", arrangement.title));

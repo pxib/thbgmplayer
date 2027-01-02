@@ -314,7 +314,7 @@ mod tests {
         assert_eq!(library.games.len(), 4);
         assert_eq!(library.unavailable, 0);
         for (folder, count) in library.games.into_iter().zip([20, 10, 19, 32]) {
-            assert!(library.spinoffs.contains(&folder));
+            assert_eq!(library.categories.get(&folder), Some(&bgm::GameCategory::Other));
             let archive = bgm::find_bgm_archive(&folder)?.unwrap();
             let tracks = bgm::load_tracks(&archive, None)?;
             assert_eq!(tracks.len(), count, "{}", folder.display());

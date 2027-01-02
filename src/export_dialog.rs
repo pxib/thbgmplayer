@@ -199,7 +199,9 @@ impl ExportDialog {
                 {
                     running.cancel();
                 }
-                ctx.request_repaint_after(Duration::from_millis(100));
+                if ctx.input(|input| input.viewport().minimized) != Some(true) {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
             }
             State::Finished(report) => {
                 if report.cancelled {

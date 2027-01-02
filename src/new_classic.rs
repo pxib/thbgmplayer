@@ -429,7 +429,7 @@ impl Source for OpusSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgm::{find_bgm_archive, scan_library, TrackSource};
+    use crate::bgm::{find_bgm_archive, scan_library, GameCategory, TrackSource};
     use crate::collections::{resolve_tracks, SavedTrack};
     use crate::player::{archive_playlist, PlaylistEntry};
     use crate::search::TrackIndex;
@@ -445,7 +445,7 @@ mod tests {
         }
         let scan = scan_library(&game).unwrap();
         assert_eq!(scan.games, std::slice::from_ref(&game));
-        assert!(scan.spinoffs.is_empty());
+        assert_eq!(scan.categories.get(&game), Some(&GameCategory::Major));
         assert_eq!(scan.unavailable, 0);
 
         let playlist = archive_playlist(&index, None).unwrap();

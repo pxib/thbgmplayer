@@ -15,7 +15,9 @@ use crate::player::Soundtrack;
 use crate::pmd::{self, Renderer};
 use crate::search::{library_queue, BrowseFilter};
 use collections_ui::CollectionView;
-use library::{GameSelection, OpenedGame, PendingDurations, PendingGame};
+#[cfg(test)]
+use library::GameLoadKind;
+use library::{GameSelection, OpenedGame, PendingDurations, PendingGame, SidebarCache, TrackListCache};
 use search_ui::{SearchIndex, SearchResults};
 use settings::{
     library_settings_path, player_settings_path, OutputDeviceChange, PlayerSettings,
@@ -60,8 +62,9 @@ struct TouhouPlayerApp {
     pmdwin_available: bool,
     settings_library_input: String,
     games: Vec<PathBuf>,
-    spinoffs: HashSet<PathBuf>,
     game_categories: HashMap<PathBuf, bgm::GameCategory>,
+    sidebar_cache: SidebarCache,
+    track_list_cache: TrackListCache,
     hide_main_games: bool,
     hide_spinoffs: bool,
     games_descending: bool,
@@ -113,6 +116,7 @@ struct TouhouPlayerApp {
     output_device_change: Option<OutputDeviceChange>,
     reveal_selection: bool,
     seek_preview: Option<f64>,
+    seek_bar_pixels: f32,
     status: String,
 }
 
@@ -472,9 +476,11 @@ impl TouhouPlayerApp {
     }
 
     fn change_playback_mode(&mut self, mode: PlaybackMode) {
-        if let Err(error) = self.send_playback(Command::Mode(mode)) {
-            self.status = error;
-            return;
+        if self.transport.is_some() {
+            if let Err(error) = self.send_playback(Command::Mode(mode)) {
+                self.status = error;
+                return;
+            }
         }
         self.playback_mode = mode;
         self.library_shuffle_pending = None;
@@ -526,6 +532,8 @@ impl TouhouPlayerApp {
             } else {
                 "Seek through the track"
             });
+        let rail_points = (response.rect.width() - response.rect.height() * 0.8).max(1.0);
+        self.seek_bar_pixels = rail_points * ui.ctx().pixels_per_point();
         if let (Some(start), Some(duration)) = (loop_start.filter(|&start| start > 0.0), duration) {
             let rect = response
                 .rect
@@ -718,7 +726,7 @@ impl TouhouPlayerApp {
                         .text("Volume")
                         .suffix("%"),
                 );
-                if volume.changed() {
+                if volume.changed() && self.transport.is_some() {
                     self.handle_playback(Command::Volume(self.volume_percent));
                 }
                 if (volume.changed() && !volume.dragged()) || volume.drag_stopped() {
@@ -766,13 +774,160 @@ impl TouhouPlayerApp {
         {
             let viewport = ctx.input(|input| (input.viewport().minimized, input.focused));
             // Playback advances independently. The Windows CPU renderer only needs
-            // periodic updates for the seek bar and elapsed time.
-            let focused_interval = if cfg!(windows) { 125 } else { 50 };
-            match viewport {
-                (Some(true), _) => {}
-                (_, false) => ctx.request_repaint_after(Duration::from_millis(250)),
-                (_, true) => ctx.request_repaint_after(Duration::from_millis(focused_interval)),
+            // repaints when the displayed second or seek-handle pixel advances.
+            if viewport.0 != Some(true) {
+                let timeline = self.playback.timeline.as_ref();
+                let elapsed = timeline.map_or(0.0, |timeline| timeline.position());
+                let duration = timeline
+                    .and_then(|timeline| timeline.duration())
+                    .filter(|&duration| duration > 0.0);
+                let seek_limit = timeline
+                    .and_then(|timeline| timeline.seek_limit())
+                    .unwrap_or(0.0);
+                let buffering = duration.is_some_and(|duration| seek_limit < duration);
+                let measuring = timeline.is_some_and(|timeline| timeline.is_measuring());
+                let delay = playback_repaint_delay(
+                    elapsed,
+                    duration,
+                    buffering,
+                    measuring,
+                    self.seek_bar_pixels,
+                    viewport.1,
+                );
+                ctx.request_repaint_after(delay);
             }
+        }
+    }
+}
+
+fn playback_repaint_delay(
+    elapsed: f64,
+    duration: Option<f64>,
+    buffering: bool,
+    measuring: bool,
+    seek_bar_pixels: f32,
+    focused: bool,
+) -> Duration {
+    let min_ms = if !focused {
+        250
+    } else if cfg!(windows) {
+        125
+    } else {
+        50
+    };
+    let min_delay = Duration::from_millis(min_ms);
+    if buffering || measuring {
+        return min_delay;
+    }
+    let elapsed = if elapsed.is_finite() {
+        elapsed.max(0.0)
+    } else {
+        0.0
+    };
+    let next_second = (elapsed.floor() + 1.0) - elapsed;
+    let mut delay_secs = next_second;
+    if let Some(duration) = duration.filter(|&d| d > 0.0 && d.is_finite()) {
+        if seek_bar_pixels > 0.0 {
+            let pixels = f64::from(seek_bar_pixels);
+            let px = (elapsed / duration) * pixels;
+            let next_px = ((px.floor() + 1.0) - px) * (duration / pixels);
+            delay_secs = delay_secs.min(next_px);
+        }
+        if elapsed < duration {
+            delay_secs = delay_secs.min(duration - elapsed);
+        }
+    }
+    Duration::from_secs_f64(delay_secs.clamp(0.0, 1.0)).max(min_delay)
+}
+
+pub(super) struct CachedRowText {
+    text: String,
+    title_end: usize,
+    subtitle_end: usize,
+    midi_end: usize,
+}
+
+impl CachedRowText {
+    pub(super) fn new(
+        title: &str,
+        entry: Option<&PlaylistEntry>,
+        trailing: Option<&str>,
+    ) -> Self {
+        let subtitle = entry.and_then(character_themes::subtitle);
+        let is_midi =
+            matches!(entry, Some(PlaylistEntry::Archive { track, .. }) if track.is_touhou_midi());
+        let capacity = title.len()
+            + subtitle.as_ref().map_or(0, |s| 4 + s.len())
+            + if is_midi { 8 } else { 0 }
+            + trailing.map_or(0, str::len);
+        let mut text = String::with_capacity(capacity);
+        text.push_str(title);
+        let title_end = text.len();
+        if let Some(theme) = subtitle {
+            text.push_str(" · ");
+            text.push_str(&theme);
+        }
+        let subtitle_end = text.len();
+        if is_midi {
+            text.push_str(" · MIDI");
+        }
+        let midi_end = text.len();
+        if let Some(trailing) = trailing {
+            text.push_str(trailing);
+        }
+        Self {
+            text,
+            title_end,
+            subtitle_end,
+            midi_end,
+        }
+    }
+
+    pub(super) fn layout_job(
+        &self,
+        ui: &egui::Ui,
+        font: &egui::FontId,
+        selected: bool,
+    ) -> egui::text::LayoutJob {
+        let mut sections = Vec::with_capacity(4);
+        sections.push(egui::text::LayoutSection {
+            leading_space: 0.0,
+            byte_range: 0..self.title_end,
+            format: egui::TextFormat::simple(font.clone(), egui::Color32::PLACEHOLDER),
+        });
+        if self.subtitle_end > self.title_end {
+            sections.push(egui::text::LayoutSection {
+                leading_space: 0.0,
+                byte_range: self.title_end..self.subtitle_end,
+                format: egui::TextFormat::simple(
+                    font.clone(),
+                    if selected {
+                        egui::Color32::WHITE
+                    } else {
+                        ui.visuals().weak_text_color()
+                    },
+                ),
+            });
+        }
+        if self.midi_end > self.subtitle_end {
+            sections.push(egui::text::LayoutSection {
+                leading_space: 0.0,
+                byte_range: self.subtitle_end..self.midi_end,
+                format: egui::TextFormat::simple(font.clone(), ui.visuals().weak_text_color()),
+            });
+        }
+        if self.text.len() > self.midi_end {
+            sections.push(egui::text::LayoutSection {
+                leading_space: 0.0,
+                byte_range: self.midi_end..self.text.len(),
+                format: egui::TextFormat::simple(font.clone(), egui::Color32::PLACEHOLDER),
+            });
+        }
+        egui::text::LayoutJob {
+            text: self.text.clone(),
+            sections,
+            break_on_newline: true,
+            ..Default::default()
         }
     }
 }
@@ -1082,7 +1237,7 @@ mod tests {
             ctx: ctx.clone(),
             pending_game: Some(PendingGame {
                 receiver,
-                restore: None,
+                kind: GameLoadKind::Open,
             }),
             ..Default::default()
         };
@@ -1109,7 +1264,7 @@ mod tests {
             .unwrap();
         assert!(result.is_err());
         let pending = app.pending_game.take().unwrap();
-        app.finish_game_load(result, pending.restore);
+        app.finish_game_load(result, pending.kind);
         assert_eq!(app.loaded_input.as_ref(), Some(&selection));
         assert!(app.status.contains("Could not open"));
     }
@@ -1597,7 +1752,16 @@ mod tests {
         let unsupported = root.join("Unsupported");
         std::fs::create_dir(&unsupported).unwrap();
         std::fs::write(unsupported.join("thbgm.dat"), [0; 16]).unwrap();
+        let finish_pending_game = |app: &mut TouhouPlayerApp| {
+            let pending = app.pending_game.take().expect("refresh should load asynchronously");
+            let result = pending
+                .receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("refresh worker should finish");
+            app.finish_game_load(result, pending.kind);
+        };
         app.refresh_library();
+        finish_pending_game(&mut app);
         assert_eq!(app.games, std::slice::from_ref(&new));
         assert_eq!(app.loaded_game.as_deref(), Some(new.as_path()));
         assert_eq!(
@@ -1609,6 +1773,7 @@ mod tests {
 
         std::fs::remove_file(new.join("bgm").join("th06_01.wav")).unwrap();
         app.refresh_library();
+        finish_pending_game(&mut app);
         assert!(app.collection_entries[0].is_none());
         assert!(app.collection_queue.is_empty());
         assert_eq!(app.collections.favourites.len(), 1);
@@ -2050,5 +2215,179 @@ mod tests {
         assert_eq!(reopened.loaded_input, Some(selection));
         assert_eq!(reopened.current_index, 5);
         assert!(reopened.playback.playing.is_none());
+    }
+
+    #[test]
+    fn changing_playback_mode_while_idle_does_not_spawn_transport() {
+        let mut app = TouhouPlayerApp::default();
+        app.change_playback_mode(PlaybackMode::Shuffle);
+        assert!(app.transport.is_none());
+        assert_eq!(app.playback_mode, PlaybackMode::Shuffle);
+    }
+
+    #[test]
+    fn playback_repaint_delay_tracks_second_and_pixel_boundaries() {
+        let min_focused = Duration::from_millis(if cfg!(windows) { 125 } else { 50 });
+
+        let long = playback_repaint_delay(0.0, Some(200.0), false, false, 600.0, true);
+        assert!((long.as_secs_f64() - (1.0 / 3.0)).abs() < 1e-6);
+
+        let short = playback_repaint_delay(0.0, Some(4.0), false, false, 600.0, true);
+        assert_eq!(short, min_focused);
+
+        let near_second = playback_repaint_delay(10.8, Some(200.0), false, false, 600.0, true);
+        assert!((near_second.as_secs_f64() - 0.2).abs() < 1e-6);
+
+        assert_eq!(
+            playback_repaint_delay(0.0, Some(200.0), true, false, 600.0, true),
+            min_focused
+        );
+        assert_eq!(
+            playback_repaint_delay(0.0, Some(200.0), false, true, 600.0, true),
+            min_focused
+        );
+        assert_eq!(
+            playback_repaint_delay(5.0, None, false, false, 600.0, true),
+            Duration::from_millis(1000)
+        );
+        assert_eq!(
+            playback_repaint_delay(0.0, Some(4.0), false, false, 600.0, false),
+            Duration::from_millis(250)
+        );
+    }
+
+    #[test]
+    fn track_list_cache_updates_on_language_and_selection_changes() {
+        let game = PathBuf::from("th06");
+        let entry = PlaylistEntry::file(game.join("th06_05.wav"));
+        let mut app = TouhouPlayerApp {
+            loaded_game: Some(game.clone()),
+            playlist: Arc::from([entry.clone()]),
+            track_durations: vec!["2:59".to_owned()],
+            current_index: 1,
+            title_language: TitleLanguage::English,
+            ..TouhouPlayerApp::default()
+        };
+        let en_title = app
+            .music_room
+            .display_title(&entry, TitleLanguage::English)
+            .into_owned();
+        let jp_title = app
+            .music_room
+            .display_title(&entry, TitleLanguage::Japanese)
+            .into_owned();
+        let en_header = bgm::game_label_in_language(&game, false).into_owned();
+        let jp_header = bgm::game_label_in_language(&game, true).into_owned();
+        assert_ne!(en_title, jp_title);
+        assert_ne!(en_header, jp_header);
+
+        let ctx = egui::Context::default();
+        let render = |app: &mut TouhouPlayerApp| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(650.0, 240.0),
+                    )),
+                    ..egui::RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.track_list(ui));
+                },
+            )
+        };
+        let find_text = |output: &egui::FullOutput, prefix: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text().starts_with(prefix) => {
+                        Some(text.galley.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text starting with {prefix:?}"))
+        };
+
+        let frame1 = render(&mut app);
+        let row1 = find_text(&frame1, &format!("1. {en_title}"));
+        assert_eq!(
+            row1.job.sections[1].format.color,
+            ctx.style().visuals.weak_text_color()
+        );
+        assert_eq!(find_text(&frame1, &en_header).text(), en_header);
+
+        app.current_index = 0;
+        let frame2 = render(&mut app);
+        let row2 = find_text(&frame2, &format!("1. {en_title}"));
+        assert_eq!(row2.job.sections[1].format.color, egui::Color32::WHITE);
+
+        app.title_language = TitleLanguage::Japanese;
+        let frame3 = render(&mut app);
+        let _ = find_text(&frame3, &format!("1. {jp_title}"));
+        assert_eq!(find_text(&frame3, &jp_header).text(), jp_header);
+    }
+
+    #[test]
+    fn search_results_cache_updates_on_language_change_with_two_lines() {
+        let game = PathBuf::from("th06");
+        let entry = PlaylistEntry::file(game.join("th06_05.wav"));
+        let entries: Arc<[PlaylistEntry]> = Arc::from([entry.clone()]);
+        let music_room = Arc::new(MusicRoom::default());
+        let mut app = TouhouPlayerApp {
+            games: vec![game.clone()],
+            music_room: Arc::clone(&music_room),
+            search_index: SearchIndex::Ready(TrackIndex::for_game(game, entries, &music_room)),
+            search_query: "th06_05".to_owned(),
+            title_language: TitleLanguage::English,
+            ..TouhouPlayerApp::default()
+        };
+        let en_title = app
+            .music_room
+            .display_title(&entry, TitleLanguage::English)
+            .into_owned();
+        let jp_title = app
+            .music_room
+            .display_title(&entry, TitleLanguage::Japanese)
+            .into_owned();
+        assert_ne!(en_title, jp_title);
+
+        let ctx = egui::Context::default();
+        let render = |app: &mut TouhouPlayerApp| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(650.0, 240.0),
+                    )),
+                    ..egui::RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.search_panel(ui));
+                },
+            )
+        };
+        let find_row = |output: &egui::FullOutput, prefix: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text)
+                        if text.galley.text().starts_with(prefix)
+                            && text.galley.text().contains('\n') =>
+                    {
+                        Some(text.galley.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing search row starting with {prefix:?}"))
+        };
+
+        let en_frame = render(&mut app);
+        assert_eq!(find_row(&en_frame, &en_title).rows.len(), 2);
+
+        app.title_language = TitleLanguage::Japanese;
+        let jp_frame = render(&mut app);
+        assert_eq!(find_row(&jp_frame, &jp_title).rows.len(), 2);
     }
 }

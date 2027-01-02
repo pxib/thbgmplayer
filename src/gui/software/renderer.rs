@@ -78,12 +78,18 @@ pub(super) fn changed_rows(
         let clip_bottom = ((before.clip_rect.max.y * scale).round() as usize).min(height);
         for (mesh, triangles) in [(old, old_triangles), (new, new_triangles)] {
             for triangle in &triangles[start..triangles.len() - end] {
+                let mut min_y = f32::INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
                 for &index in triangle {
                     let y = mesh.vertices[index as usize].pos.y * scale;
-                    rows.start = rows
-                        .start
-                        .min((y.floor() as usize).max(clip_top).min(height));
-                    rows.end = rows.end.max((y.ceil() as usize).min(clip_bottom));
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+                let top = (min_y.floor().max(0.0) as usize).max(clip_top).min(height);
+                let bottom = (max_y.ceil().max(0.0) as usize).min(clip_bottom).min(height);
+                if top < bottom {
+                    rows.start = rows.start.min(top);
+                    rows.end = rows.end.max(bottom);
                 }
             }
         }
@@ -281,6 +287,9 @@ impl Texture {
     }
 
     fn sample(&self, uv: Pos2) -> [f32; 4] {
+        if self.width == 0 || self.height == 0 {
+            return [0.0; 4];
+        }
         let x = (uv.x * self.width as f32 - 0.5).clamp(0.0, (self.width - 1) as f32);
         let y = (uv.y * self.height as f32 - 0.5).clamp(0.0, (self.height - 1) as f32);
         if !self.linear {
@@ -684,5 +693,59 @@ mod tests {
         let texture = &painter.textures[&id];
         assert_eq!(texture.sample(pos2(0.25, 0.75)), rgba(Color32::RED));
         assert_eq!(texture.sample(pos2(0.75, 0.75)), expected[1]);
+    }
+
+    #[test]
+    fn changed_rows_ignores_offscreen_clipped_triangles() {
+        let texture = TextureId::Managed(0);
+        let clip_rect = Rect::from_min_max(pos2(0.0, 20.0), pos2(10.0, 40.0));
+        let make_scene = |above_color, in_clip_color, below_color| {
+            let mut mesh = egui::Mesh::with_texture(texture);
+            mesh.add_colored_rect(
+                Rect::from_min_max(pos2(0.0, 2.0), pos2(5.0, 8.0)),
+                above_color,
+            );
+            mesh.add_colored_rect(
+                Rect::from_min_max(pos2(0.0, 25.0), pos2(5.0, 30.0)),
+                in_clip_color,
+            );
+            mesh.add_colored_rect(
+                Rect::from_min_max(pos2(0.0, 45.0), pos2(5.0, 52.0)),
+                below_color,
+            );
+            [ClippedPrimitive {
+                clip_rect,
+                primitive: Primitive::Mesh(mesh),
+            }]
+        };
+        let base = make_scene(Color32::BLACK, Color32::BLACK, Color32::BLACK);
+        let only_above = make_scene(Color32::RED, Color32::BLACK, Color32::BLACK);
+        let only_below = make_scene(Color32::BLACK, Color32::BLACK, Color32::BLUE);
+        let both_offscreen = make_scene(Color32::RED, Color32::BLACK, Color32::BLUE);
+        let offscreen_and_visible = make_scene(Color32::RED, Color32::GREEN, Color32::BLUE);
+
+        let r_above = changed_rows(&base, &only_above, 1.0, 60);
+        assert!(r_above.is_empty(), "{r_above:?}");
+        let r_below = changed_rows(&base, &only_below, 1.0, 60);
+        assert!(r_below.is_empty(), "{r_below:?}");
+        let r_both = changed_rows(&base, &both_offscreen, 1.0, 60);
+        // Contiguous diff spans the unchanged middle triangle (25..30),
+        // without expanding to the clip boundaries (20..40).
+        assert_eq!(r_both, 25..30);
+        assert_eq!(
+            changed_rows(&base, &offscreen_and_visible, 1.0, 60),
+            25..30
+        );
+    }
+
+    #[test]
+    fn sample_returns_transparent_for_zero_sized_texture() {
+        let texture = Texture {
+            width: 0,
+            height: 0,
+            pixels: Texels::Color(Vec::new()),
+            linear: true,
+        };
+        assert_eq!(texture.sample(pos2(0.5, 0.5)), [0.0; 4]);
     }
 }

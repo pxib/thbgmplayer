@@ -379,15 +379,16 @@ impl TouhouPlayerApp {
             }
         });
         if settings != self.playback_settings {
-            match self.send_playback(Command::Settings(settings)) {
-                Ok(()) => {
-                    self.playback_settings = settings;
-                    self.save_settings();
-                    #[cfg(windows)]
-                    self.sync_discord_presence();
+            if self.transport.is_some() {
+                if let Err(error) = self.send_playback(Command::Settings(settings)) {
+                    self.status = error;
+                    return;
                 }
-                Err(error) => self.status = error,
             }
+            self.playback_settings = settings;
+            self.save_settings();
+            #[cfg(windows)]
+            self.sync_discord_presence();
         }
     }
 
@@ -499,6 +500,7 @@ impl TouhouPlayerApp {
         self.search_index = SearchIndex::Idle;
         self.open_game_search_index = None;
         self.search_results = SearchResults::default();
+        self.track_list_cache.invalidate();
         #[cfg(windows)]
         self.sync_discord_presence();
     }
@@ -514,6 +516,7 @@ impl TouhouPlayerApp {
                 }
             });
         if self.title_language != before {
+            self.track_list_cache.invalidate();
             self.save_settings();
             #[cfg(windows)]
             self.sync_discord_presence();

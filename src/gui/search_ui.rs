@@ -1,4 +1,4 @@
-use super::{track_title_layout, GameSelection, OpenedGame, TouhouPlayerApp};
+use super::{CachedRowText, GameSelection, OpenedGame, TouhouPlayerApp};
 use crate::music_context::{self, ImperishableRoute};
 use crate::playback::{Command, PlaybackMode};
 use crate::player::PlaylistEntry;
@@ -25,6 +25,9 @@ pub(super) struct SearchResults {
     pub(super) filter: BrowseFilter,
     pub(super) this_game_only: bool,
     pub(super) rows: Vec<(usize, usize)>,
+    pub(super) title_language: crate::music_room::TitleLanguage,
+    pub(super) music_room_ptr: usize,
+    pub(super) labels: Vec<Option<CachedRowText>>,
 }
 
 impl TouhouPlayerApp {
@@ -148,6 +151,7 @@ impl TouhouPlayerApp {
         };
         let query = self.search_query.trim();
         let filter = self.browse_filter;
+        let music_room_ptr = Arc::as_ptr(&self.music_room) as usize;
         let changed = self.search_results.query != query
             || self.search_results.filter != filter
             || self.search_results.this_game_only != this_game_only;
@@ -160,6 +164,16 @@ impl TouhouPlayerApp {
             } else {
                 index.browse(query, filter)
             };
+            self.search_results.title_language = self.title_language;
+            self.search_results.music_room_ptr = music_room_ptr;
+            self.search_results.labels = (0..self.search_results.rows.len()).map(|_| None).collect();
+        } else if self.search_results.title_language != self.title_language
+            || self.search_results.music_room_ptr != music_room_ptr
+            || self.search_results.labels.len() != self.search_results.rows.len()
+        {
+            self.search_results.title_language = self.title_language;
+            self.search_results.music_room_ptr = music_room_ptr;
+            self.search_results.labels = (0..self.search_results.rows.len()).map(|_| None).collect();
         }
         let results = &self.search_results.rows;
         let mut browse_play = None;
@@ -207,6 +221,7 @@ impl TouhouPlayerApp {
         if changed {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
+        let mut labels = std::mem::take(&mut self.search_results.labels);
         ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
             let font = egui::TextStyle::Button.resolve(ui.style());
             let row_height = (2.0 * ui.text_style_height(&egui::TextStyle::Button)
@@ -217,15 +232,6 @@ impl TouhouPlayerApp {
                     let (game_index, track) = results[row];
                     let game = index.game(game_index);
                     let entry = &game.entries[track];
-                    let game_info = match game.role(track).filter(|_| filter != BrowseFilter::All) {
-                        Some(role) => format!("\n{} · {}", game.name, role.label()),
-                        None => match entry.filename() {
-                            Some(filename) if filename != entry.name() => {
-                                format!("\n{} · {filename}", game.name)
-                            }
-                            _ => format!("\n{}", game.name),
-                        },
-                    };
                     let selected = if filter == BrowseFilter::All {
                         (this_game_only || self.loaded_game.as_ref() == Some(&game.folder))
                             && track == self.current_index
@@ -239,18 +245,20 @@ impl TouhouPlayerApp {
                             playing.path() == entry.path() && playing.filename() == entry.filename()
                         })
                     };
-                    let mut label = track_title_layout(
-                        ui,
-                        Some(entry),
-                        self.title(entry).into_owned(),
-                        &font,
-                        selected,
-                    );
-                    label.append(
-                        &game_info,
-                        0.0,
-                        egui::TextFormat::simple(font.clone(), egui::Color32::PLACEHOLDER),
-                    );
+                    let cached = labels[row].get_or_insert_with(|| {
+                        let game_info =
+                            match game.role(track).filter(|_| filter != BrowseFilter::All) {
+                                Some(role) => format!("\n{} · {}", game.name, role.label()),
+                                None => match entry.filename() {
+                                    Some(filename) if filename != entry.name() => {
+                                        format!("\n{} · {filename}", game.name)
+                                    }
+                                    _ => format!("\n{}", game.name),
+                                },
+                            };
+                        CachedRowText::new(&self.title(entry), Some(entry), Some(&game_info))
+                    });
+                    let mut label = cached.layout_job(ui, &font, selected);
                     label.wrap.max_width =
                         (ui.available_width() - 2.0 * ui.spacing().button_padding.x).max(0.0);
                     label.wrap.max_rows = 2;
@@ -273,6 +281,7 @@ impl TouhouPlayerApp {
                 }
             });
         });
+        self.search_results.labels = labels;
         if let Some((start, mode)) = browse_play {
             let entries = results
                 .iter()
@@ -390,7 +399,7 @@ impl TouhouPlayerApp {
                             .selected_text(character.unwrap_or("Any character"))
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(character, None, "Any character");
-                                for name in index.characters() {
+                                for &name in index.characters() {
                                     ui.selectable_value(character, Some(name), name);
                                 }
                             });

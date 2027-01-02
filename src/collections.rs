@@ -56,10 +56,9 @@ impl SavedTrack {
                         .is_some_and(|file| file.eq_ignore_ascii_case(name))
             })
             || self.game.as_deref().is_some_and(|old| {
-                (!self.path.exists() || japanese.is_some())
-                    && relocated_game(old, games).is_some_and(|new| {
-                        relocated_path(&self.path, old, new).as_deref() == Some(entry.path())
-                    })
+                relocated_game(old, games).is_some_and(|new| {
+                    relocated_path(&self.path, old, new).as_deref() == Some(entry.path())
+                }) && (japanese.is_some() || !self.path.exists())
             });
         same_path
             && match entry {

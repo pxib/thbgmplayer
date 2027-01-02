@@ -1,9 +1,10 @@
 use super::settings::library_settings_path;
 use super::{
-    single_line_galley, track_time, track_title_layout, SearchIndex, SearchResults, TouhouPlayerApp,
+    single_line_galley, track_time, CachedRowText, SearchIndex, SearchResults, TouhouPlayerApp,
 };
 use crate::bgm;
 use crate::collections;
+use crate::music_room::TitleLanguage;
 use crate::player::{archive_playlist, directory_playlist, PlaylistEntry, Soundtrack};
 use crate::search::BrowseFilter;
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,72 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 
 type DurationUpdate = (usize, Option<f64>);
+
+#[derive(Default)]
+pub(super) struct SidebarCache {
+    key: Option<(bool, bool, bool, crate::music_room::TitleLanguage)>,
+    rows: Vec<SidebarRow>,
+}
+
+enum SidebarRow {
+    Header(bgm::GameCategory),
+    Game { index: usize, label: String },
+}
+
+impl SidebarCache {
+    pub(super) fn invalidate(&mut self) {
+        self.key = None;
+        self.rows.clear();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct TrackListCache {
+    key: Option<TrackListCacheKey>,
+    header_label: Option<String>,
+    rows: Vec<TrackListRow>,
+}
+
+struct TrackListCacheKey {
+    playlist_ptr: usize,
+    playlist_len: usize,
+    music_room_ptr: usize,
+    title_language: TitleLanguage,
+    soundtrack: Option<Soundtrack>,
+    header_path: Option<PathBuf>,
+}
+
+struct TrackListRow {
+    text: CachedRowText,
+    pc98_hover: Option<String>,
+}
+
+impl TrackListCache {
+    pub(super) fn invalidate(&mut self) {
+        self.key = None;
+        self.header_label = None;
+        self.rows.clear();
+    }
+
+    fn matches(
+        &self,
+        playlist_ptr: usize,
+        playlist_len: usize,
+        music_room_ptr: usize,
+        title_language: TitleLanguage,
+        soundtrack: Option<Soundtrack>,
+        header_path: Option<&Path>,
+    ) -> bool {
+        self.key.as_ref().is_some_and(|key| {
+            key.playlist_ptr == playlist_ptr
+                && key.playlist_len == playlist_len
+                && key.music_room_ptr == music_room_ptr
+                && key.title_language == title_language
+                && key.soundtrack == soundtrack
+                && key.header_path.as_deref() == header_path
+        })
+    }
+}
 
 pub(super) struct PendingDurations {
     pub(super) receiver: mpsc::Receiver<DurationUpdate>,
@@ -36,9 +103,18 @@ pub(super) struct OpenedGame {
     pub(super) paired_soundtracks: Option<Arc<[PlaylistEntry]>>,
 }
 
+pub(super) enum GameLoadKind {
+    Open,
+    Restore(GameSelection),
+    Refresh {
+        selection: GameSelection,
+        previous: Option<PlaylistEntry>,
+    },
+}
+
 pub(super) struct PendingGame {
-    pub(super) receiver: mpsc::Receiver<Result<OpenedGame, String>>,
-    pub(super) restore: Option<GameSelection>,
+    pub(super) receiver: mpsc::Receiver<Result<(OpenedGame, bool), String>>,
+    pub(super) kind: GameLoadKind,
 }
 
 impl OpenedGame {
@@ -237,6 +313,7 @@ impl TouhouPlayerApp {
         self.loaded_input = Some(selection);
         self.track_durations = durations;
         self.playlist = playlist;
+        self.track_list_cache.invalidate();
         self.status = if self.playlist.is_empty() {
             "No audio files found.".to_owned()
         } else {
@@ -312,6 +389,7 @@ impl TouhouPlayerApp {
         let track = restore.as_ref().map_or(0, |selection| selection.track);
         let soundtrack = restore.as_ref().and_then(|selection| selection.soundtrack);
         let restoring = restore.is_some();
+        let kind = restore.map_or(GameLoadKind::Open, GameLoadKind::Restore);
         let input = self.input_path.clone();
         let index = self.index_path.clone();
         let ctx = self.ctx.clone();
@@ -321,15 +399,68 @@ impl TouhouPlayerApp {
             .spawn(move || {
                 let result =
                     OpenedGame::open_soundtrack(&input, &index, track, soundtrack, restoring)
+                        .map(|game| (game, false))
                         .map_err(|error| error.to_string());
                 let _ = sender.send(result);
                 ctx.request_repaint();
             }) {
-            Ok(_) => self.pending_game = Some(PendingGame { receiver, restore }),
+            Ok(_) => self.pending_game = Some(PendingGame { receiver, kind }),
             Err(error) => {
                 self.finish_game_load(
                     Err(format!("Could not start loading the game: {error}")),
-                    restore,
+                    kind,
+                );
+            }
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn load_refresh(
+        &mut self,
+        selection: GameSelection,
+        moved_candidate: Option<GameSelection>,
+        previous: Option<PlaylistEntry>,
+    ) {
+        self.pending_game = None;
+        self.status.clear();
+        let worker_selection = selection.clone();
+        let ctx = self.ctx.clone();
+        let (sender, receiver) = mpsc::channel();
+        let kind = GameLoadKind::Refresh {
+            selection,
+            previous,
+        };
+        match std::thread::Builder::new()
+            .name("open-game".to_owned())
+            .spawn(move || {
+                let open = |sel: &GameSelection| {
+                    let input = sel.path.to_string_lossy();
+                    let index = sel
+                        .index_path
+                        .as_deref()
+                        .map(Path::to_string_lossy)
+                        .unwrap_or_default();
+                    OpenedGame::open_soundtrack(&input, &index, sel.track, sel.soundtrack, true)
+                        .map_err(|error| error.to_string())
+                };
+                let result = match open(&worker_selection) {
+                    Ok(game) => Ok((game, false)),
+                    Err(original_error) => match moved_candidate {
+                        Some(moved) => match open(&moved) {
+                            Ok(game) => Ok((game, true)),
+                            Err(_) => Err(original_error),
+                        },
+                        None => Err(original_error),
+                    },
+                };
+                let _ = sender.send(result);
+                ctx.request_repaint();
+            }) {
+            Ok(_) => self.pending_game = Some(PendingGame { receiver, kind }),
+            Err(error) => {
+                self.finish_game_load(
+                    Err(format!("Could not start refreshing the game: {error}")),
+                    kind,
                 );
             }
         }
@@ -346,33 +477,59 @@ impl TouhouPlayerApp {
             Err(mpsc::TryRecvError::Disconnected) => Err("The game loader stopped.".to_owned()),
         };
         let pending = self.pending_game.take().unwrap();
-        self.finish_game_load(result, pending.restore);
+        self.finish_game_load(result, pending.kind);
     }
 
     pub(super) fn finish_game_load(
         &mut self,
-        result: Result<OpenedGame, String>,
-        restore: Option<GameSelection>,
+        result: Result<(OpenedGame, bool), String>,
+        kind: GameLoadKind,
     ) {
-        if let Some(selection) = restore {
-            self.finish_restore(result, selection);
-            return;
-        }
-        match result {
-            Ok(game) => {
-                self.set_playlist(game);
-                self.open_game_dialog = false;
-                self.close_collection();
-                if !self.searches_open_game() {
-                    self.search_query.clear();
-                    self.browse_filter = BrowseFilter::All;
+        match kind {
+            GameLoadKind::Open => match result {
+                Ok((game, _)) => {
+                    self.set_playlist(game);
+                    self.open_game_dialog = false;
+                    self.close_collection();
+                    if !self.searches_open_game() {
+                        self.search_query.clear();
+                        self.browse_filter = BrowseFilter::All;
+                    }
+                    self.save_settings();
                 }
-                self.save_settings();
+                Err(error) => self.status = error,
+            },
+            GameLoadKind::Restore(selection) => {
+                self.finish_restore(result.map(|(game, _)| game), selection);
             }
-            Err(error) => self.status = error,
+            GameLoadKind::Refresh {
+                selection,
+                previous,
+            } => match result {
+                Ok((game, moved)) => {
+                    self.set_input_selection(&game.selection);
+                    self.set_playlist(game);
+                    if let Some(previous) = previous {
+                        if let Some(index) = self.playlist.iter().position(|entry| {
+                            entry.filename() == previous.filename()
+                                && (entry.path() == previous.path() || moved)
+                        }) {
+                            self.select_track(index);
+                        }
+                    }
+                    if !self.playlist.is_empty() {
+                        self.save_settings();
+                    }
+                }
+                Err(error) => {
+                    self.set_input_selection(&selection);
+                    self.finish_restore(Err(error), selection);
+                }
+            },
         }
     }
 
+    #[cfg(test)]
     pub(super) fn restore_selection(&mut self, selection: GameSelection) -> bool {
         self.set_input_selection(&selection);
         let result = OpenedGame::open_soundtrack(
@@ -409,6 +566,7 @@ impl TouhouPlayerApp {
             Err(error) => {
                 self.loaded_input = Some(selection);
                 self.playlist = Arc::default();
+                self.track_list_cache.invalidate();
                 self.paired_soundtracks = None;
                 self.open_game_search_index = None;
                 self.search_results = SearchResults::default();
@@ -428,27 +586,9 @@ impl TouhouPlayerApp {
             self.scan_library(true);
         }
         if let Some(selection) = self.loaded_input.clone() {
+            let moved_candidate = self.moved_selection(&selection);
             let previous = self.playlist.get(self.current_index).cloned();
-            let moved = !self.restore_selection(selection.clone())
-                && self.moved_selection(&selection).is_some_and(|moved| {
-                    if self.restore_selection(moved) {
-                        true
-                    } else {
-                        self.restore_selection(selection);
-                        false
-                    }
-                });
-            if let Some(previous) = previous {
-                if let Some(index) = self.playlist.iter().position(|entry| {
-                    entry.filename() == previous.filename()
-                        && (entry.path() == previous.path() || moved)
-                }) {
-                    self.select_track(index);
-                }
-            }
-            if !self.playlist.is_empty() {
-                self.save_settings();
-            }
+            self.load_refresh(selection, moved_candidate, previous);
         }
         self.resolve_collection();
     }
@@ -485,8 +625,8 @@ impl TouhouPlayerApp {
 
     pub(super) fn scan_library(&mut self, remember: bool) {
         self.games.clear();
-        self.spinoffs.clear();
         self.game_categories.clear();
+        self.sidebar_cache.invalidate();
         self.search_index = SearchIndex::Idle;
         self.search_results = SearchResults::default();
         let input = self.library_input.trim();
@@ -499,8 +639,8 @@ impl TouhouPlayerApp {
         {
             Ok((folder, scan)) => {
                 self.games = scan.games;
-                self.spinoffs = scan.spinoffs;
                 self.game_categories = scan.categories;
+                self.sidebar_cache.invalidate();
                 self.library_status = if scan.unavailable > 0 {
                     format!(
                         "Skipped {} unreadable or unsupported BGM archives.",
@@ -556,34 +696,10 @@ impl TouhouPlayerApp {
                 });
                 let mut selected = None;
                 let mut launch = None;
-                let visible = |folder: &&PathBuf| match (self.hide_main_games, self.hide_spinoffs) {
-                    (false, false) => true,
-                    (true, false) => self.spinoffs.contains(*folder),
-                    (false, true) => !self.spinoffs.contains(*folder),
-                    (true, true) => false,
-                };
-                let visible_games: Vec<&PathBuf> = self.games.iter().filter(visible).collect();
                 let font = egui::TextStyle::Button.resolve(ui.style());
-                let row_height = visible_games
-                    .first()
-                    .map(|folder| {
-                        let galley = ui.painter().layout_no_wrap(
-                            bgm::game_label_in_language(
-                                folder,
-                                self.title_language
-                                    == crate::music_room::TitleLanguage::Japanese,
-                            )
-                            .into_owned(),
-                            font.clone(),
-                            egui::Color32::PLACEHOLDER,
-                        );
-                        (galley.size().y + 2.0 * ui.spacing().button_padding.y)
-                            .max(ui.spacing().interact_size.y)
-                    })
-                    .unwrap_or_else(|| {
-                        ui.text_style_height(&egui::TextStyle::Button)
-                            .max(ui.spacing().interact_size.y)
-                    });
+                let row_height = (ui.text_style_height(&egui::TextStyle::Button)
+                    + 2.0 * ui.spacing().button_padding.y)
+                    .max(ui.spacing().interact_size.y);
                 let padding = ui.spacing().button_padding;
                 let (header_rect, header_response) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
@@ -636,39 +752,58 @@ impl TouhouPlayerApp {
                     header_color,
                     egui::Stroke::NONE,
                 ));
-                enum LibraryRow<'a> {
-                    Header(bgm::GameCategory),
-                    Game(&'a PathBuf),
-                }
-                let mut library_rows = Vec::new();
-                for category in bgm::GameCategory::ALL {
-                    let mut group: Vec<&PathBuf> = visible_games
-                        .iter()
-                        .copied()
-                        .filter(|folder| {
-                            self.game_categories
-                                .get(*folder)
-                                .copied()
-                                .unwrap_or_else(|| {
-                                    if self.spinoffs.contains(*folder) {
-                                        bgm::GameCategory::Spinoff
-                                    } else {
-                                        bgm::GameCategory::Major
-                                    }
-                                })
-                                == category
-                        })
-                        .collect();
-                    if group.is_empty() {
-                        continue;
+                let cache_key = (
+                    self.hide_main_games,
+                    self.hide_spinoffs,
+                    self.games_descending,
+                    self.title_language,
+                );
+                if self.sidebar_cache.key != Some(cache_key) {
+                    let japanese = self.title_language == crate::music_room::TitleLanguage::Japanese;
+                    let mut groups: [Vec<usize>; bgm::GameCategory::ALL.len()] = Default::default();
+                    for (index, folder) in self.games.iter().enumerate() {
+                        let category = self
+                            .game_categories
+                            .get(folder)
+                            .copied()
+                            .unwrap_or(bgm::GameCategory::Major);
+                        let is_spinoff = category != bgm::GameCategory::Major;
+                        let visible = match (self.hide_main_games, self.hide_spinoffs) {
+                            (false, false) => true,
+                            (true, false) => is_spinoff,
+                            (false, true) => !is_spinoff,
+                            (true, true) => false,
+                        };
+                        if !visible {
+                            continue;
+                        }
+                        if let Some(group_index) =
+                            bgm::GameCategory::ALL.iter().position(|&c| c == category)
+                        {
+                            groups[group_index].push(index);
+                        }
                     }
-                    if self.games_descending {
-                        group.reverse();
+                    self.sidebar_cache.rows.clear();
+                    for (category, mut group) in bgm::GameCategory::ALL.into_iter().zip(groups) {
+                        if group.is_empty() {
+                            continue;
+                        }
+                        if self.games_descending {
+                            group.reverse();
+                        }
+                        self.sidebar_cache.rows.push(SidebarRow::Header(category));
+                        for index in group {
+                            let label =
+                                bgm::game_label_in_language(&self.games[index], japanese)
+                                    .into_owned();
+                            self.sidebar_cache
+                                .rows
+                                .push(SidebarRow::Game { index, label });
+                        }
                     }
-                    library_rows.push(LibraryRow::Header(category));
-                    library_rows.extend(group.into_iter().map(LibraryRow::Game));
+                    self.sidebar_cache.key = Some(cache_key);
                 }
-                let row_count = library_rows.len();
+                let row_count = self.sidebar_cache.rows.len();
                 let category_font =
                     egui::FontId::new((font.size * 0.92).max(11.0), font.family.clone());
                 ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
@@ -677,9 +812,9 @@ impl TouhouPlayerApp {
                         .id_source("library_games")
                         .auto_shrink([false, false])
                         .show_rows(ui, row_height, row_count, |ui, rows| {
-                            for row in library_rows.iter().skip(rows.start).take(rows.len()) {
+                            for row in &self.sidebar_cache.rows[rows] {
                                 match row {
-                                    LibraryRow::Header(category) => {
+                                    SidebarRow::Header(category) => {
                                         let (rect, _) = ui.allocate_exact_size(
                                             egui::vec2(ui.available_width(), row_height),
                                             egui::Sense::hover(),
@@ -704,14 +839,10 @@ impl TouhouPlayerApp {
                                             ui.visuals().widgets.noninteractive.bg_stroke,
                                         );
                                     }
-                                    LibraryRow::Game(folder) => {
+                                    SidebarRow::Game { index, label } => {
+                                        let folder = &self.games[*index];
                                         let label = egui::text::LayoutJob::simple_singleline(
-                                            bgm::game_label_in_language(
-                                                folder,
-                                                self.title_language
-                                                    == crate::music_room::TitleLanguage::Japanese,
-                                            )
-                                            .into_owned(),
+                                            label.clone(),
                                             font.clone(),
                                             egui::Color32::PLACEHOLDER,
                                         );
@@ -728,7 +859,7 @@ impl TouhouPlayerApp {
                                                 ui.label(folder.to_string_lossy());
                                             });
                                         if response.clicked() {
-                                            selected = Some((*folder).clone());
+                                            selected = Some(folder.clone());
                                         }
                                         response.context_menu(|ui| {
                                             if ui
@@ -741,7 +872,7 @@ impl TouhouPlayerApp {
                                                 )
                                                 .clicked()
                                             {
-                                                launch = Some((*folder).clone());
+                                                launch = Some(folder.clone());
                                                 ui.close_menu();
                                             }
                                         });
@@ -830,6 +961,57 @@ impl TouhouPlayerApp {
                 self.load_input(None);
             }
         }
+        let playlist_ptr = Arc::as_ptr(&self.playlist) as *const () as usize;
+        let playlist_len = self.playlist.len();
+        let music_room_ptr = Arc::as_ptr(&self.music_room) as usize;
+        let soundtrack = self
+            .loaded_input
+            .as_ref()
+            .and_then(|selection| selection.soundtrack);
+        let header_path = self.loaded_game.as_deref().or_else(|| {
+            self.loaded_input
+                .as_ref()
+                .map(|selection| selection.path.as_path())
+        });
+        if !self.track_list_cache.matches(
+            playlist_ptr,
+            playlist_len,
+            music_room_ptr,
+            self.title_language,
+            soundtrack,
+            header_path,
+        ) {
+            let japanese = self.title_language == TitleLanguage::Japanese;
+            self.track_list_cache.header_label =
+                header_path.map(|path| bgm::game_label_in_language(path, japanese).into_owned());
+            self.track_list_cache.rows.clear();
+            self.track_list_cache.rows.reserve(playlist_len);
+            for (index, entry) in self.playlist.iter().enumerate() {
+                let raw_title = self.title(entry);
+                let display = soundtrack
+                    .and_then(|soundtrack| raw_title.strip_suffix(soundtrack.title_suffix()))
+                    .unwrap_or(&raw_title);
+                let numbered = format!("{}. {}", index + 1, display);
+                let pc98_hover = match entry {
+                    PlaylistEntry::Pc98 { score, .. } if score.title.is_some() => {
+                        Some(format!("{raw_title}\n{}", score.name))
+                    }
+                    _ => None,
+                };
+                self.track_list_cache.rows.push(TrackListRow {
+                    text: CachedRowText::new(&numbered, Some(entry), None),
+                    pc98_hover,
+                });
+            }
+            self.track_list_cache.key = Some(TrackListCacheKey {
+                playlist_ptr,
+                playlist_len,
+                music_room_ptr,
+                title_language: self.title_language,
+                soundtrack,
+                header_path: header_path.map(Path::to_path_buf),
+            });
+        }
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
             egui::Layout::right_to_left(egui::Align::Center),
@@ -868,16 +1050,9 @@ impl TouhouPlayerApp {
                 })
                 .response
                 .on_hover_text("Game actions");
-                if let Some(path) = self.loaded_game.as_deref().or_else(|| {
-                    self.loaded_input
-                        .as_ref()
-                        .map(|selection| selection.path.as_path())
-                }) {
+                if let Some(label) = self.track_list_cache.header_label.as_deref() {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(bgm::game_label_in_language(path, self.title_language == crate::music_room::TitleLanguage::Japanese)).heading())
-                                .truncate(true),
-                        );
+                        ui.add(egui::Label::new(egui::RichText::new(label).heading()).truncate(true));
                     });
                 }
             },
@@ -922,23 +1097,14 @@ impl TouhouPlayerApp {
                             - 2.0 * padding.x
                             - duration.size().x
                             - ui.spacing().item_spacing.x;
-                        let title = self.title(entry);
-                        let title = self
-                            .loaded_input
-                            .as_ref()
-                            .and_then(|selection| selection.soundtrack)
-                            .and_then(|soundtrack| title.strip_suffix(soundtrack.title_suffix()))
-                            .unwrap_or(&title);
+                        let row = &self.track_list_cache.rows[index];
                         let selected = self.selected_tracks.contains(&index)
                             || (self.selected_tracks.is_empty() && index == self.current_index);
-                        let title = track_title_layout(
+                        let title = single_line_galley(
                             ui,
-                            Some(entry),
-                            format!("{}. {}", index + 1, title),
-                            &font,
-                            selected,
+                            row.text.layout_job(ui, &font, selected),
+                            title_width,
                         );
-                        let title = single_line_galley(ui, title, title_width);
                         let mut response = ui.selectable_label(selected, Arc::clone(&title));
                         let color = ui
                             .style()
@@ -953,16 +1119,10 @@ impl TouhouPlayerApp {
                             duration,
                             color,
                         );
-                        match entry {
-                            PlaylistEntry::Pc98 { score, .. } if score.title.is_some() => {
-                                response = response.on_hover_text(format!(
-                                    "{}\n{}",
-                                    self.title(entry),
-                                    score.name
-                                ));
-                            }
-                            _ if title.elided => response = response.on_hover_text(title.text()),
-                            _ => {}
+                        if let Some(hover) = row.pc98_hover.as_deref() {
+                            response = response.on_hover_text(hover);
+                        } else if title.elided {
+                            response = response.on_hover_text(title.text());
                         }
                         if response.clicked() {
                             let modifiers = ui.input(|input| input.modifiers);

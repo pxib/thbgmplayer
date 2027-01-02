@@ -358,12 +358,20 @@ struct RenderedMidi {
     audio: Arc<pmd::Rendered>,
 }
 
+#[derive(Clone)]
+struct CachedSeihouVorbis {
+    path: Arc<Path>,
+    track: Arc<Track>,
+    data: Arc<[u8]>,
+}
+
 pub struct Player {
     sink: Option<Sink>,
     playback: Option<Playback>,
     volume: f32,
     rendered_pmd: Option<RenderedPmd>,
     rendered_midi: Option<RenderedMidi>,
+    cached_seihou_vorbis: Option<CachedSeihouVorbis>,
     source_finished: SourceFinished,
     stream_handle: OutputStreamHandle,
     _stream: OutputStream,
@@ -389,6 +397,7 @@ impl Player {
             volume: 1.0,
             rendered_pmd: None,
             rendered_midi: None,
+            cached_seihou_vorbis: None,
             source_finished,
             stream_handle,
             _stream: stream,
@@ -419,6 +428,7 @@ impl Player {
         replacement.volume = self.volume;
         replacement.rendered_pmd = self.rendered_pmd.clone();
         replacement.rendered_midi = self.rendered_midi.clone();
+        replacement.cached_seihou_vorbis = self.cached_seihou_vorbis.clone();
         let paused = self.is_paused();
         let (frame, pass) = playback.timeline.cursor();
         replacement.start(
@@ -469,6 +479,7 @@ impl Player {
         sink.pause();
         let mut rendered_pmd = None;
         let mut rendered_midi = None;
+        let mut cached_seihou_vorbis = None;
         let mut arrangement = None;
         let looping = segment.options.repeats();
         let source_finished = Some(&self.source_finished);
@@ -512,6 +523,25 @@ impl Player {
                         segment,
                         source_finished,
                     )
+                } else if track.is_packed_seihou_vorbis() {
+                    let data = match &self.cached_seihou_vorbis {
+                        Some(cached)
+                            if cached.path == *path && Arc::ptr_eq(&cached.track, track) =>
+                        {
+                            Arc::clone(&cached.data)
+                        }
+                        _ => track
+                            .read_packed_seihou_vorbis(path)?
+                            .expect("packed Seihou Vorbis track"),
+                    };
+                    let source =
+                        bgm::TrackSource::open_packed_seihou_vorbis(Arc::clone(&data), track, looping, frame)?;
+                    cached_seihou_vorbis = Some(CachedSeihouVorbis {
+                        path: path.clone(),
+                        track: Arc::clone(track),
+                        data,
+                    });
+                    Timeline::append(&sink, source, frame, bounds, segment, source_finished)
                 } else {
                     let source = bgm::TrackSource::open_at(path, track, looping, frame)?;
                     Timeline::append(&sink, source, frame, bounds, segment, source_finished)
@@ -522,7 +552,8 @@ impl Player {
                 let audio = match &self.rendered_pmd {
                     Some(cached)
                         if cached.renderer == renderer
-                            && Arc::ptr_eq(&cached.data, &score.data) =>
+                            && Arc::ptr_eq(&cached.data, &score.data)
+                            && cached.audio.progress.error().is_none() =>
                     {
                         Arc::clone(&cached.audio)
                     }
@@ -545,6 +576,7 @@ impl Player {
         self.stop();
         self.rendered_pmd = rendered_pmd;
         self.rendered_midi = rendered_midi;
+        self.cached_seihou_vorbis = cached_seihou_vorbis;
         if !paused {
             sink.play();
         }
@@ -683,6 +715,7 @@ impl Player {
         self.playback = None;
         self.rendered_pmd = None;
         self.rendered_midi = None;
+        self.cached_seihou_vorbis = None;
     }
 }
 

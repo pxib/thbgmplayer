@@ -33,7 +33,7 @@ impl Arrangement {
 #[derive(Default)]
 pub struct Catalog {
     entries: Vec<Arrangement>,
-    by_original: HashMap<(String, String), Vec<usize>>,
+    by_original: HashMap<String, HashMap<String, Vec<usize>>>,
 }
 
 impl Catalog {
@@ -83,10 +83,9 @@ impl Catalog {
             for original in &entry.originals {
                 let matches = self
                     .by_original
-                    .entry((
-                        original.game.to_ascii_lowercase(),
-                        original.track.to_ascii_lowercase(),
-                    ))
+                    .entry(original.game.to_ascii_lowercase())
+                    .or_default()
+                    .entry(original.track.to_ascii_lowercase())
                     .or_default();
                 if matches.last() != Some(&index) {
                     matches.push(index);
@@ -98,14 +97,19 @@ impl Catalog {
     }
 
     pub fn for_track(&self, entry: &PlaylistEntry) -> impl ExactSizeIterator<Item = &Arrangement> {
-        self.for_key(entry.original_key())
+        let key = entry.original_key();
+        self.for_key(key.as_ref().map(|(game, track)| (game.as_str(), track.as_str())))
     }
 
     pub fn for_key(
         &self,
-        key: Option<(String, String)>,
+        key: Option<(&str, &str)>,
     ) -> impl ExactSizeIterator<Item = &Arrangement> {
-        let matches = key.and_then(|key| self.by_original.get(&key));
+        let matches = key.and_then(|(game, track)| {
+            self.by_original
+                .get(game)
+                .and_then(|tracks| tracks.get(track))
+        });
         matches
             .map_or(&[][..], Vec::as_slice)
             .iter()

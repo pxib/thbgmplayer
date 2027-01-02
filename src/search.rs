@@ -208,17 +208,42 @@ impl IndexedGame {
 #[derive(Default)]
 pub struct TrackIndex {
     games: Vec<IndexedGame>,
+    characters: Vec<&'static str>,
     pub unavailable_games: usize,
 }
 
+fn collect_characters(games: &[IndexedGame]) -> Vec<&'static str> {
+    games
+        .iter()
+        .flat_map(|game| &game.music)
+        .filter_map(|music| music.character)
+        .flat_map(character_themes::members)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 impl TrackIndex {
+    #[cfg(test)]
+    fn from_games(games: Vec<IndexedGame>) -> Self {
+        let characters = collect_characters(&games);
+        Self {
+            games,
+            characters,
+            unavailable_games: 0,
+        }
+    }
+
     pub fn for_game(
         folder: PathBuf,
         entries: Arc<[PlaylistEntry]>,
         music_room: &MusicRoom,
     ) -> Self {
+        let games = vec![IndexedGame::with_music_room(folder, entries, music_room)];
+        let characters = collect_characters(&games);
         Self {
-            games: vec![IndexedGame::with_music_room(folder, entries, music_room)],
+            games,
+            characters,
             unavailable_games: 0,
         }
     }
@@ -250,6 +275,7 @@ impl TrackIndex {
                 _ => index.unavailable_games += 1,
             }
         }
+        index.characters = collect_characters(&index.games);
         Some(index)
     }
 
@@ -277,13 +303,8 @@ impl TrackIndex {
         self.browse(query, BrowseFilter::All)
     }
 
-    pub fn characters(&self) -> BTreeSet<&'static str> {
-        self.games
-            .iter()
-            .flat_map(|game| &game.music)
-            .filter_map(|music| music.character)
-            .flat_map(character_themes::members)
-            .collect()
+    pub fn characters(&self) -> &[&'static str] {
+        &self.characters
     }
 
     fn route(&self, route: ImperishableRoute) -> Vec<(usize, usize)> {
@@ -355,10 +376,7 @@ mod tests {
                 PlaylistEntry::file(PathBuf::from("th08_02.wav")),
             ],
         );
-        let index = TrackIndex {
-            games: vec![game],
-            unavailable_games: 0,
-        };
+        let index = TrackIndex::from_games(vec![game]);
 
         for query in ["EASTERN", "永夜", "TH08_01.WAV", "imperishable eastern"] {
             let results = index.matches(query);
@@ -372,8 +390,7 @@ mod tests {
 
     #[test]
     fn imperishable_routes_follow_the_selected_fights_and_one_installation() {
-        let index = TrackIndex {
-            games: vec![
+        let index = TrackIndex::from_games(vec![
                 IndexedGame::new(
                     "Trial".into(),
                     vec![PlaylistEntry::file("th08_02.wav".into())],
@@ -385,9 +402,7 @@ mod tests {
                         .map(|number| PlaylistEntry::file(format!("th08_{number:02}.wav").into()))
                         .collect::<Vec<_>>(),
                 ),
-            ],
-            unavailable_games: 0,
-        };
+            ]);
         for (powerful, final_b, fourth, finale) in [
             (false, false, 9, 14),
             (false, true, 9, 15),
@@ -419,8 +434,7 @@ mod tests {
                 alternate: None,
             }
         };
-        let index = TrackIndex {
-            games: vec![
+        let index = TrackIndex::from_games(vec![
                 IndexedGame::new(
                     "Perfect Cherry Blossom".into(),
                     ["th07_09.wav", "th07_15.wav", "th07_16.wav", "th07_18.wav"]
@@ -443,9 +457,7 @@ mod tests {
                         Some("今宵は飄逸なエゴイスト(Live ver) ～ Egoistic Flowers."),
                     )],
                 ),
-            ],
-            unavailable_games: 0,
-        };
+            ]);
         assert_eq!(index.browse("", BrowseFilter::ExtraBoss), [(0, 2), (1, 0)]);
         assert_eq!(
             index.browse("", BrowseFilter::Stage(Some(music_context::EXTRA))),
@@ -456,7 +468,7 @@ mod tests {
             [(0, 3)]
         );
         assert_eq!(index.browse("", BrowseFilter::Boss(Some(2))), [(1, 2)]);
-        assert!(index.characters().contains("Lunasa Prismriver"));
+        assert!(index.characters().contains(&"Lunasa Prismriver"));
         assert_eq!(
             index.browse("", BrowseFilter::Character(Some("Lunasa Prismriver"))),
             [(0, 0)]
@@ -476,8 +488,7 @@ mod tests {
             ),
             alternate: None,
         };
-        let index = TrackIndex {
-            games: vec![
+        let index = TrackIndex::from_games(vec![
                 IndexedGame::new(
                     "TH06".into(),
                     vec![PlaylistEntry::file("th06_05.wav".into())],
@@ -497,9 +508,7 @@ mod tests {
                     "TH09".into(),
                     vec![PlaylistEntry::file("th09_07.wav".into())],
                 ),
-            ],
-            unavailable_games: 0,
-        };
+            ]);
 
         for title in [
             "Tomboyish Girl in Love",
@@ -536,8 +545,7 @@ mod tests {
             ),
             alternate: None,
         };
-        let index = TrackIndex {
-            games: vec![
+        let index = TrackIndex::from_games(vec![
                 IndexedGame::new(
                     PathBuf::from("th06"),
                     vec![
@@ -549,9 +557,7 @@ mod tests {
                     PathBuf::from("th175"),
                     vec![archive_entry("flandre1.ogg"), archive_entry("jyoon1.ogg")],
                 ),
-            ],
-            unavailable_games: 0,
-        };
+            ]);
 
         assert_eq!(index.matches("FLANDRE Scarlet"), [(0, 0), (1, 0)]);
         assert_eq!(index.matches("th175 flandre"), [(1, 0)]);

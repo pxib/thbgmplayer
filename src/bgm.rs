@@ -220,6 +220,18 @@ impl Track {
         matches!(self.storage, Storage::Midi(seihou::midi::Member::Touhou(_)))
     }
 
+    pub(crate) fn is_packed_seihou_vorbis(&self) -> bool {
+        matches!(self.storage, Storage::SeihouVorbis(Some(_)))
+    }
+
+    pub(crate) fn read_packed_seihou_vorbis(&self, path: &Path) -> io::Result<Option<Arc<[u8]>>> {
+        let Storage::SeihouVorbis(Some(member)) = self.storage else {
+            return Ok(None);
+        };
+        let data = member.read(&mut File::open(path)?)?;
+        Ok(Some(Arc::from(data)))
+    }
+
     pub(crate) fn loose_audio_path(&self, source: &Path) -> Option<PathBuf> {
         let directory = match self.storage {
             Storage::SeihouWave => "WAVE",
@@ -570,7 +582,6 @@ impl GameCategory {
 
 pub struct LibraryScan {
     pub games: Vec<PathBuf>,
-    pub spinoffs: std::collections::HashSet<PathBuf>,
     pub categories: HashMap<PathBuf, GameCategory>,
     pub unavailable: usize,
 }
@@ -588,11 +599,19 @@ pub fn game_label(path: &Path) -> std::borrow::Cow<'_, str> {
 
 pub fn game_label_in_language(path: &Path, japanese: bool) -> std::borrow::Cow<'_, str> {
     if !japanese {
-        if find_bgm_archive(path)
-            .ok()
-            .flatten()
-            .is_some_and(|archive| malice_eater::is_source(&archive))
-        {
+        let is_malice_eater_name = |name: &std::ffi::OsStr| {
+            let text = name.to_string_lossy();
+            text.contains("雪晶石") || text.to_ascii_lowercase().contains("malice eater")
+        };
+        let file_name = path.file_name();
+        let is_malice_eater = file_name.is_some_and(is_malice_eater_name)
+            || (file_name.is_some_and(|name| {
+                name.eq_ignore_ascii_case("sound.dat") || name.eq_ignore_ascii_case("雪晶石.exe")
+            }) && path
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(is_malice_eater_name));
+        if is_malice_eater {
             return std::borrow::Cow::Borrowed("Sesshouseki: Malice Eater");
         }
         return game_label(path);
@@ -714,7 +733,11 @@ pub fn game_label_in_language(path: &Path, japanese: bool) -> std::borrow::Cow<'
     if let Some((_, title)) = japanese_title {
         let number = normalized.strip_prefix("touhou ").and_then(|s| s.split([' ', '-', '~']).next()).unwrap_or("");
         let number = number.trim_end_matches('.');
-        return std::borrow::Cow::Owned(if number.is_empty() { format!("東方{number} {title}") } else { format!("東方{number} {title}") });
+        return std::borrow::Cow::Owned(if number.is_empty() {
+            format!("東方{title}")
+        } else {
+            format!("東方{number} {title}")
+        });
     }
     game_label(path)
 }
@@ -803,7 +826,6 @@ fn zwav_game_stem(header: &[u8; HEADER_SIZE as usize]) -> String {
 pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
     std::fs::read_dir(root)?;
     let mut games = Vec::new();
-    let mut spinoffs = std::collections::HashSet::new();
     let mut categories = HashMap::new();
     let mut unavailable = 0;
     let mut directories = walkdir::WalkDir::new(root).into_iter();
@@ -827,7 +849,6 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
         let archive = find_bgm_archive(directory).ok().flatten();
         if let Some(game) = archive.as_deref().and_then(seihou::Game::from_source) {
             games.push((game.number(), directory.to_owned()));
-            spinoffs.insert(directory.to_owned());
             categories.insert(directory.to_owned(), GameCategory::Other);
             directories.skip_current_dir();
             continue;
@@ -845,7 +866,6 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
                 .unwrap_or(directory)
                 .to_owned();
             games.push((malice_eater::GAME_NUMBER, folder.clone()));
-            spinoffs.insert(folder.clone());
             categories.insert(folder, GameCategory::Other);
             directories.skip_current_dir();
             continue;
@@ -871,9 +891,6 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
             } else {
                 GameCategory::Major
             };
-            if category != GameCategory::Major {
-                spinoffs.insert(directory.to_owned());
-            }
             categories.insert(directory.to_owned(), category);
             games.push(([6, 0], directory.to_owned()));
             directories.skip_current_dir();
@@ -884,24 +901,9 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
         };
         if let Some(game) = tasofro::Game::from_archive(&archive) {
             games.push((game.number(), directory.to_owned()));
-            spinoffs.insert(directory.to_owned());
             categories.insert(directory.to_owned(), GameCategory::TwilightFrontier);
             directories.skip_current_dir();
             continue;
-        }
-        if let Some(mut data) = touhou_midi_data(&archive) {
-            if let Some(number) = data.midi_members().iter().find_map(|(index, name)| {
-                let number = name.get(2..4)?.parse::<u8>().ok()?;
-                data.midi_member(*index)
-                    .ok()
-                    .filter(|bytes| seihou::midi::has_notes(bytes))
-                    .map(|_| number)
-            }) {
-                games.push(([number, 0], directory.to_owned()));
-                categories.insert(directory.to_owned(), GameCategory::Major);
-                directories.skip_current_dir();
-                continue;
-            }
         }
         if let Some(header) = archive_header(&archive)
             .ok()
@@ -921,20 +923,32 @@ pub fn scan_library(root: &Path) -> io::Result<LibraryScan> {
                 GameCategory::Major
             };
             games.push((number, directory.to_owned()));
-            if category != GameCategory::Major {
-                spinoffs.insert(directory.to_owned());
-            }
             categories.insert(directory.to_owned(), category);
             // A game folder may also contain installer or backup copies.
             directories.skip_current_dir();
-        } else {
-            unavailable += 1;
+            continue;
         }
+        if midi_candidate(&archive) {
+            if let Some(mut data) = touhou_midi_data(&archive) {
+                if let Some(number) = data.midi_members().iter().find_map(|(index, name)| {
+                    let number = name.get(2..4)?.parse::<u8>().ok()?;
+                    data.midi_member(*index)
+                        .ok()
+                        .filter(|bytes| seihou::midi::has_notes(bytes))
+                        .map(|_| number)
+                }) {
+                    games.push(([number, 0], directory.to_owned()));
+                    categories.insert(directory.to_owned(), GameCategory::Major);
+                    directories.skip_current_dir();
+                    continue;
+                }
+            }
+        }
+        unavailable += 1;
     }
     games.sort();
     Ok(LibraryScan {
         games: games.into_iter().map(|(_, folder)| folder).collect(),
-        spinoffs,
         categories,
         unavailable,
     })
@@ -1240,6 +1254,22 @@ pub enum TrackSource {
 }
 
 impl TrackSource {
+    pub(crate) fn open_packed_seihou_vorbis(
+        data: Arc<[u8]>,
+        track: &Track,
+        looping: bool,
+        frame: u64,
+    ) -> io::Result<Self> {
+        let repeat = looping.then(|| track.loop_frame().unwrap_or(0));
+        let source = archive_vorbis::VorbisSource::from_reader(
+            std::io::Cursor::new(data),
+            track.frames(),
+            repeat,
+            frame,
+        )?;
+        Ok(Self::Vorbis(Box::new(source)))
+    }
+
     pub fn open_at(path: &Path, track: &Track, looping: bool, frame: u64) -> io::Result<Self> {
         let repeat = looping.then(|| track.loop_frame().unwrap_or(0));
         if let Some(loose) = track.loose_audio_path(path) {
@@ -1759,7 +1789,7 @@ mod tests {
         }
         let scan = scan_library(&folder).unwrap();
         assert_eq!(scan.games, std::slice::from_ref(&folder));
-        assert!(scan.spinoffs.contains(&folder));
+        assert_eq!(scan.categories.get(&folder), Some(&GameCategory::Other));
 
         let tracks = load_tracks(&archive, None).unwrap();
         assert_eq!(tracks.len(), 7);
@@ -1900,5 +1930,35 @@ mod tests {
                 assert!(first_sound.is_some());
             }
         }
+    }
+
+    #[test]
+    fn game_label_in_language_handles_malice_eater_and_empty_number_without_io() {
+        for path in [
+            Path::new("nonexistent/雪晶石 -Malice Eater-"),
+            Path::new("nonexistent/雪晶石"),
+            Path::new("nonexistent/雪晶石/Sound.dat"),
+        ] {
+            assert_eq!(
+                game_label_in_language(path, false),
+                "Sesshouseki: Malice Eater"
+            );
+        }
+        assert_eq!(
+            game_label_in_language(Path::new("nonexistent/雪晶石"), true),
+            "雪晶石"
+        );
+        assert_eq!(
+            game_label_in_language(Path::new("nonexistent/雪晶石 -Malice Eater-"), true),
+            "雪晶石 -Malice Eater-"
+        );
+        assert_eq!(
+            game_label_in_language(Path::new("Embodiment of Scarlet Devil"), true),
+            "東方紅魔郷"
+        );
+        assert_eq!(
+            game_label_in_language(Path::new("Touhou 6 - Embodiment of Scarlet Devil"), true),
+            "東方6 紅魔郷"
+        );
     }
 }
